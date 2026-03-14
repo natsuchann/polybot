@@ -11,6 +11,7 @@ pipeline without network access.
 
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
@@ -69,7 +70,9 @@ def _make_bot(mode: str = "paper") -> MagicMock:
     bot._trades = []
     bot._realized_pnl = Decimal("0")
     bot._realized_pnl_by_strategy = {}
+    bot._positions_by_strategy = {}
     bot._cb_state = CircuitAction.CONTINUE
+    bot._cb_lock = asyncio.Lock()
     bot._app = None
     bot._running = False
     return bot
@@ -286,8 +289,8 @@ class TestPaperVsLiveMode:
         # In live mode, no local trade is created (fill comes back via Redis)
         assert len(bot._trades) == 0
 
-    async def test_live_mode_updates_exposure_optimistically(self) -> None:
-        """In live mode, exposure is updated optimistically on order publish."""
+    async def test_live_mode_no_optimistic_exposure(self) -> None:
+        """In live mode, exposure is NOT updated on order publish — only on fill."""
         bot = _make_bot(mode="live")
 
         signal = Signal(
@@ -301,8 +304,8 @@ class TestPaperVsLiveMode:
 
         await bot._execute_signal(signal)
 
-        # Exposure should have been updated: 0.50 * 20 = 10.00
-        assert bot.exposure.get_strategy_exposure("ai_arb") == Decimal("10.00")
+        # Exposure should NOT be updated yet — fill hasn't arrived
+        assert bot.exposure.get_strategy_exposure("ai_arb") == Decimal("0")
 
     async def test_live_mode_order_includes_timestamp(self) -> None:
         """Live orders published to Redis should include a timestamp."""

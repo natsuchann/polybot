@@ -131,7 +131,9 @@ def _make_bot_live() -> MagicMock:
     bot._trades = []
     bot._realized_pnl = Decimal("0")
     bot._realized_pnl_by_strategy = {}
+    bot._positions_by_strategy = {}
     bot._cb_state = CircuitAction.CONTINUE
+    bot._cb_lock = asyncio.Lock()
     bot._running = True
     bot._killed = False
     bot.mode = "live"
