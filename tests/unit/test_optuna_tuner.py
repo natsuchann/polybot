@@ -11,7 +11,6 @@ from python.optimization.optuna_tuner import (
     get_strategy_space,
 )
 
-
 # ===========================================================================
 # Dummy strategy for testing
 # ===========================================================================
@@ -141,7 +140,7 @@ class TestStrategySpaces:
         assert "default_fee_rate_bps" in space
 
     def test_all_spaces_are_valid(self) -> None:
-        for name, space in STRATEGY_SPACES.items():
+        for _name, space in STRATEGY_SPACES.items():
             for param_name, spec in space.items():
                 assert isinstance(param_name, str)
                 assert isinstance(spec, tuple)

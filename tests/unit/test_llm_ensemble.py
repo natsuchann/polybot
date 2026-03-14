@@ -295,10 +295,10 @@ class TestLLMProviderQuery:
             MagicMock(message=MagicMock(content="Analysis...\nPROBABILITY: 0.72"))
         ]
 
-        with patch("openai.AsyncOpenAI") as MockClient:
+        with patch("openai.AsyncOpenAI") as mock_client:
             instance = AsyncMock()
             instance.chat.completions.create = AsyncMock(return_value=mock_response)
-            MockClient.return_value = instance
+            mock_client.return_value = instance
 
             result = await provider.query("Will X?", "Context", 0.50)
 
@@ -311,12 +311,12 @@ class TestLLMProviderQuery:
             model="bad-model",
         )
 
-        with patch("openai.AsyncOpenAI") as MockClient:
+        with patch("openai.AsyncOpenAI") as mock_client:
             instance = AsyncMock()
             instance.chat.completions.create = AsyncMock(
                 side_effect=ConnectionError("Unreachable")
             )
-            MockClient.return_value = instance
+            mock_client.return_value = instance
 
             result = await provider.query("Q?", "Context", 0.50)
 
@@ -334,10 +334,10 @@ class TestLLMProviderQuery:
             MagicMock(message=MagicMock(content="I don't know the answer."))
         ]
 
-        with patch("openai.AsyncOpenAI") as MockClient:
+        with patch("openai.AsyncOpenAI") as mock_client:
             instance = AsyncMock()
             instance.chat.completions.create = AsyncMock(return_value=mock_response)
-            MockClient.return_value = instance
+            mock_client.return_value = instance
 
             result = await provider.query("Q?", "Context", 0.50)
 

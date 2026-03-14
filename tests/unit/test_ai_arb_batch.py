@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
-
-import pytest
 
 from python.models import AIPrediction, EnsembleResult, Market
 from python.strategy.ai_arb import AIArbStrategy
-
 
 # ---------------------------------------------------------------------------
 # Helpers

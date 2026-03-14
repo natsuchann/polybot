@@ -8,7 +8,6 @@ from typing import Any
 from python.models import WalkForwardResult
 from python.optimization.walk_forward import WalkForwardOptimizer
 
-
 # ===========================================================================
 # Dummy strategy
 # ===========================================================================

@@ -141,12 +141,12 @@ class TestCerebrasConnectivity:
             api_key="test-key",
         )
 
-        with patch("openai.AsyncOpenAI") as MockClient:
+        with patch("openai.AsyncOpenAI") as mock_client:
             instance = AsyncMock()
             instance.chat.completions.create = AsyncMock(
                 side_effect=ConnectionError("Cerebras unreachable")
             )
-            MockClient.return_value = instance
+            mock_client.return_value = instance
 
             result = await provider.query("Test?", "Context", 0.50)
 
@@ -170,10 +170,10 @@ class TestCerebrasConnectivity:
             )
         ]
 
-        with patch("openai.AsyncOpenAI") as MockClient:
+        with patch("openai.AsyncOpenAI") as mock_client:
             instance = AsyncMock()
             instance.chat.completions.create = AsyncMock(return_value=mock_response)
-            MockClient.return_value = instance
+            mock_client.return_value = instance
 
             result = await provider.query(
                 "Will candidate X win?", "Strong polling data", 0.50
@@ -389,12 +389,12 @@ class TestTimeoutHandling:
             model="test-model",
         )
 
-        with patch("openai.AsyncOpenAI") as MockClient:
+        with patch("openai.AsyncOpenAI") as mock_client:
             instance = AsyncMock()
             instance.chat.completions.create = AsyncMock(
                 side_effect=TimeoutError("API timeout")
             )
-            MockClient.return_value = instance
+            mock_client.return_value = instance
 
             result = await provider.query("Q?", "Context", 0.50)
 

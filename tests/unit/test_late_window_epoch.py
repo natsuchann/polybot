@@ -10,7 +10,6 @@ import pytest
 from python.models import ConfidenceLevel, WindowData
 from python.strategy.late_window import EpochRecord, LateWindowStrategy
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

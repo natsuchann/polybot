@@ -17,7 +17,6 @@ from python.data.fred_client import (
     FREDSeries,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -129,7 +128,6 @@ class TestCaching:
         assert series1.series_id == series2.series_id
 
     def test_cache_expires(self) -> None:
-        import time
 
         http = _mock_http_client()
         client = FREDClient(api_key="test-key", http_client=http, cache_ttl=0.01)

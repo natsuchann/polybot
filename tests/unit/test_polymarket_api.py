@@ -294,9 +294,10 @@ class TestAPIErrorHandling:
             price=Decimal("0.50"),
             quantity=Decimal("10"),
         )
-        with pytest.raises(RuntimeError, match="API down"):
-            # Need to mock the BUY/SELL constants import
-            with patch("python.data.polymarket_api.PolymarketClient.place_order") as mock_place:
+        with (
+            pytest.raises(RuntimeError, match="API down"),
+            patch("python.data.polymarket_api.PolymarketClient.place_order") as mock_place,
+        ):
                 mock_place.side_effect = RuntimeError("API down")
                 client.place_order(order)
 

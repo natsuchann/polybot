@@ -7,7 +7,6 @@ from decimal import Decimal
 from python.models import Market, Side
 from python.strategy.correlation import CorrelationStrategy
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -89,8 +88,8 @@ class TestDirectArbitrage:
         direct = [o for o in opps if len(o.market_ids) == 2]
         assert len(direct) == 1
 
-        sell_leg = next(l for l in direct[0].legs if l.side == Side.SELL)
-        buy_leg = next(l for l in direct[0].legs if l.side == Side.BUY)
+        sell_leg = next(leg for leg in direct[0].legs if leg.side == Side.SELL)
+        buy_leg = next(leg for leg in direct[0].legs if leg.side == Side.BUY)
         # Sell the overpriced source, buy the underpriced target
         assert sell_leg.market_id == "A"
         assert buy_leg.market_id == "B"

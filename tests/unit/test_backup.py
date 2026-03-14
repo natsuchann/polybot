@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from unittest.mock import MagicMock, patch
-
-import pytest
-
-
 # We need to import the module under test. Because it lives in scripts/,
 # we import it explicitly.
 import importlib
 import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
 
 # Ensure project root is on the path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))

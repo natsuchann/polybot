@@ -7,7 +7,6 @@ import pytest
 
 from python.strategy.sac_agent import Action, SACConfig, SACMetaController, _make_env
 
-
 # ===========================================================================
 # Tests — SACConfig
 # ===========================================================================

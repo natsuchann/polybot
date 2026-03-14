@@ -151,7 +151,8 @@ class TestMessageProcessing:
         bridge._pubsub = pubsub
         message = await pubsub.get_message(ignore_subscribe_messages=True)
         if message:
-            channel = message["channel"].decode() if isinstance(message["channel"], bytes) else message["channel"]
+            raw = message["channel"]
+            channel = raw.decode() if isinstance(raw, bytes) else raw
             event_type = CHANNELS.get(channel)
             if event_type:
                 data = orjson.loads(message["data"])

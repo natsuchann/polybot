@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
-
 import numpy as np
-import pytest
 
 from python.optimization.drift_monitor import DriftMonitor
-
 
 # ---------------------------------------------------------------------------
 # PSI calculation

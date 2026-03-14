@@ -6,15 +6,12 @@ import time
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-from python.models import Market, NewsItem
 from python.data.news_feed import (
     NewsFeedAggregator,
     _extract_keywords,
     _parse_feed,
 )
-
+from python.models import Market, NewsItem
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -204,7 +201,7 @@ class TestCategoryFiltering:
             return [_news_item(title=f"From {source}", source=source)]
 
         with patch("python.data.news_feed._parse_feed", side_effect=mock_parse):
-            result = await agg.fetch_latest(categories=["politics"])
+            await agg.fetch_latest(categories=["politics"])
 
         # Only the politics feed should have been fetched
         assert len(call_urls) == 1

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pandas as pd
@@ -10,7 +10,6 @@ import pytest
 
 from python.data.bars import dollar_bars, volume_bars
 from python.models import Side, Trade
-
 
 # ---------------------------------------------------------------------------
 # Helpers

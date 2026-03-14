@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import polars as pl
 import pytest
 
-from python.data.collector import BulkCollector, GAMMA_BASE
-
+from python.data.collector import BulkCollector
 
 # ---------------------------------------------------------------------------
 # Helpers
