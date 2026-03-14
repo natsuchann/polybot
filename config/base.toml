@@ -29,12 +29,17 @@ enabled = true
 spread_bps = 50
 min_spread_bps = 20
 inventory_limit = 0.3
+# Crypto epoch markets only — these have high frequency, tight spreads, zero maker fees + 25% rebate
+target_categories = ["Crypto"]
+requires_fee_enabled = true  # Only fee-enabled markets have epoch structure
 
 [strategies.late_window]
 enabled = true
 delta_threshold = 0.10
 high_confidence_delta = 0.15
 window_seconds = 30
+# Crypto epochs only — exploits Binance spot delta in final seconds before resolution
+target_categories = ["Crypto"]
 
 [strategies.ai_arb]
 enabled = false
@@ -42,17 +47,34 @@ min_edge_pct = 15.0
 groq_model = "llama-3.3-70b-versatile"
 ollama_model = "mistral"
 ensemble_weights = [0.5, 0.3, 0.2]
+# All subjective/reasoning markets — LLMs estimate probability vs market price
+# EXCLUDE crypto epochs (resolve on price data, not reasoning — LLM has no edge)
+exclude_categories = ["Crypto"]
+# Best on fee-free markets: politics, economics, pop culture, world events
+prefer_fee_free = true
 
 [strategies.correlation]
 enabled = true
 min_edge_pct = 5.0
+# Strongest on event groups with logical implications (politics, sports)
+# Crypto epochs are independent — fewer correlation arbs
+target_categories = []  # Empty = all categories (detects cross-category links too)
 
 [strategies.sub_dollar]
 enabled = true
 min_profit_bps = 10
+# Pure math — works on all market types
+# Most profitable on fee-free markets (politics, economics) since fees don't erode margin
+target_categories = []  # All
+prefer_fee_free = true
 
 [strategies.cross_platform]
 enabled = false
+# Best on politics/economics — both Polymarket and Kalshi list these
+# Kalshi doesn't have crypto epochs
+target_categories = ["Politics", "Economics"]
 
 [strategies.info_arb]
 enabled = false
+# Requires domain expertise — politics polling, biotech PDUFA dates
+target_categories = ["Politics", "Biotech"]
