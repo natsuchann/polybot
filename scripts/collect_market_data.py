@@ -1,94 +1,85 @@
-"""Collect market data from Polymarket and store in ClickHouse."""
+"""Collect market data from Polymarket and store locally."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
+from pathlib import Path
 
 import structlog
 from dotenv import load_dotenv
 
-# Add python/ to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from data.polymarket_api import PolymarketClient
-from data.clickhouse_client import ClickHouseClient
+from python.data.gamma_api import GammaClient
 
 logger = structlog.get_logger()
 
 load_dotenv()
 
-
-async def collect_markets(poly_client: PolymarketClient, ch_client: ClickHouseClient) -> None:
-    """Fetch all active markets and store metadata."""
-    logger.info("fetching_active_markets")
-    markets = await poly_client.get_markets(active=True)
-    logger.info("markets_fetched", count=len(markets))
-
-    for market in markets:
-        await ch_client.upsert_market_metadata(market)
-
-    logger.info("market_metadata_stored", count=len(markets))
+DATA_DIR = Path(__file__).resolve().parents[1] / "data" / "snapshots"
 
 
-async def collect_orderbooks(
-    poly_client: PolymarketClient,
-    ch_client: ClickHouseClient,
-    market_ids: list[str],
-) -> None:
-    """Snapshot orderbooks for active markets."""
-    logger.info("collecting_orderbooks", count=len(market_ids))
-    for market_id in market_ids:
-        try:
-            book = await poly_client.get_orderbook(market_id)
-            await ch_client.insert_orderbook_snapshot(book)
-        except Exception:
-            logger.exception("orderbook_fetch_failed", market_id=market_id)
+async def collect_markets() -> None:
+    """Fetch all active markets and save to local JSON."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    logger.info("orderbooks_collected")
+    client = GammaClient()
+    try:
+        # Fetch markets sorted by volume
+        all_markets: list = []
+        offset = 0
+        while True:
+            batch = await client.get_markets(active=True, limit=100, offset=offset)
+            if not batch:
+                break
+            all_markets.extend(batch)
+            offset += 100
+            if len(batch) < 100:
+                break
 
+        logger.info("collected_markets", total=len(all_markets))
 
-async def collect_trades(
-    poly_client: PolymarketClient,
-    ch_client: ClickHouseClient,
-    market_ids: list[str],
-) -> None:
-    """Fetch recent trades for active markets."""
-    logger.info("collecting_trades", count=len(market_ids))
-    for market_id in market_ids:
-        try:
-            trades = await poly_client.get_trades(market_id, limit=100)
-            if trades:
-                await ch_client.insert_trades(trades)
-        except Exception:
-            logger.exception("trade_fetch_failed", market_id=market_id)
+        # Save to JSON
+        from datetime import datetime
+        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+        output_path = DATA_DIR / f"markets_{timestamp}.json"
 
-    logger.info("trades_collected")
+        market_data = [m.model_dump(mode="json") for m in all_markets]
+        with open(output_path, "w") as f:
+            json.dump(market_data, f, indent=2, default=str)
+
+        logger.info("markets_saved", path=str(output_path), count=len(all_markets))
+
+        # Print summary by category
+        categories: dict[str, int] = {}
+        for m in all_markets:
+            cat = m.category or "uncategorized"
+            categories[cat] = categories.get(cat, 0) + 1
+
+        for cat, count in sorted(categories.items(), key=lambda x: -x[1])[:20]:
+            logger.info("category", name=cat, count=count)
+
+        # Find sub-dollar arb opportunities
+        from python.strategy.sub_dollar import SubDollarStrategy
+        arb = SubDollarStrategy()
+        opps = arb.scan(all_markets)
+        if opps:
+            logger.info("sub_dollar_arbs_found", count=len(opps))
+            for opp in opps[:5]:
+                logger.info("arb", desc=opp.description, profit=str(opp.expected_profit))
+        else:
+            logger.info("no_sub_dollar_arbs")
+
+    finally:
+        await client.close()
 
 
 async def main() -> None:
     logger.info("data_collection_starting")
-
-    poly_client = PolymarketClient()
-    ch_client = ClickHouseClient(
-        url=os.getenv("CLICKHOUSE_URL", "http://localhost:8123"),
-        database=os.getenv("CLICKHOUSE_DB", "polymarket"),
-    )
-
-    # Fetch markets
-    await collect_markets(poly_client, ch_client)
-
-    # Get active market IDs
-    markets = await poly_client.get_markets(active=True)
-    market_ids = [m.market_id for m in markets]
-
-    # Collect orderbooks and trades
-    await asyncio.gather(
-        collect_orderbooks(poly_client, ch_client, market_ids),
-        collect_trades(poly_client, ch_client, market_ids),
-    )
-
+    await collect_markets()
     logger.info("data_collection_complete")
 
 

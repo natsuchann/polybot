@@ -14,3 +14,4 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 redis = { workspace = true }
+futures-util = { workspace = true }

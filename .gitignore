@@ -17,8 +17,8 @@ target/
 .env.local
 .env.*.local
 
-# Data
-data/
+# Data (top-level only — not python/data/)
+/data/
 *.parquet
 *.feather
 *.arrow

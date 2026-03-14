@@ -3099,6 +3099,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clickhouse",
+ "futures-util",
  "polybot-core",
  "redis",
  "serde",
