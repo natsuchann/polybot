@@ -1,4 +1,8 @@
-"""Performance metrics for backtesting and strategy evaluation."""
+"""Performance metrics for backtesting and strategy evaluation.
+
+Provides both numpy-based functions (original API) and Polars-native
+versions for use inside the vectorized backtest engine.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +11,12 @@ from itertools import combinations
 from typing import Sequence
 
 import numpy as np
+import polars as pl
 
 from python.models import Trade
 
 # ---------------------------------------------------------------------------
-# Basic ratios
+# Basic ratios (numpy / list-based — original API preserved)
 # ---------------------------------------------------------------------------
 
 
@@ -88,7 +93,97 @@ def calmar_ratio(returns: Sequence[float], equity_curve: Sequence[float], period
 
 
 # ---------------------------------------------------------------------------
-# Advanced metrics
+# Polars-native metric functions — operate on Series directly
+# ---------------------------------------------------------------------------
+
+
+def sharpe_ratio_pl(
+    returns: pl.Series,
+    risk_free: float = 0.0,
+    periods: int = 252,
+) -> float:
+    """Annualised Sharpe ratio from a Polars Series of returns."""
+    if returns.len() < 2:
+        return 0.0
+    excess = returns - risk_free / periods
+    mu = excess.mean()
+    sigma = excess.std()
+    if mu is None or sigma is None or sigma == 0:
+        return 0.0
+    return float(mu) / float(sigma) * math.sqrt(periods)
+
+
+def sortino_ratio_pl(
+    returns: pl.Series,
+    risk_free: float = 0.0,
+    periods: int = 252,
+) -> float:
+    """Annualised Sortino ratio from a Polars Series of returns."""
+    if returns.len() < 2:
+        return 0.0
+    excess = returns - risk_free / periods
+    mu = excess.mean()
+    if mu is None:
+        return 0.0
+    downside = excess.filter(excess < 0)
+    if downside.len() == 0:
+        return float("inf") if float(mu) > 0 else 0.0
+    dd = downside.std()
+    if dd is None or dd == 0:
+        return 0.0
+    return float(mu) / float(dd) * math.sqrt(periods)
+
+
+def max_drawdown_pl(equity: pl.Series) -> float:
+    """Maximum drawdown from a Polars Series equity curve.
+
+    Uses vectorized cumulative max for speed.
+    """
+    if equity.len() < 2:
+        return 0.0
+    peak = equity.cum_max()
+    drawdown = (peak - equity) / peak
+    result = drawdown.max()
+    return float(result) if result is not None else 0.0
+
+
+def win_rate_pl(pnl: pl.Series) -> float:
+    """Win rate from a Polars Series of per-trade P&L."""
+    if pnl.len() == 0:
+        return 0.0
+    n_wins = pnl.filter(pnl > 0).len()
+    return n_wins / pnl.len()
+
+
+def profit_factor_pl(pnl: pl.Series) -> float:
+    """Profit factor from a Polars Series of per-trade P&L."""
+    gross_profit = pnl.filter(pnl > 0).sum()
+    gross_loss = abs(pnl.filter(pnl < 0).sum())
+    if gross_loss == 0:
+        return float("inf") if gross_profit > 0 else 0.0
+    return float(gross_profit) / float(gross_loss)
+
+
+def calmar_ratio_pl(
+    returns: pl.Series,
+    equity: pl.Series,
+    periods: int = 252,
+) -> float:
+    """Calmar ratio from Polars Series."""
+    if returns.len() < 2:
+        return 0.0
+    mu = returns.mean()
+    if mu is None:
+        return 0.0
+    annual_ret = float(mu) * periods
+    dd = max_drawdown_pl(equity)
+    if dd == 0:
+        return float("inf") if annual_ret > 0 else 0.0
+    return annual_ret / dd
+
+
+# ---------------------------------------------------------------------------
+# Advanced metrics (kept from original)
 # ---------------------------------------------------------------------------
 
 

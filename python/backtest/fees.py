@@ -1,12 +1,45 @@
-"""Polymarket fee model."""
+"""Polymarket fee model — scalar (Decimal) and vectorized (Polars) versions.
+
+Fee formula: ``fee = quantity * 0.25 * price * (1 - price)^2``
+"""
 
 from __future__ import annotations
 
 from decimal import Decimal
 
+import polars as pl
 import structlog
 
 logger = structlog.get_logger()
+
+
+# ---------------------------------------------------------------------------
+# Vectorized fee (Polars expressions) — use this in the backtest engine
+# ---------------------------------------------------------------------------
+
+
+def vectorized_fee(
+    price_col: pl.Expr,
+    quantity_col: pl.Expr | float,
+) -> pl.Expr:
+    """Return a Polars expression for the Polymarket taker fee.
+
+    ``fee = quantity * 0.25 * price * (1 - price)^2``
+
+    Args:
+        price_col: Expression producing the price column (0-1).
+        quantity_col: Expression or literal for quantity.
+    """
+    if isinstance(quantity_col, (int, float)):
+        qty = pl.lit(quantity_col)
+    else:
+        qty = quantity_col
+    return qty * pl.lit(0.25) * price_col * (pl.lit(1.0) - price_col).pow(2)
+
+
+# ---------------------------------------------------------------------------
+# Scalar fee (Decimal) — used in existing order-level code
+# ---------------------------------------------------------------------------
 
 
 class PolymarketFeeModel:
