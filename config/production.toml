@@ -1,0 +1,50 @@
+# Production overrides
+# Inherits all defaults from base.toml
+
+[trading]
+mode = "live"
+max_exposure_usd = 1000
+max_positions = 25
+max_position_pct = 8.0
+
+[risk]
+circuit_breaker_consecutive_losses = 3
+circuit_breaker_daily_loss_pct = 10.0
+circuit_breaker_weekly_loss_pct = 20.0
+half_kelly_window = 200
+inventory_limit_pct = 25.0
+inventory_warn_pct = 20.0
+inventory_force_reduce_pct = 35.0
+
+[strategies.market_maker]
+enabled = true
+spread_bps = 40
+min_spread_bps = 15
+inventory_limit = 0.25
+
+[strategies.late_window]
+enabled = true
+delta_threshold = 0.12
+high_confidence_delta = 0.18
+window_seconds = 20
+
+[strategies.ai_arb]
+enabled = true
+min_edge_pct = 20.0
+groq_model = "llama-3.3-70b-versatile"
+ollama_model = "mistral"
+ensemble_weights = [0.5, 0.3, 0.2]
+
+[strategies.correlation]
+enabled = true
+min_edge_pct = 7.0
+
+[strategies.sub_dollar]
+enabled = true
+min_profit_bps = 15
+
+[strategies.cross_platform]
+enabled = false
+
+[strategies.info_arb]
+enabled = false

@@ -1,0 +1,16 @@
+[package]
+name = "polybot-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+polybot-core = { path = "../polybot-core" }
+tokio = { workspace = true }
+clickhouse = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+redis = { workspace = true }

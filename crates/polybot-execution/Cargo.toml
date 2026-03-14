@@ -1,0 +1,23 @@
+[package]
+name = "polybot-execution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+polybot-core = { path = "../polybot-core" }
+tokio = { workspace = true }
+alloy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+redis = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+dashmap = { workspace = true }
+prometheus = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = "1"

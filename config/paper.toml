@@ -1,0 +1,23 @@
+# Paper trading overrides
+# Inherits all defaults from base.toml
+
+[trading]
+mode = "paper"
+max_exposure_usd = 100
+max_positions = 15
+max_position_pct = 5.0
+
+[risk]
+circuit_breaker_consecutive_losses = 5
+circuit_breaker_daily_loss_pct = 20.0
+circuit_breaker_weekly_loss_pct = 35.0
+
+[strategies.ai_arb]
+enabled = true
+min_edge_pct = 10.0
+
+[strategies.cross_platform]
+enabled = true
+
+[strategies.info_arb]
+enabled = true

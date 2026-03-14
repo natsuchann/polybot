@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "polymarket": {
+      "command": "npx",
+      "args": ["-y", "@iqaicom/mcp-polymarket"],
+      "env": {
+        "POLYMARKET_API_KEY": "${POLYMARKET_API_KEY}",
+        "POLYMARKET_SECRET": "${POLYMARKET_API_SECRET}",
+        "POLYMARKET_PASSPHRASE": "${POLYMARKET_API_PASSPHRASE}",
+        "PRIVATE_KEY": "${POLYMARKET_PRIVATE_KEY}"
+      }
+    },
+    "redis": {
+      "command": "npx",
+      "args": ["-y", "@anthropic/mcp-redis"],
+      "env": {
+        "REDIS_URL": "redis://localhost:6379"
+      }
+    }
+  }
+}
