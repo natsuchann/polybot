@@ -3147,8 +3147,10 @@ name = "polybot-ws"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "futures-util",
  "polybot-core",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tokio",
