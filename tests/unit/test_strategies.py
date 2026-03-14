@@ -4,11 +4,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-import pytest
-
-from python.models import Market, Orderbook, OrderbookLevel, WindowData
-from python.strategy.sub_dollar import SubDollarStrategy
+from python.models import Market, WindowData
 from python.strategy.late_window import LateWindowStrategy
+from python.strategy.sub_dollar import SubDollarStrategy
 
 
 class TestSubDollarStrategy:

@@ -44,8 +44,76 @@ services:
       GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
     volumes:
       - grafana-data:/var/lib/grafana
-      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
     depends_on: [clickhouse, prometheus]
+
+  # --- Production profile: application services ---
+  polybot-python:
+    profiles: ["production"]
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.python
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - CLICKHOUSE_URL=http://clickhouse:8123
+      - CLICKHOUSE_DB=polymarket
+      - TRADING_MODE=${TRADING_MODE:-paper}
+      - MAX_EXPOSURE_USD=${MAX_EXPOSURE_USD:-100}
+      - POLYMARKET_PRIVATE_KEY=${POLYMARKET_PRIVATE_KEY:-}
+      - POLYMARKET_API_KEY=${POLYMARKET_API_KEY:-}
+      - POLYMARKET_API_SECRET=${POLYMARKET_API_SECRET:-}
+      - POLYMARKET_API_PASSPHRASE=${POLYMARKET_API_PASSPHRASE:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - CEREBRAS_API_KEY=${CEREBRAS_API_KEY:-}
+      - FRED_API_KEY=${FRED_API_KEY:-}
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL:-}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - POLYMARKET_PROXY=${POLYMARKET_PROXY:-}
+      - VPN_ENABLED=${VPN_ENABLED:-true}
+      - HEALTH_CHECK_PORT=8080
+    ports: ["8080:8080"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  polybot-rust:
+    profiles: ["production"]
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.rust
+    environment:
+      - REDIS_URL=redis://redis:6379
+      - CLICKHOUSE_URL=http://clickhouse:8123
+      - CLICKHOUSE_DB=polymarket
+      - POLYMARKET_PRIVATE_KEY=${POLYMARKET_PRIVATE_KEY:-}
+      - POLYMARKET_API_KEY=${POLYMARKET_API_KEY:-}
+      - POLYMARKET_API_SECRET=${POLYMARKET_API_SECRET:-}
+      - POLYMARKET_API_PASSPHRASE=${POLYMARKET_API_PASSPHRASE:-}
+      - POLYMARKET_PROXY=${POLYMARKET_PROXY:-}
+      - RUST_LOG=${RUST_LOG:-info}
+    ports: ["3001:3001"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:3001/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
 
 volumes:
   redis-data:

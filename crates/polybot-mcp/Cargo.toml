@@ -6,10 +6,15 @@ license.workspace = true
 
 [dependencies]
 polybot-core = { path = "../polybot-core" }
+polybot-execution = { path = "../polybot-execution" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 tracing-subscriber = { workspace = true }
+rust_decimal = { workspace = true }
 axum = "0.8"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

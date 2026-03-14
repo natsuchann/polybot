@@ -17,10 +17,10 @@ class OnlineLearner:
     """
 
     def __init__(self, learning_rate: float = 0.01, drift_delta: float = 0.002) -> None:
-        from river import drift, linear_model, preprocessing  # type: ignore[import-untyped]
+        from river import drift, linear_model, optim, preprocessing  # type: ignore[import-untyped]
 
         self._scaler = preprocessing.StandardScaler()
-        self._model: Any = linear_model.LogisticRegression(lr=learning_rate)
+        self._model: Any = linear_model.LogisticRegression(optimizer=optim.SGD(learning_rate))
         self._pipeline: Any = self._scaler | self._model
         self._drift_detector: Any = drift.ADWIN(delta=drift_delta)
         self._n_samples: int = 0

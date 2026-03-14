@@ -50,6 +50,13 @@ class RedisBridge:
             await self._redis.publish(ORDER_CHANNEL, orjson.dumps(order_data))
             logger.debug("redis_bridge.order_published", data=order_data)
 
+    async def publish_cancel_all(self) -> None:
+        """Publish a cancel-all-orders command to the Rust execution engine."""
+        if self._redis:
+            payload: dict[str, Any] = {"action": "cancel_all"}
+            await self._redis.publish(ORDER_CHANNEL, orjson.dumps(payload))
+            logger.info("redis_bridge.cancel_all_published")
+
     async def start(self) -> None:
         """Start listening to all channels."""
         if not self._redis:

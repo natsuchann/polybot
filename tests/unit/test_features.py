@@ -4,15 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-import numpy as np
-import pytest
-
-from python.models import OrderbookLevel
 from python.data.feature_eng import (
+    momentum,
     orderbook_imbalance,
     time_to_expiry_features,
-    momentum,
 )
+from python.models import OrderbookLevel
 
 
 class TestOrderbookImbalance:

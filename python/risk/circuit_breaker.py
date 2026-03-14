@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 
 import structlog
 
@@ -48,6 +49,7 @@ class CircuitBreaker:
         self._daily_pnl: Decimal = Decimal("0")
         self._weekly_pnl: Decimal = Decimal("0")
         self._total_trades: int = 0
+        self._halted: bool = False
 
     # ------------------------------------------------------------------
     # Public API
@@ -55,6 +57,9 @@ class CircuitBreaker:
 
     def check(self, trade_pnl: Decimal) -> CircuitAction:
         """Record a trade result and return the appropriate action."""
+        if self._halted:
+            return CircuitAction.HALT
+
         self._total_trades += 1
         self._daily_pnl += trade_pnl
         self._weekly_pnl += trade_pnl
@@ -76,11 +81,42 @@ class CircuitBreaker:
         )
         return action
 
+    def force_halt(
+        self,
+        *,
+        positions: dict[str, Any] | None = None,
+        reason: str = "manual",
+    ) -> None:
+        """Immediately enter HALT state regardless of current metrics.
+
+        Parameters
+        ----------
+        positions:
+            Optional snapshot of current positions to log alongside the halt event.
+        reason:
+            Human-readable reason for the forced halt.
+        """
+        self._halted = True
+        logger.error(
+            "circuit_breaker.force_halt",
+            reason=reason,
+            daily_pnl=str(self._daily_pnl),
+            weekly_pnl=str(self._weekly_pnl),
+            consec_losses=self._consecutive_losses,
+            positions=positions,
+        )
+
+    @property
+    def is_halted(self) -> bool:
+        """Return ``True`` if the circuit breaker has been force-halted."""
+        return self._halted
+
     def reset(self) -> None:
         """Reset all counters (e.g. at the start of a new day)."""
         self._consecutive_losses = 0
         self._daily_pnl = Decimal("0")
         self._total_trades = 0
+        self._halted = False
         logger.info("circuit_breaker.reset")
 
     def reset_weekly(self) -> None:

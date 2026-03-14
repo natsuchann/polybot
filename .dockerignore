@@ -1,0 +1,16 @@
+.git
+target/
+.venv/
+__pycache__/
+*.pyc
+data/
+.env
+*.parquet
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+*.egg-info/
+dist/
+build/
+.tox/

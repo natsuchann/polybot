@@ -59,16 +59,34 @@ class BulkCollector:
                 resp = await self._client.get(f"{GAMMA_BASE}/markets", params=params)
                 resp.raise_for_status()
                 return resp.json()
+            except httpx.HTTPStatusError as e:
+                status = e.response.status_code
+                body = e.response.text[:200]
+                logger.warning(
+                    "markets.http_error",
+                    status=status,
+                    body=body,
+                    offset=params.get("offset"),
+                    attempt=attempt + 1,
+                )
+                if attempt < retries - 1 and (status == 429 or status >= 500):
+                    await asyncio.sleep(2 ** (attempt + 1))
+                    continue
+                self._stats["errors"] += 1
+                return []
             except Exception as e:
+                logger.warning(
+                    "markets.fetch_error",
+                    error=repr(e),
+                    offset=params.get("offset"),
+                    attempt=attempt + 1,
+                )
                 if attempt < retries - 1:
-                    wait = 2**attempt
-                    print(f"  Retry {attempt + 1}/{retries} after {wait}s: {e!r}")
-                    await asyncio.sleep(wait)
+                    await asyncio.sleep(2**attempt)
                 else:
-                    print(
-                        f"  Failed after {retries} retries at offset {params.get('offset')}: {e!r}"
-                    )
+                    self._stats["errors"] += 1
                     return []
+        return []
 
     async def fetch_all_markets(self) -> pl.DataFrame:
         """Fetch ALL active + closed markets from Gamma API with pagination."""
@@ -103,16 +121,17 @@ class BulkCollector:
                 offset += batch_size
 
                 if offset % 5000 == 0:
-                    print(f"  [{phase}] {offset} fetched, {len(all_markets)} total")
+                    total = len(all_markets)
+                    logger.info("markets.progress", phase=phase, offset=offset, total=total)
 
                 if len(batch) < batch_size:
                     break
                 await asyncio.sleep(REQUEST_DELAY)
 
-            print(f"  {phase} phase done: {len(all_markets)} total markets")
+            logger.info("markets.phase_done", phase=phase, total=len(all_markets))
 
         self._stats["markets"] = len(all_markets)
-        print(f"Total markets fetched: {len(all_markets)}")
+        logger.info("markets.fetched", total=len(all_markets))
 
         # Save incrementally — don't lose data on later crash
         df = self._markets_to_dataframe(all_markets)
@@ -170,21 +189,69 @@ class BulkCollector:
 
     # ---- Orderbook Collection (concurrent) ----
 
-    async def fetch_orderbook(self, token_id: str) -> dict[str, Any] | None:
-        """Fetch orderbook for a single token."""
-        async with self._semaphore:
+    async def _fetch_with_retry(
+        self,
+        url: str,
+        params: dict[str, Any],
+        label: str,
+        retries: int = 3,
+    ) -> httpx.Response | None:
+        """Generic fetch with exponential backoff retry and error logging."""
+        for attempt in range(retries):
             try:
-                resp = await self._client.get(
-                    f"{CLOB_BASE}/book",
-                    params={"token_id": token_id},
-                )
+                resp = await self._client.get(url, params=params)
                 resp.raise_for_status()
-                data: dict[str, Any] = resp.json()
-                self._stats["orderbooks"] += 1
-                return {"token_id": token_id, **data}
-            except Exception:
+                return resp
+            except httpx.HTTPStatusError as e:
+                status = e.response.status_code
+                body = e.response.text[:200]
+                logger.warning(
+                    f"{label}.http_error",
+                    status=status,
+                    body=body,
+                    attempt=attempt + 1,
+                    retries=retries,
+                    params=params,
+                )
+                if status == 429 or status >= 500:
+                    wait = 2 ** (attempt + 1)
+                    await asyncio.sleep(wait)
+                    continue
                 self._stats["errors"] += 1
                 return None
+            except (httpx.TimeoutException, httpx.ConnectError) as e:
+                logger.warning(
+                    f"{label}.network_error",
+                    error=repr(e),
+                    attempt=attempt + 1,
+                    retries=retries,
+                )
+                if attempt < retries - 1:
+                    await asyncio.sleep(2 ** (attempt + 1))
+                    continue
+                self._stats["errors"] += 1
+                return None
+            except Exception as e:
+                logger.error(f"{label}.unexpected_error", error=repr(e), params=params)
+                self._stats["errors"] += 1
+                return None
+        logger.warning(f"{label}.exhausted_retries", retries=retries, params=params)
+        self._stats["errors"] += 1
+        return None
+
+    async def fetch_orderbook(self, token_id: str) -> dict[str, Any] | None:
+        """Fetch orderbook for a single token with retry."""
+        async with self._semaphore:
+            resp = await self._fetch_with_retry(
+                f"{CLOB_BASE}/book",
+                {"token_id": token_id},
+                "orderbook",
+            )
+            if resp is None:
+                return None
+            data: dict[str, Any] = resp.json()
+            self._stats["orderbooks"] += 1
+            return {"token_id": token_id, **data}
 
     async def fetch_all_orderbooks(self, token_ids: list[str]) -> pl.DataFrame:
         """Fetch orderbooks for all tokens concurrently."""
@@ -225,21 +292,18 @@ class BulkCollector:
     # ---- Trade History (CLOB API) ----
 
     async def fetch_trades(self, token_id: str, limit: int = 500) -> list[dict[str, Any]]:
-        """Fetch recent trades for a token."""
+        """Fetch recent trades for a token with retry."""
         async with self._semaphore:
-            try:
-                # The CLOB trades endpoint
-                resp = await self._client.get(
-                    f"{CLOB_BASE}/trades",
-                    params={"token_id": token_id, "limit": limit},
-                )
-                resp.raise_for_status()
-                trades = resp.json()
-                self._stats["trades"] += len(trades) if isinstance(trades, list) else 0
-                return trades if isinstance(trades, list) else []
-            except Exception:
-                self._stats["errors"] += 1
+            resp = await self._fetch_with_retry(
+                f"{CLOB_BASE}/trades",
+                {"token_id": token_id, "limit": limit},
+                "trades",
+            )
+            if resp is None:
                 return []
+            trades = resp.json()
+            self._stats["trades"] += len(trades) if isinstance(trades, list) else 0
+            return trades if isinstance(trades, list) else []
 
     async def fetch_all_trades(self, token_ids: list[str]) -> pl.DataFrame:
         """Fetch trades for all tokens concurrently."""
@@ -277,22 +341,20 @@ class BulkCollector:
     # ---- Price History (time series) ----
 
     async def fetch_price_history(self, token_id: str, fidelity: int = 60) -> list[dict[str, Any]]:
-        """Fetch OHLC price history for a token.
+        """Fetch OHLC price history for a token with retry.
 
         fidelity: candle size in minutes (1, 5, 15, 60, 1440)
         """
         async with self._semaphore:
-            try:
-                resp = await self._client.get(
-                    f"{CLOB_BASE}/prices-history",
-                    params={"market": token_id, "interval": "max", "fidelity": fidelity},
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                return data.get("history", []) if isinstance(data, dict) else []
-            except Exception:
-                self._stats["errors"] += 1
+            resp = await self._fetch_with_retry(
+                f"{CLOB_BASE}/prices-history",
+                {"market": token_id, "interval": "max", "fidelity": fidelity},
+                "prices",
+            )
+            if resp is None:
                 return []
+            data = resp.json()
+            return data.get("history", []) if isinstance(data, dict) else []
 
     async def fetch_all_price_histories(
         self,
@@ -354,20 +416,21 @@ class BulkCollector:
     # ---- Full Collection Run ----
 
     async def run_full_collection(self) -> dict[str, pl.DataFrame]:
-        """Run a complete data collection cycle.
+        """Run a complete data collection cycle for ALL markets.
 
         Returns dict of DataFrames: markets, orderbooks, trades, prices.
         All are also saved to Parquet.
         """
+        # Ensure output directories exist
+        PARQUET_DIR.mkdir(parents=True, exist_ok=True)
+
         start = time.monotonic()
         logger.info("collection.starting")
 
-        # 1. Fetch all markets
+        # 1. Fetch all markets (already saves incrementally inside fetch_all_markets)
         markets_df = await self.fetch_all_markets()
-        self.save_latest_parquet(markets_df, "markets")
-        self.save_parquet(markets_df, "markets")
 
-        # Get token IDs for active markets with volume
+        # Get token IDs for ALL active markets with volume
         active = markets_df.filter((pl.col("active") == True) & (pl.col("volume") > 0))  # noqa: E712
         yes_tokens: list[str] = active["yes_token_id"].to_list()
         no_tokens: list[str] = active["no_token_id"].to_list()
@@ -375,18 +438,19 @@ class BulkCollector:
 
         logger.info("collection.tokens", active_markets=len(active), tokens=len(all_tokens))
 
-        # 2. Fetch orderbooks (only for top markets by volume to be practical)
-        top_tokens = [t for t in yes_tokens[:200] + no_tokens[:200] if t]  # Top 200 markets
-        orderbooks_df = await self.fetch_all_orderbooks(top_tokens)
+        # 2. Fetch orderbooks for ALL active tokens
+        orderbooks_df = await self.fetch_all_orderbooks(all_tokens)
         if len(orderbooks_df) > 0:
             self.save_latest_parquet(orderbooks_df, "orderbooks")
+            self.save_parquet(orderbooks_df, "orderbooks")
 
-        # 3. Fetch trades for top markets
-        trades_df = await self.fetch_all_trades(top_tokens[:100])  # Top 100 for trades
+        # 3. Fetch trades for ALL active tokens
+        trades_df = await self.fetch_all_trades(all_tokens)
         if len(trades_df) > 0:
             self.save_latest_parquet(trades_df, "trades")
+            self.save_parquet(trades_df, "trades")
 
-        # 4. Fetch price history for ALL markets (this is the big one for backtesting)
+        # 4. Fetch price history for ALL tokens
         prices_df = await self.fetch_all_price_histories(all_tokens)
         if len(prices_df) > 0:
             self.save_latest_parquet(prices_df, "prices")

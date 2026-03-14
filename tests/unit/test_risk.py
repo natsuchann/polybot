@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-import pytest
-
 from python.models import CircuitAction, Side
 from python.risk.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
 from python.risk.exposure import ExposureManager

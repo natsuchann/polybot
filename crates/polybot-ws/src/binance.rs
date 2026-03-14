@@ -261,3 +261,294 @@ impl BinanceWsClient {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ========================================================================
+    // RawBinanceTicker deserialization tests
+    // ========================================================================
+
+    #[test]
+    fn test_parse_raw_ticker_full() {
+        let json = r#"{
+            "e": "24hrTicker",
+            "E": 1700000000000,
+            "s": "BTCUSDT",
+            "b": "43250.10",
+            "a": "43251.50",
+            "c": "43250.75",
+            "q": "1234567890.50"
+        }"#;
+
+        let raw: RawBinanceTicker = serde_json::from_str(json).unwrap();
+        assert_eq!(raw.event_type, "24hrTicker");
+        assert_eq!(raw.event_time, 1700000000000);
+        assert_eq!(raw.symbol, "BTCUSDT");
+        assert_eq!(raw.bid_price, "43250.10");
+        assert_eq!(raw.ask_price, "43251.50");
+        assert_eq!(raw.last_price, "43250.75");
+        assert_eq!(raw.volume, "1234567890.50");
+    }
+
+    #[test]
+    fn test_parse_raw_ticker_ethusdt() {
+        let json = r#"{
+            "e": "24hrTicker",
+            "E": 1700000001000,
+            "s": "ETHUSDT",
+            "b": "2250.10",
+            "a": "2250.90",
+            "c": "2250.50",
+            "q": "98765432.10"
+        }"#;
+
+        let raw: RawBinanceTicker = serde_json::from_str(json).unwrap();
+        assert_eq!(raw.symbol, "ETHUSDT");
+        assert_eq!(raw.last_price, "2250.50");
+    }
+
+    #[test]
+    fn test_parse_raw_ticker_solusdt() {
+        let json = r#"{
+            "e": "24hrTicker",
+            "E": 1700000002000,
+            "s": "SOLUSDT",
+            "b": "105.20",
+            "a": "105.30",
+            "c": "105.25",
+            "q": "55555555.00"
+        }"#;
+
+        let raw: RawBinanceTicker = serde_json::from_str(json).unwrap();
+        assert_eq!(raw.symbol, "SOLUSDT");
+        assert_eq!(raw.bid_price, "105.20");
+        assert_eq!(raw.ask_price, "105.30");
+    }
+
+    #[test]
+    fn test_parse_raw_ticker_missing_field_fails() {
+        // Missing "c" (last_price)
+        let json = r#"{
+            "e": "24hrTicker",
+            "E": 1700000000000,
+            "s": "BTCUSDT",
+            "b": "43250.10",
+            "a": "43251.50",
+            "q": "1234567890.50"
+        }"#;
+
+        let result = serde_json::from_str::<RawBinanceTicker>(json);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_raw_ticker_empty_json_fails() {
+        let result = serde_json::from_str::<RawBinanceTicker>("{}");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_raw_ticker_wrong_event_type_string() {
+        // Parser should still succeed -- event_type is just a string field.
+        let json = r#"{
+            "e": "aggTrade",
+            "E": 1700000000000,
+            "s": "BTCUSDT",
+            "b": "0",
+            "a": "0",
+            "c": "0",
+            "q": "0"
+        }"#;
+
+        let raw: RawBinanceTicker = serde_json::from_str(json).unwrap();
+        assert_eq!(raw.event_type, "aggTrade");
+    }
+
+    // ========================================================================
+    // RawBinanceTicker -> TickerUpdate conversion
+    // ========================================================================
+
+    #[test]
+    fn test_raw_to_ticker_conversion() {
+        let raw = RawBinanceTicker {
+            event_type: "24hrTicker".into(),
+            event_time: 1700000000000,
+            symbol: "BTCUSDT".into(),
+            bid_price: "43250.10".into(),
+            ask_price: "43251.50".into(),
+            last_price: "43250.75".into(),
+            volume: "1234567890.50".into(),
+        };
+
+        let ticker: TickerUpdate = raw.into();
+        assert_eq!(ticker.symbol, "BTCUSDT");
+        assert_eq!(ticker.bid_price, "43250.10");
+        assert_eq!(ticker.ask_price, "43251.50");
+        assert_eq!(ticker.last_price, "43250.75");
+        assert_eq!(ticker.volume, "1234567890.50");
+        assert_eq!(ticker.event_time, 1700000000000);
+    }
+
+    #[test]
+    fn test_raw_to_ticker_preserves_all_fields() {
+        let raw = RawBinanceTicker {
+            event_type: "24hrTicker".into(),
+            event_time: 42,
+            symbol: "X".into(),
+            bid_price: "1".into(),
+            ask_price: "2".into(),
+            last_price: "3".into(),
+            volume: "4".into(),
+        };
+
+        let ticker: TickerUpdate = raw.into();
+        assert_eq!(ticker.symbol, "X");
+        assert_eq!(ticker.bid_price, "1");
+        assert_eq!(ticker.ask_price, "2");
+        assert_eq!(ticker.last_price, "3");
+        assert_eq!(ticker.volume, "4");
+        assert_eq!(ticker.event_time, 42);
+    }
+
+    // ========================================================================
+    // TickerUpdate serialization round-trip
+    // ========================================================================
+
+    #[test]
+    fn test_ticker_serialize_deserialize_roundtrip() {
+        let ticker = TickerUpdate {
+            symbol: "SOLUSDT".into(),
+            bid_price: "105.20".into(),
+            ask_price: "105.30".into(),
+            last_price: "105.25".into(),
+            volume: "55555555.00".into(),
+            event_time: 1700000000000,
+        };
+
+        let json = serde_json::to_string(&ticker).unwrap();
+        let restored: TickerUpdate = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.symbol, "SOLUSDT");
+        assert_eq!(restored.bid_price, "105.20");
+        assert_eq!(restored.last_price, "105.25");
+        assert_eq!(restored.event_time, 1700000000000);
+    }
+
+    // ========================================================================
+    // BinanceMessage classification via JSON parsing
+    // ========================================================================
+
+    #[test]
+    fn test_valid_ticker_json_parses_as_ticker() {
+        let json = r#"{
+            "e": "24hrTicker",
+            "E": 1700000000000,
+            "s": "BTCUSDT",
+            "b": "43250.10",
+            "a": "43251.50",
+            "c": "43250.75",
+            "q": "1234567890.50"
+        }"#;
+
+        match serde_json::from_str::<RawBinanceTicker>(json) {
+            Ok(raw) => {
+                let msg = BinanceMessage::Ticker(raw.into());
+                match msg {
+                    BinanceMessage::Ticker(t) => assert_eq!(t.symbol, "BTCUSDT"),
+                    _ => panic!("expected Ticker"),
+                }
+            }
+            Err(_) => panic!("should parse successfully"),
+        }
+    }
+
+    #[test]
+    fn test_non_ticker_json_falls_through() {
+        // Subscription confirmation from Binance
+        let json = r#"{"result": null, "id": 1}"#;
+
+        let result = serde_json::from_str::<RawBinanceTicker>(json);
+        assert!(result.is_err());
+        // In the real client this becomes BinanceMessage::Unknown
+    }
+
+    // ========================================================================
+    // Edge cases
+    // ========================================================================
+
+    #[test]
+    fn test_zero_values_parse() {
+        let json = r#"{
+            "e": "24hrTicker",
+            "E": 0,
+            "s": "TESTUSDT",
+            "b": "0.00000000",
+            "a": "0.00000000",
+            "c": "0.00000000",
+            "q": "0.00000000"
+        }"#;
+
+        let raw: RawBinanceTicker = serde_json::from_str(json).unwrap();
+        let ticker: TickerUpdate = raw.into();
+        assert_eq!(ticker.bid_price, "0.00000000");
+        assert_eq!(ticker.ask_price, "0.00000000");
+        assert_eq!(ticker.last_price, "0.00000000");
+        assert_eq!(ticker.volume, "0.00000000");
+        assert_eq!(ticker.event_time, 0);
+    }
+
+    #[test]
+    fn test_extra_fields_ignored() {
+        // Binance messages often contain extra fields we don't map
+        let json = r#"{
+            "e": "24hrTicker",
+            "E": 1700000000000,
+            "s": "BTCUSDT",
+            "b": "43250.10",
+            "a": "43251.50",
+            "c": "43250.75",
+            "q": "1234567890.50",
+            "p": "-100.00",
+            "P": "-0.23",
+            "w": "43300.00",
+            "x": "43350.75",
+            "Q": "0.01",
+            "B": "10.50",
+            "o": "43350.75",
+            "h": "43500.00",
+            "l": "43100.00",
+            "v": "28960.12",
+            "O": 0,
+            "C": 86399999,
+            "F": 1000000,
+            "L": 1100000,
+            "n": 100000
+        }"#;
+
+        let raw: RawBinanceTicker = serde_json::from_str(json).unwrap();
+        assert_eq!(raw.symbol, "BTCUSDT");
+        assert_eq!(raw.bid_price, "43250.10");
+    }
+
+    #[test]
+    fn test_default_symbols_constant() {
+        assert!(DEFAULT_SYMBOLS.contains(&"btcusdt"));
+        assert!(DEFAULT_SYMBOLS.contains(&"ethusdt"));
+        assert!(DEFAULT_SYMBOLS.contains(&"solusdt"));
+        assert_eq!(DEFAULT_SYMBOLS.len(), 3);
+    }
+
+    #[test]
+    fn test_client_not_connected_by_default() {
+        let client = BinanceWsClient::new();
+        assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn test_client_with_custom_url() {
+        let client = BinanceWsClient::with_url("wss://custom.endpoint/ws");
+        assert!(!client.is_connected());
+        assert_eq!(client.url, "wss://custom.endpoint/ws");
+    }
+}

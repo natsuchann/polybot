@@ -185,3 +185,141 @@ def garman_klass_volatility(ohlc: Sequence[OHLC]) -> float:
     if n == 0:
         return 0.0
     return math.sqrt(var_sum / n)
+
+
+# ---------------------------------------------------------------------------
+# VWAP (Volume-Weighted Average Price)
+# ---------------------------------------------------------------------------
+
+
+def vwap(trades: Sequence[Trade]) -> float:
+    """Compute Volume-Weighted Average Price from a sequence of trades.
+
+    VWAP = sum(price_i * quantity_i) / sum(quantity_i)
+    """
+    if not trades:
+        return 0.0
+
+    total_pq = 0.0
+    total_q = 0.0
+    for t in trades:
+        price = float(t.price)
+        qty = float(t.quantity)
+        total_pq += price * qty
+        total_q += qty
+
+    if total_q == 0:
+        return 0.0
+    return total_pq / total_q
+
+
+# ---------------------------------------------------------------------------
+# Spread features
+# ---------------------------------------------------------------------------
+
+
+def spread_features(
+    bids: Sequence[OrderbookLevel],
+    asks: Sequence[OrderbookLevel],
+) -> dict[str, float]:
+    """Compute bid-ask spread features.
+
+    Returns:
+        spread_abs: absolute spread (best_ask - best_bid)
+        spread_pct: spread as percentage of midprice
+        mid_price: midprice between best bid and best ask
+    """
+    if not bids or not asks:
+        return {"spread_abs": 0.0, "spread_pct": 0.0, "mid_price": 0.0}
+
+    best_bid = float(bids[0].price)
+    best_ask = float(asks[0].price)
+    spread_abs = best_ask - best_bid
+    mid = (best_bid + best_ask) / 2.0
+
+    spread_pct = spread_abs / mid if mid > 0 else 0.0
+
+    return {
+        "spread_abs": spread_abs,
+        "spread_pct": spread_pct,
+        "mid_price": mid,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Volatility features (rolling std of returns)
+# ---------------------------------------------------------------------------
+
+
+def volatility_features(
+    prices: Sequence[float],
+    windows: list[int] | None = None,
+) -> dict[str, float]:
+    """Compute rolling volatility (standard deviation of returns) over
+    multiple look-back windows.
+
+    Returns a dict like ``{"vol_5": 0.02, "vol_10": 0.015, ...}``.
+    """
+    if windows is None:
+        windows = [5, 10, 20]
+
+    arr = np.array(prices, dtype=np.float64)
+    result: dict[str, float] = {}
+
+    if len(arr) < 2:
+        for w in windows:
+            result[f"vol_{w}"] = 0.0
+        return result
+
+    # Compute log returns
+    if np.all(arr > 0):
+        returns = np.diff(np.log(arr[arr > 0]))
+    else:
+        returns = np.diff(arr) / (arr[:-1] + 1e-10)
+
+    for w in windows:
+        if len(returns) < w:
+            result[f"vol_{w}"] = 0.0
+        else:
+            result[f"vol_{w}"] = float(np.std(returns[-w:], ddof=1))
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Feature builder — combines all features into a single vector
+# ---------------------------------------------------------------------------
+
+
+def build_feature_vector(
+    trades: Sequence[Trade],
+    bids: Sequence[OrderbookLevel],
+    asks: Sequence[OrderbookLevel],
+    prices: Sequence[float],
+    expiry_time: datetime | None = None,
+) -> dict[str, float]:
+    """Build a complete feature vector from raw market data.
+
+    Combines orderbook imbalance, VPIN, Kyle's lambda, spread features,
+    momentum, volatility, VWAP, and time-to-expiry into a single dict.
+    """
+    features: dict[str, float] = {}
+
+    # Orderbook features
+    features["obi"] = orderbook_imbalance(bids, asks)
+    features.update(spread_features(bids, asks))
+
+    # Trade-based features
+    features["vpin"] = vpin(trades)
+    features["kyle_lambda"] = kyle_lambda(trades)
+    features["vwap"] = vwap(trades)
+
+    # Price-based features
+    features.update(momentum(prices))
+    features.update(volatility_features(prices))
+
+    # Time features
+    if expiry_time is not None:
+        features.update(time_to_expiry_features(expiry_time))
+
+    return features

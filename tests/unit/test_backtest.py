@@ -13,10 +13,8 @@ Verifies:
 from __future__ import annotations
 
 from decimal import Decimal
-from datetime import datetime
 
 import polars as pl
-import pytest
 
 from python.backtest.engine import (
     BacktestConfig,
@@ -24,7 +22,6 @@ from python.backtest.engine import (
     CorrelationBacktester,
     PortfolioTracker,
     SubDollarBacktester,
-    VectorStrategy,
     _equity_to_returns,
     _scalar_fee,
 )
@@ -32,14 +29,13 @@ from python.backtest.fees import PolymarketFeeModel, vectorized_fee
 from python.backtest.metrics import (
     max_drawdown,
     max_drawdown_pl,
+    profit_factor_pl,
     sharpe_ratio,
     sharpe_ratio_pl,
     sortino_ratio,
     sortino_ratio_pl,
     win_rate_pl,
-    profit_factor_pl,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -159,7 +155,7 @@ class TestVectorizedFees:
             vectorized_fee(pl.col("price"), pl.col("quantity")).alias("fee")
         )
         fees = result["fee"].to_list()
-        for p, computed in zip(prices, fees):
+        for p, computed in zip(prices, fees, strict=False):
             expected = float(
                 PolymarketFeeModel.calculate_fee(Decimal(str(p)), Decimal("1"))
             )
@@ -281,10 +277,7 @@ class TestPortfolioTracker:
             q = trades["quantity"][i]
             r = trades["resolution"][i]
             fee = q * 0.25 * p * (1 - p) ** 2
-            if trades["side"][i] == "buy":
-                expected = r * q - p * q - fee
-            else:
-                expected = p * q - r * q - fee
+            expected = r * q - p * q - fee if trades["side"][i] == "buy" else p * q - r * q - fee
             assert abs(result["pnl"][i] - expected) < 1e-6
 
     def test_empty_trades(self) -> None:

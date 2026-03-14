@@ -24,7 +24,7 @@ thiserror = "2"
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 redis = { version = "1", features = ["tokio-comp", "aio"] }
 clickhouse = { version = "0.14", features = ["inserter"] }
-alloy = { version = "1", features = ["full"] }
+alloy = { version = "1", features = ["full", "eip712"] }
 chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = { version = "1", features = ["serde-with-str"] }
 uuid = { version = "1", features = ["v4", "serde"] }
