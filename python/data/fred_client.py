@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
 import structlog
@@ -57,11 +56,14 @@ class FREDClient:
             params["observation_end"] = observation_end
 
         # Series metadata
-        meta_resp = requests.get(f"{_FRED_BASE}/series", params={
-            "series_id": series_id,
-            "api_key": self.api_key,
-            "file_type": "json",
-        })
+        meta_resp = requests.get(
+            f"{_FRED_BASE}/series",
+            params={
+                "series_id": series_id,
+                "api_key": self.api_key,
+                "file_type": "json",
+            },
+        )
         meta_resp.raise_for_status()
         meta = meta_resp.json().get("seriess", [{}])[0]
         title = meta.get("title", "")

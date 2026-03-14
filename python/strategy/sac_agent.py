@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import structlog
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 logger = structlog.get_logger()
 
@@ -15,8 +17,10 @@ logger = structlog.get_logger()
 # Data models
 # ---------------------------------------------------------------------------
 
+
 class Action(BaseModel):
     """Output of the SAC agent."""
+
     strategy_indices: list[int] = Field(default_factory=list)
     allocations: list[float] = Field(default_factory=list)
 
@@ -35,6 +39,7 @@ class SACConfig(BaseModel):
 # ---------------------------------------------------------------------------
 # Custom Gymnasium environment
 # ---------------------------------------------------------------------------
+
 
 def _make_env(config: SACConfig) -> Any:
     """Build a PolymarketEnv gymnasium environment."""
@@ -86,7 +91,9 @@ def _make_env(config: SACConfig) -> Any:
             self._data = data
             self._max_steps = len(data) - 1
 
-        def reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[np.ndarray, dict]:
+        def reset(
+            self, *, seed: int | None = None, options: dict | None = None
+        ) -> tuple[np.ndarray, dict]:
             super().reset(seed=seed)
             self._step_count = 0
             self._prev_sharpe_num = 0.0
@@ -113,24 +120,35 @@ def _make_env(config: SACConfig) -> Any:
             if self._data is not None and self._step_count < len(self._data):
                 next_features = self._data[self._step_count].astype(np.float32)
             else:
-                next_features = self._state + np.random.randn(self.state_dim).astype(np.float32) * 0.01
+                next_features = (
+                    self._state + np.random.randn(self.state_dim).astype(np.float32) * 0.01
+                )
 
             # Proxy portfolio return: weighted sum of feature changes
-            ret = float(np.dot(alloc[:min(len(alloc), self.state_dim)],
-                               (next_features - self._state)[:len(alloc)])) * 0.01
+            ret = (
+                float(
+                    np.dot(
+                        alloc[: min(len(alloc), self.state_dim)],
+                        (next_features - self._state)[: len(alloc)],
+                    )
+                )
+                * 0.01
+            )
             self._cumulative_return += ret
             self._peak = max(self._peak, self._cumulative_return)
 
             # Differential Sharpe Ratio update
-            delta_A = ret - self._prev_sharpe_num
-            delta_B = ret ** 2 - self._prev_sharpe_den
+            delta_a = ret - self._prev_sharpe_num
+            delta_b = ret**2 - self._prev_sharpe_den
             eta = 0.01
-            self._prev_sharpe_num += eta * delta_A
-            self._prev_sharpe_den += eta * delta_B
+            self._prev_sharpe_num += eta * delta_a
+            self._prev_sharpe_den += eta * delta_b
 
-            denom = self._prev_sharpe_den - self._prev_sharpe_num ** 2
+            denom = self._prev_sharpe_den - self._prev_sharpe_num**2
             if denom > 1e-8:
-                dsr = (delta_A * self._prev_sharpe_den - 0.5 * self._prev_sharpe_num * delta_B) / (denom ** 1.5)
+                dsr = (delta_a * self._prev_sharpe_den - 0.5 * self._prev_sharpe_num * delta_b) / (
+                    denom**1.5
+                )
             else:
                 dsr = 0.0
 
@@ -148,6 +166,7 @@ def _make_env(config: SACConfig) -> Any:
 # ---------------------------------------------------------------------------
 # SAC Meta-Controller
 # ---------------------------------------------------------------------------
+
 
 class SACMetaController:
     """Soft Actor-Critic meta-controller that learns to allocate capital

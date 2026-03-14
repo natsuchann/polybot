@@ -8,7 +8,7 @@ from typing import Any
 
 import structlog
 
-from python.models import Trade, Side
+from python.models import Side, Trade
 
 logger = structlog.get_logger()
 

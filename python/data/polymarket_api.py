@@ -90,7 +90,11 @@ class PolymarketClient:
     def get_trades(self, token_id: str, limit: int = 100) -> list[Trade]:
         """Fetch recent trades for a token."""
         client = self._ensure_client()
-        raw = client.get_trades(token_id=token_id, limit=limit) if hasattr(client, "get_trades") else []
+        raw = (
+            client.get_trades(token_id=token_id, limit=limit)
+            if hasattr(client, "get_trades")
+            else []
+        )
         trades: list[Trade] = []
         for t in raw:
             trades.append(

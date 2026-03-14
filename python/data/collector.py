@@ -50,73 +50,75 @@ class BulkCollector:
 
     # ---- Market Discovery (ALL markets) ----
 
+    async def _fetch_markets_page(
+        self, params: dict[str, Any], retries: int = 3
+    ) -> list[dict[str, Any]]:
+        """Fetch a single page of markets with retry logic."""
+        for attempt in range(retries):
+            try:
+                resp = await self._client.get(f"{GAMMA_BASE}/markets", params=params)
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as e:
+                if attempt < retries - 1:
+                    wait = 2**attempt
+                    print(f"  Retry {attempt + 1}/{retries} after {wait}s: {e!r}")
+                    await asyncio.sleep(wait)
+                else:
+                    print(
+                        f"  Failed after {retries} retries at offset {params.get('offset')}: {e!r}"
+                    )
+                    return []
+
     async def fetch_all_markets(self) -> pl.DataFrame:
-        """Fetch ALL active markets from Gamma API with pagination."""
+        """Fetch ALL active + closed markets from Gamma API with pagination."""
         all_markets: list[dict[str, Any]] = []
-        offset = 0
-        batch_size = 100
 
-        while True:
-            try:
-                resp = await self._client.get(
-                    f"{GAMMA_BASE}/markets",
-                    params={
+        for phase, filter_param in [("active", "active"), ("closed", "closed")]:
+            offset = 0
+            batch_size = 100
+            empty_count = 0
+
+            while True:
+                batch = await self._fetch_markets_page(
+                    {
                         "limit": batch_size,
                         "offset": offset,
-                        "active": "true",
+                        filter_param: "true",
                         "order": "volume",
                         "ascending": "false",
-                    },
+                    }
                 )
-                resp.raise_for_status()
-                batch = resp.json()
+
                 if not batch:
-                    break
+                    empty_count += 1
+                    if empty_count >= 2:
+                        break
+                    offset += batch_size
+                    await asyncio.sleep(0.5)
+                    continue
+
+                empty_count = 0
                 all_markets.extend(batch)
                 offset += batch_size
-                logger.info(
-                    "markets.batch", offset=offset, batch_size=len(batch), total=len(all_markets)
-                )
+
+                if offset % 5000 == 0:
+                    print(f"  [{phase}] {offset} fetched, {len(all_markets)} total")
+
                 if len(batch) < batch_size:
                     break
                 await asyncio.sleep(REQUEST_DELAY)
-            except Exception:
-                logger.exception("markets.fetch_error", offset=offset)
-                break
 
-        # Also fetch closed markets for historical backtesting
-        offset = 0
-        while True:
-            try:
-                resp = await self._client.get(
-                    f"{GAMMA_BASE}/markets",
-                    params={
-                        "limit": batch_size,
-                        "offset": offset,
-                        "closed": "true",
-                        "order": "volume",
-                        "ascending": "false",
-                    },
-                )
-                resp.raise_for_status()
-                batch = resp.json()
-                if not batch:
-                    break
-                all_markets.extend(batch)
-                offset += batch_size
-                logger.info("markets.closed_batch", offset=offset, total=len(all_markets))
-                if len(batch) < batch_size:
-                    break
-                await asyncio.sleep(REQUEST_DELAY)
-            except Exception:
-                logger.exception("markets.closed_fetch_error", offset=offset)
-                break
+            print(f"  {phase} phase done: {len(all_markets)} total markets")
 
         self._stats["markets"] = len(all_markets)
-        logger.info("markets.total", count=len(all_markets))
+        print(f"Total markets fetched: {len(all_markets)}")
 
-        # Convert to Polars DataFrame for fast processing
-        return self._markets_to_dataframe(all_markets)
+        # Save incrementally — don't lose data on later crash
+        df = self._markets_to_dataframe(all_markets)
+        self.save_latest_parquet(df, "markets")
+        self.save_parquet(df, "markets")
+        return df
 
     def _markets_to_dataframe(self, markets: list[dict[str, Any]]) -> pl.DataFrame:
         """Convert raw market dicts to a Polars DataFrame."""
@@ -274,9 +276,7 @@ class BulkCollector:
 
     # ---- Price History (time series) ----
 
-    async def fetch_price_history(
-        self, token_id: str, fidelity: int = 60
-    ) -> list[dict[str, Any]]:
+    async def fetch_price_history(self, token_id: str, fidelity: int = 60) -> list[dict[str, Any]]:
         """Fetch OHLC price history for a token.
 
         fidelity: candle size in minutes (1, 5, 15, 60, 1440)

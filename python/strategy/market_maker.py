@@ -24,7 +24,9 @@ _WIDEN_RATIO = 0.30
 _FORCE_REDUCE_RATIO = 0.40
 
 
-def _orderbook_imbalance(bids: list[OrderbookLevel], asks: list[OrderbookLevel], depth: int = 5) -> float:
+def _orderbook_imbalance(
+    bids: list[OrderbookLevel], asks: list[OrderbookLevel], depth: int = 5
+) -> float:
     """Compute imbalance in [-1, 1].  Positive ⇒ more bid pressure."""
     bid_vol = sum(float(b.quantity) for b in bids[:depth])
     ask_vol = sum(float(a.quantity) for a in asks[:depth])
@@ -172,9 +174,7 @@ class MarketMakerStrategy:
         spread = Decimal(str(self.base_spread_bps * multiplier / 10_000))
         return spread
 
-    def _force_reduce_orders(
-        self, mid: Decimal, position: Position, market_id: str
-    ) -> list[Order]:
+    def _force_reduce_orders(self, mid: Decimal, position: Position, market_id: str) -> list[Order]:
         """Place aggressive orders to reduce inventory."""
         logger.warning(
             "market_maker.force_reduce",

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from typing import Any, Callable, Sequence, Type
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from python.models import WalkForwardResult
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 logger = structlog.get_logger()
 
@@ -25,7 +28,7 @@ class WalkForwardOptimizer:
 
     def run(
         self,
-        strategy_class: Type[Any],
+        strategy_class: type[Any],
         data: Sequence[dict[str, Any]],
         train_window: int = 252,
         test_window: int = 63,
@@ -55,6 +58,7 @@ class WalkForwardOptimizer:
             step_size = test_window
 
         if metric_fn is None:
+
             def metric_fn(strategy: Any, slice_: Sequence[dict]) -> float:  # type: ignore[misc]
                 return sum(float(r.get("return", 0.0)) for r in slice_)
 
@@ -78,7 +82,9 @@ class WalkForwardOptimizer:
             sampler = optuna.samplers.TPESampler(seed=self.seed)
             study = optuna.create_study(direction="maximize", sampler=sampler)
 
-            def _objective(trial: Any, ts: Sequence[dict] = train_slice) -> float:
+            def _objective(
+                trial: Any, ts: Sequence[dict] = train_slice, space: dict = space
+            ) -> float:
                 params = _suggest(trial, space)
                 strat = strategy_class(**params)
                 return metric_fn(strat, ts)  # type: ignore[misc]
@@ -118,6 +124,7 @@ class WalkForwardOptimizer:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _get_ts(record: dict[str, Any]) -> datetime:
     ts = record.get("timestamp")

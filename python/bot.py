@@ -6,10 +6,9 @@ import asyncio
 import os
 import signal
 import sys
-from decimal import Decimal
-from pathlib import Path
-
 import tomllib
+from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import structlog
 from aiohttp import web
@@ -17,14 +16,15 @@ from dotenv import load_dotenv
 from prometheus_client import Counter, Gauge, Histogram, generate_latest
 
 from python.bridge import RedisBridge
-from python.models import Market, Orderbook, Side
 from python.risk.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
 from python.risk.exposure import ExposureManager
-from python.strategy.sub_dollar import SubDollarStrategy
 from python.strategy.correlation import CorrelationStrategy
-from python.strategy.market_maker import MarketMakerStrategy
 from python.strategy.late_window import LateWindowStrategy
-from python.strategy.meta_controller import MetaController
+from python.strategy.market_maker import MarketMakerStrategy
+from python.strategy.sub_dollar import SubDollarStrategy
+
+if TYPE_CHECKING:
+    from python.models import Market
 
 logger = structlog.get_logger()
 
@@ -42,15 +42,19 @@ class Polybot:
         load_dotenv()
         self.config = self._load_config(config_path)
         self.bridge = RedisBridge(
-            redis_url=os.getenv("REDIS_URL", self.config.get("redis", {}).get("url", "redis://localhost:6379"))
+            redis_url=os.getenv(
+                "REDIS_URL", self.config.get("redis", {}).get("url", "redis://localhost:6379")
+            )
         )
 
         # Risk management
         risk_cfg = self.config.get("risk", {})
-        self.circuit_breaker = CircuitBreaker(CircuitBreakerConfig(
-            pause_after_losses=risk_cfg.get("circuit_breaker_consecutive_losses", 3),
-            daily_loss_limit=Decimal(str(risk_cfg.get("circuit_breaker_daily_loss_pct", -15))),
-        ))
+        self.circuit_breaker = CircuitBreaker(
+            CircuitBreakerConfig(
+                pause_after_losses=risk_cfg.get("circuit_breaker_consecutive_losses", 3),
+                daily_loss_limit=Decimal(str(risk_cfg.get("circuit_breaker_daily_loss_pct", -15))),
+            )
+        )
         self.exposure = ExposureManager(
             total_limit=Decimal(str(self.config["trading"].get("max_exposure_usd", 2000))),
         )
@@ -115,12 +119,14 @@ class Polybot:
     # --- Health check & metrics server ---
 
     async def _health_handler(self, request: web.Request) -> web.Response:
-        return web.json_response({
-            "status": "healthy",
-            "mode": self.config["trading"].get("mode", "paper"),
-            "strategies": list(self.strategies.keys()),
-            "exposure": str(self.exposure.get_total()),
-        })
+        return web.json_response(
+            {
+                "status": "healthy",
+                "mode": self.config["trading"].get("mode", "paper"),
+                "strategies": list(self.strategies.keys()),
+                "exposure": str(self.exposure.get_total()),
+            }
+        )
 
     async def _metrics_handler(self, request: web.Request) -> web.Response:
         return web.Response(body=generate_latest(), content_type="text/plain")
@@ -171,7 +177,7 @@ async def main() -> None:
 
     loop = asyncio.get_event_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        try:  # noqa: SIM105
             loop.add_signal_handler(sig, lambda: asyncio.create_task(bot.stop()))
         except NotImplementedError:
             # Windows doesn't support add_signal_handler

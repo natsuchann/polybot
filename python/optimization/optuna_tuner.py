@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Type
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from python.models import BestParams
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = structlog.get_logger()
 
@@ -31,7 +34,7 @@ class OptunaTuner:
 
     def optimize(
         self,
-        strategy_class: Type[Any],
+        strategy_class: type[Any],
         data: Any,
         n_trials: int = 500,
         param_space: dict[str, Any] | None = None,

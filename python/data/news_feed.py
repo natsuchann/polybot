@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime
-from typing import Any
 
 import structlog
 
@@ -30,10 +30,8 @@ def _parse_feed(url: str, source: str) -> list[NewsItem]:
         for entry in feed.entries[:50]:
             published = datetime.utcnow()
             if hasattr(entry, "published_parsed") and entry.published_parsed:
-                try:
+                with contextlib.suppress(Exception):
                     published = datetime(*entry.published_parsed[:6])
-                except Exception:
-                    pass
             items.append(
                 NewsItem(
                     title=entry.get("title", ""),
@@ -61,10 +59,7 @@ class NewsFeedAggregator:
     async def fetch_latest(self) -> list[NewsItem]:
         """Fetch latest items from all configured feeds concurrently."""
         loop = asyncio.get_running_loop()
-        tasks = [
-            loop.run_in_executor(None, _parse_feed, f["url"], f["name"])
-            for f in self.feeds
-        ]
+        tasks = [loop.run_in_executor(None, _parse_feed, f["url"], f["name"]) for f in self.feeds]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         all_items: list[NewsItem] = []
@@ -86,11 +81,8 @@ class NewsFeedAggregator:
         This is a quick synchronous helper that scores items by keyword
         overlap with the market question.
         """
-        loop: asyncio.AbstractEventLoop | None
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
 
         # If we are already in an async context we run synchronously with cached data.
         # For simplicity, re-fetch synchronously.

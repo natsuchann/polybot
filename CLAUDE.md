@@ -27,7 +27,7 @@ python/              # Python packages
   risk/              # Circuit breakers, exposure, inventory
 infra/               # Docker Compose + configs
 config/              # TOML configuration (base/paper/production)
-tests/               # rust/ and python/ test directories
+tests/               # rust/ and unit/ test directories
 scripts/             # Utility scripts
 ```
 
@@ -46,7 +46,7 @@ scripts/             # Utility scripts
 # Rust
 cargo build
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --workspace
 
 # Python
 uv sync
@@ -63,7 +63,7 @@ cargo test && uv run pytest && uv run ruff check python/
 ```
 
 ## Environment Variables
-See `.env.example` — copy to `.env` and fill in values.
+See `.env` for all variables (never commit this file).
 Required: POLYMARKET_PRIVATE_KEY, GROQ_API_KEY (free)
 Optional: CEREBRAS_API_KEY, FRED_API_KEY
 
@@ -78,8 +78,13 @@ Optional: CEREBRAS_API_KEY, FRED_API_KEY
 ## Current Focus
 Initial build: environment setup, data pipeline, core strategies, backtesting.
 
+## VPN / Split Routing
+- NordVPN required for Polymarket trading (UK geoblocked)
+- Groq API blocks VPN IPs — LLM calls must go DIRECT
+- Current approach: VPN ON for trading, LLM ensemble falls back to Ollama (local) when Groq is unreachable
+- Future: `POLYMARKET_PROXY` env var for SOCKS5 proxy routing (Polymarket through VPN, LLMs direct)
+- See `.env` for `POLYMARKET_PROXY` and `VPN_ENABLED` config
+
 ## Security
 - NEVER commit .env or private keys
 - Use separate hot wallet with limited funds
-- VPN required for UK access (geoblocking)
-- All API calls must route through VPN

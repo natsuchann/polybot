@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import math
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import structlog
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = structlog.get_logger()
 
@@ -31,6 +33,7 @@ class DriftMonitor:
     def _ensure_adwin(self) -> Any:
         if self._adwin is None:
             from river import drift  # type: ignore[import-untyped]
+
             self._adwin = drift.ADWIN(delta=self._adwin_delta)
         return self._adwin
 

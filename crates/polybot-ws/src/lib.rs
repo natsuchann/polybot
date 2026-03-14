@@ -1,2 +1,2 @@
-pub mod polymarket;
 pub mod binance;
+pub mod polymarket;

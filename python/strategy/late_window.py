@@ -8,9 +8,6 @@ import structlog
 
 from python.models import (
     ConfidenceLevel,
-    Order,
-    OrderType,
-    Side,
     Signal,
     SignalDirection,
     WindowData,
@@ -70,7 +67,9 @@ class LateWindowStrategy:
         if window_data.open_price == 0:
             return None
 
-        delta = (window_data.current_price - window_data.open_price) / window_data.open_price * 100.0
+        delta = (
+            (window_data.current_price - window_data.open_price) / window_data.open_price * 100.0
+        )
         abs_delta = abs(delta)
 
         threshold = _THRESHOLDS[self.confidence]
@@ -122,10 +121,7 @@ class LateWindowStrategy:
         urgency = max(0.0, 1.0 - remaining_seconds / 30.0)
         offset = self.price_offset_bps / 10_000.0 * (1.0 - urgency * 0.8)
 
-        if delta > 0:
-            entry = base - offset  # bid slightly below current
-        else:
-            entry = base + offset  # ask slightly above current
+        entry = (base - offset) if delta > 0 else (base + offset)
 
         entry = max(0.01, min(entry, 0.99))
         return Decimal(str(round(entry, 4)))

@@ -8,12 +8,16 @@ from __future__ import annotations
 
 import math
 from itertools import combinations
-from typing import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
-import polars as pl
 
-from python.models import Trade
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import polars as pl
+
+    from python.models import Trade
 
 # ---------------------------------------------------------------------------
 # Basic ratios (numpy / list-based — original API preserved)
@@ -74,14 +78,20 @@ def win_rate(trades: Sequence[Trade]) -> float:
 
 def profit_factor(trades: Sequence[Trade]) -> float:
     """Gross profit / gross loss."""
-    gross_profit = sum(float(t.price * t.quantity) for t in trades if float(t.price * t.quantity) > 0)
-    gross_loss = abs(sum(float(t.price * t.quantity) for t in trades if float(t.price * t.quantity) < 0))
+    gross_profit = sum(
+        float(t.price * t.quantity) for t in trades if float(t.price * t.quantity) > 0
+    )
+    gross_loss = abs(
+        sum(float(t.price * t.quantity) for t in trades if float(t.price * t.quantity) < 0)
+    )
     if gross_loss == 0:
         return float("inf") if gross_profit > 0 else 0.0
     return gross_profit / gross_loss
 
 
-def calmar_ratio(returns: Sequence[float], equity_curve: Sequence[float], periods: int = 252) -> float:
+def calmar_ratio(
+    returns: Sequence[float], equity_curve: Sequence[float], periods: int = 252
+) -> float:
     """Annualised return / max drawdown."""
     if len(returns) < 2:
         return 0.0
@@ -208,14 +218,13 @@ def deflated_sharpe_ratio(
 
     # Expected maximum Sharpe under the null (multiple testing)
     euler_mascheroni = 0.5772156649
-    expected_max_sharpe = (
-        (1 - euler_mascheroni) * stats.norm.ppf(1 - 1 / n_trials)
-        + euler_mascheroni * stats.norm.ppf(1 - 1 / (n_trials * math.e))
-    )
+    expected_max_sharpe = (1 - euler_mascheroni) * stats.norm.ppf(
+        1 - 1 / n_trials
+    ) + euler_mascheroni * stats.norm.ppf(1 - 1 / (n_trials * math.e))
 
     # Standard error of the Sharpe estimate corrected for skew/kurtosis
     se = math.sqrt(
-        (1 - skewness * observed_sharpe + (kurtosis - 1) / 4 * observed_sharpe ** 2) / n_returns
+        (1 - skewness * observed_sharpe + (kurtosis - 1) / 4 * observed_sharpe**2) / n_returns
     )
     if se == 0:
         return 0.0

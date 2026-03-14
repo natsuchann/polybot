@@ -9,41 +9,41 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
 
-class Side(str, enum.Enum):
+
+class Side(enum.StrEnum):
     BUY = "buy"
     SELL = "sell"
 
 
-class OrderType(str, enum.Enum):
+class OrderType(enum.StrEnum):
     LIMIT = "limit"
     MARKET = "market"
 
 
-class SignalDirection(str, enum.Enum):
+class SignalDirection(enum.StrEnum):
     LONG = "long"
     SHORT = "short"
     FLAT = "flat"
 
 
-class Regime(str, enum.Enum):
+class Regime(enum.StrEnum):
     LOW_VOL = "low_vol"
     HIGH_VOL = "high_vol"
     TRENDING = "trending"
 
 
-class CircuitAction(str, enum.Enum):
+class CircuitAction(enum.StrEnum):
     CONTINUE = "continue"
     PAUSE = "pause"
     HALT = "halt"
     SHUTDOWN = "shutdown"
 
 
-class ConfidenceLevel(str, enum.Enum):
+class ConfidenceLevel(enum.StrEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
@@ -54,8 +54,10 @@ class ConfidenceLevel(str, enum.Enum):
 # Core models
 # ---------------------------------------------------------------------------
 
+
 class Order(BaseModel):
     """Represents a single order to be placed."""
+
     market_id: str
     side: Side
     price: Decimal
@@ -68,6 +70,7 @@ class Order(BaseModel):
 
 class Signal(BaseModel):
     """Trading signal emitted by a strategy."""
+
     direction: SignalDirection
     strength: float = Field(ge=0.0, le=1.0)
     price: Decimal
@@ -81,6 +84,7 @@ class Signal(BaseModel):
 
 class Market(BaseModel):
     """Represents a prediction market."""
+
     market_id: str
     question: str
     yes_price: float
@@ -126,6 +130,7 @@ class Position(BaseModel):
 
 class WindowData(BaseModel):
     """Data for the late-window strategy evaluation."""
+
     current_price: float
     open_price: float
     remaining_seconds: float
@@ -136,6 +141,7 @@ class WindowData(BaseModel):
 
 class AIPrediction(BaseModel):
     """Result from the AI / LLM analysis."""
+
     probability: float = Field(ge=0.0, le=1.0)
     confidence: float = Field(ge=0.0, le=1.0)
     reasoning: str = ""
@@ -144,6 +150,7 @@ class AIPrediction(BaseModel):
 
 class EnsembleResult(BaseModel):
     """Aggregated result from multiple LLM providers."""
+
     probabilities: dict[str, float] = Field(default_factory=dict)
     weighted_median: float = 0.0
     confidence: float = 0.0
@@ -152,6 +159,7 @@ class EnsembleResult(BaseModel):
 
 class ArbOpportunity(BaseModel):
     """Describes an arbitrage opportunity."""
+
     market_ids: list[str] = Field(default_factory=list)
     expected_profit: Decimal = Decimal("0")
     legs: list[Order] = Field(default_factory=list)
@@ -161,6 +169,7 @@ class ArbOpportunity(BaseModel):
 
 class MatchedMarket(BaseModel):
     """A market matched across platforms."""
+
     polymarket: Market
     kalshi: Market
     similarity: float = Field(ge=0.0, le=1.0)
@@ -177,6 +186,7 @@ class NewsItem(BaseModel):
 
 class StrategyConfig(BaseModel):
     """Generic strategy configuration."""
+
     name: str
     enabled: bool = True
     max_position: Decimal = Decimal("1000")
@@ -185,6 +195,7 @@ class StrategyConfig(BaseModel):
 
 class BacktestResult(BaseModel):
     """Results from a backtest run."""
+
     strategy: str = ""
     trades: list[Trade] = Field(default_factory=list)
     pnl: Decimal = Decimal("0")
@@ -201,6 +212,7 @@ class BacktestResult(BaseModel):
 
 class BestParams(BaseModel):
     """Best parameters found by optimizer."""
+
     params: dict[str, Any] = Field(default_factory=dict)
     score: float = 0.0
     n_trials: int = 0
@@ -208,6 +220,7 @@ class BestParams(BaseModel):
 
 class WalkForwardResult(BaseModel):
     """Result from one walk-forward fold."""
+
     train_start: datetime
     train_end: datetime
     test_start: datetime
@@ -219,6 +232,7 @@ class WalkForwardResult(BaseModel):
 
 class OHLC(BaseModel):
     """Open-High-Low-Close bar."""
+
     timestamp: datetime
     open: float
     high: float

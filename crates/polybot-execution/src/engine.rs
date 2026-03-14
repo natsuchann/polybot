@@ -4,8 +4,8 @@ use rust_decimal::Decimal;
 use std::sync::Arc;
 use tracing::{info, instrument};
 
-use polybot_core::types::{Order, OrderSide, OrderType, Position};
 use polybot_core::Config;
+use polybot_core::types::{Order, OrderSide, OrderType, Position};
 
 /// The order execution engine.
 ///

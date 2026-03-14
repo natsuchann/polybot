@@ -163,8 +163,7 @@ class CrossPlatformStrategy:
             expected_profit=profit.quantize(Decimal("0.0001")),
             legs=legs,
             description=(
-                f"Cross-platform arb: combined cost {best_cost:.4f} < 1.00. "
-                f"Profit: {profit:.4f}"
+                f"Cross-platform arb: combined cost {best_cost:.4f} < 1.00. Profit: {profit:.4f}"
             ),
         )
         logger.info(

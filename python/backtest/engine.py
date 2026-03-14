@@ -9,11 +9,10 @@ Design principles:
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Protocol
 
 import polars as pl
 import structlog
@@ -21,13 +20,13 @@ import structlog
 from python.backtest.fees import PolymarketFeeModel, vectorized_fee
 from python.backtest.metrics import (
     max_drawdown,
-    max_drawdown_pl,
     sharpe_ratio,
-    sharpe_ratio_pl,
     sortino_ratio,
-    sortino_ratio_pl,
 )
 from python.models import BacktestResult, WalkForwardResult
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = structlog.get_logger()
 
@@ -97,29 +96,33 @@ class PortfolioTracker:
                 pl.lit(0.0).alias("pnl"),
             )
 
-        result = trades_df.with_columns(
-            # Vectorized fee: qty * 0.25 * p * (1 - p)^2
-            vectorized_fee(
-                pl.col("price"),
-                pl.col("quantity"),
-            ).alias("fee"),
-        ).with_columns(
-            # Net cost = price * quantity + fee  (for buys)
-            (pl.col("price") * pl.col("quantity") + pl.col("fee")).alias("net_cost"),
-        ).with_columns(
-            # P&L depends on side
-            pl.when(pl.col("side") == "buy")
-            .then(
-                pl.col("resolution") * pl.col("quantity")
-                - pl.col("price") * pl.col("quantity")
-                - pl.col("fee")
+        result = (
+            trades_df.with_columns(
+                # Vectorized fee: qty * 0.25 * p * (1 - p)^2
+                vectorized_fee(
+                    pl.col("price"),
+                    pl.col("quantity"),
+                ).alias("fee"),
             )
-            .otherwise(
-                pl.col("price") * pl.col("quantity")
-                - pl.col("resolution") * pl.col("quantity")
-                - pl.col("fee")
+            .with_columns(
+                # Net cost = price * quantity + fee  (for buys)
+                (pl.col("price") * pl.col("quantity") + pl.col("fee")).alias("net_cost"),
             )
-            .alias("pnl"),
+            .with_columns(
+                # P&L depends on side
+                pl.when(pl.col("side") == "buy")
+                .then(
+                    pl.col("resolution") * pl.col("quantity")
+                    - pl.col("price") * pl.col("quantity")
+                    - pl.col("fee")
+                )
+                .otherwise(
+                    pl.col("price") * pl.col("quantity")
+                    - pl.col("resolution") * pl.col("quantity")
+                    - pl.col("fee")
+                )
+                .alias("pnl"),
+            )
         )
         return result
 
@@ -129,10 +132,12 @@ class PortfolioTracker:
         Returns a DataFrame with columns: trade_idx, equity
         """
         if trades_with_pnl.is_empty():
-            return pl.DataFrame({
-                "trade_idx": [0],
-                "equity": [self.initial_capital],
-            })
+            return pl.DataFrame(
+                {
+                    "trade_idx": [0],
+                    "equity": [self.initial_capital],
+                }
+            )
 
         pnl_series = trades_with_pnl.get_column("pnl")
         cum_pnl = pnl_series.cum_sum()
@@ -140,10 +145,12 @@ class PortfolioTracker:
         equity_values = [self.initial_capital] + [
             self.initial_capital + v for v in cum_pnl.to_list()
         ]
-        return pl.DataFrame({
-            "trade_idx": list(range(len(equity_values))),
-            "equity": equity_values,
-        })
+        return pl.DataFrame(
+            {
+                "trade_idx": list(range(len(equity_values))),
+                "equity": equity_values,
+            }
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -184,30 +191,32 @@ class SubDollarBacktester:
 
         # Vectorized: find all sub-dollar opportunities
         # total_price = yes + no, arb exists when total < 1.0
-        opps = resolved.with_columns(
-            (pl.col("yes_price") + pl.col("no_price")).alias("total_price"),
-        ).with_columns(
-            # Fee for buying YES side
-            vectorized_fee(
-                pl.col("yes_price"),
-                pl.lit(1.0),
-            ).alias("fee_yes"),
-            # Fee for buying NO side
-            vectorized_fee(
-                pl.col("no_price"),
-                pl.lit(1.0),
-            ).alias("fee_no"),
-        ).with_columns(
-            # Total cost = yes_price + no_price + fee_yes + fee_no
-            (
-                pl.col("yes_price")
-                + pl.col("no_price")
-                + pl.col("fee_yes")
-                + pl.col("fee_no")
-            ).alias("total_cost"),
-        ).with_columns(
-            # Profit = payout ($1) - total_cost
-            (pl.lit(1.0) - pl.col("total_cost")).alias("profit"),
+        opps = (
+            resolved.with_columns(
+                (pl.col("yes_price") + pl.col("no_price")).alias("total_price"),
+            )
+            .with_columns(
+                # Fee for buying YES side
+                vectorized_fee(
+                    pl.col("yes_price"),
+                    pl.lit(1.0),
+                ).alias("fee_yes"),
+                # Fee for buying NO side
+                vectorized_fee(
+                    pl.col("no_price"),
+                    pl.lit(1.0),
+                ).alias("fee_no"),
+            )
+            .with_columns(
+                # Total cost = yes_price + no_price + fee_yes + fee_no
+                (
+                    pl.col("yes_price") + pl.col("no_price") + pl.col("fee_yes") + pl.col("fee_no")
+                ).alias("total_cost"),
+            )
+            .with_columns(
+                # Profit = payout ($1) - total_cost
+                (pl.lit(1.0) - pl.col("total_cost")).alias("profit"),
+            )
         )
 
         # Only keep profitable opportunities
@@ -220,10 +229,7 @@ class SubDollarBacktester:
         n_opps = profitable.height
         total_profit = profitable.get_column("profit").sum()
         avg_profit = profitable.get_column("profit").mean()
-        total_fees = (
-            profitable.get_column("fee_yes").sum()
-            + profitable.get_column("fee_no").sum()
-        )
+        total_fees = profitable.get_column("fee_yes").sum() + profitable.get_column("fee_no").sum()
         hit_rate = n_opps / resolved.height if resolved.height > 0 else 0.0
 
         # Build equity curve
@@ -250,9 +256,7 @@ class SubDollarBacktester:
                 "n_opportunities": n_opps,
                 "n_markets_scanned": resolved.height,
                 "avg_profit_per_trade": round(avg_profit, 6) if avg_profit else 0.0,
-                "total_return_pct": round(
-                    (total_profit / self.initial_capital) * 100, 4
-                ),
+                "total_return_pct": round((total_profit / self.initial_capital) * 100, 4),
             },
         )
 
@@ -316,10 +320,7 @@ class CorrelationBacktester:
 
         if implications:
             # Use explicit implication graph
-            market_map = {
-                row["market_id"]: row
-                for row in resolved.to_dicts()
-            }
+            market_map = {row["market_id"]: row for row in resolved.to_dicts()}
             for source_id, target_id in implications:
                 src = market_map.get(source_id)
                 tgt = market_map.get(target_id)
@@ -333,18 +334,17 @@ class CorrelationBacktester:
                     profit = spread - fee_sell - fee_buy
 
                     # Determine actual resolution P&L
-                    actual_pnl = (
-                        tgt["resolution"] - src["resolution"]
-                        + spread - fee_sell - fee_buy
+                    actual_pnl = tgt["resolution"] - src["resolution"] + spread - fee_sell - fee_buy
+                    trades.append(
+                        {
+                            "source_id": source_id,
+                            "target_id": target_id,
+                            "spread": spread,
+                            "fee": fee_sell + fee_buy,
+                            "expected_profit": profit,
+                            "actual_pnl": actual_pnl,
+                        }
                     )
-                    trades.append({
-                        "source_id": source_id,
-                        "target_id": target_id,
-                        "spread": spread,
-                        "fee": fee_sell + fee_buy,
-                        "expected_profit": profit,
-                        "actual_pnl": actual_pnl,
-                    })
         else:
             # Auto-detect: within each category, compare all pairs
             if "category" not in resolved.columns:
@@ -370,18 +370,17 @@ class CorrelationBacktester:
                             continue
                         fee_s = _scalar_fee(src["yes_price"], 1.0)
                         fee_t = _scalar_fee(tgt["yes_price"], 1.0)
-                        actual_pnl = (
-                            tgt["resolution"] - src["resolution"]
-                            + spread - fee_s - fee_t
+                        actual_pnl = tgt["resolution"] - src["resolution"] + spread - fee_s - fee_t
+                        trades.append(
+                            {
+                                "source_id": src["market_id"],
+                                "target_id": tgt["market_id"],
+                                "spread": spread,
+                                "fee": fee_s + fee_t,
+                                "expected_profit": spread - fee_s - fee_t,
+                                "actual_pnl": actual_pnl,
+                            }
                         )
-                        trades.append({
-                            "source_id": src["market_id"],
-                            "target_id": tgt["market_id"],
-                            "spread": spread,
-                            "fee": fee_s + fee_t,
-                            "expected_profit": spread - fee_s - fee_t,
-                            "actual_pnl": actual_pnl,
-                        })
 
         if not trades:
             return self._empty_result()
@@ -414,9 +413,7 @@ class CorrelationBacktester:
             metadata={
                 "n_trades": len(trades),
                 "n_wins": n_wins,
-                "avg_spread": round(
-                    trades_df.get_column("spread").mean(), 6
-                ),
+                "avg_spread": round(trades_df.get_column("spread").mean(), 6),
             },
         )
 
@@ -508,16 +505,8 @@ class BacktestEngine:
         wr = n_wins / n_trades if n_trades > 0 else 0.0
 
         # Profit factor
-        gross_profit = (
-            trades_with_pnl.filter(pl.col("pnl") > 0)
-            .get_column("pnl")
-            .sum()
-        )
-        gross_loss = abs(
-            trades_with_pnl.filter(pl.col("pnl") < 0)
-            .get_column("pnl")
-            .sum()
-        )
+        gross_profit = trades_with_pnl.filter(pl.col("pnl") > 0).get_column("pnl").sum()
+        gross_loss = abs(trades_with_pnl.filter(pl.col("pnl") < 0).get_column("pnl").sum())
         pf = (
             gross_profit / gross_loss
             if gross_loss > 0

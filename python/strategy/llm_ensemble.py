@@ -8,7 +8,6 @@ import re
 from typing import Any
 
 import structlog
-from pydantic import BaseModel, Field
 
 from python.models import EnsembleResult
 
@@ -63,6 +62,7 @@ Instructions:
 # ---------------------------------------------------------------------------
 # Provider base
 # ---------------------------------------------------------------------------
+
 
 class _LLMProvider:
     """Wraps an OpenAI-compatible chat endpoint."""
@@ -157,6 +157,7 @@ class _FinBERTProvider:
 # Ensemble
 # ---------------------------------------------------------------------------
 
+
 class LLMEnsemble:
     """Unified interface that queries Groq, Ollama, Cerebras, and FinBERT
     then aggregates their probability estimates.
@@ -179,7 +180,9 @@ class LLMEnsemble:
             elif name == "cerebras":
                 api_key = cerebras_api_key or "not-needed"
             self._providers.append(
-                _LLMProvider(name=name, base_url=cfg["base_url"], model=cfg["model"], api_key=api_key)
+                _LLMProvider(
+                    name=name, base_url=cfg["base_url"], model=cfg["model"], api_key=api_key
+                )
             )
 
         if enable_finbert:
@@ -196,7 +199,7 @@ class LLMEnsemble:
         raw_results = await asyncio.gather(*tasks, return_exceptions=True)
 
         probabilities: dict[str, float] = {}
-        for provider, result in zip(self._providers, raw_results):
+        for provider, result in zip(self._providers, raw_results, strict=False):
             name = provider.name
             if isinstance(result, BaseException) or result is None:
                 logger.warning("ensemble.provider_failed", provider=name)
@@ -237,12 +240,12 @@ class LLMEnsemble:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _temperature_scale(prob: float, base: float, T: float = _TEMPERATURE_SCALE) -> float:
+    def _temperature_scale(prob: float, base: float, t: float = _TEMPERATURE_SCALE) -> float:
         """Apply temperature scaling: softmax-like adjustment toward the base."""
         if prob <= 0 or prob >= 1:
             return prob
         logit = math.log(prob / (1 - prob))
-        scaled_logit = logit / T
+        scaled_logit = logit / t
         scaled = 1.0 / (1.0 + math.exp(-scaled_logit))
         return max(0.0, min(1.0, scaled))
 

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import math
 from datetime import datetime
-from typing import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 import structlog
 
-from python.models import OrderbookLevel, Trade, OHLC
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from python.models import OHLC, OrderbookLevel, Trade
 
 logger = structlog.get_logger()
 
@@ -17,6 +20,7 @@ logger = structlog.get_logger()
 # ---------------------------------------------------------------------------
 # Orderbook imbalance
 # ---------------------------------------------------------------------------
+
 
 def orderbook_imbalance(
     bids: Sequence[OrderbookLevel],
@@ -38,6 +42,7 @@ def orderbook_imbalance(
 # ---------------------------------------------------------------------------
 # VPIN (Volume-synchronised Probability of Informed Trading)
 # ---------------------------------------------------------------------------
+
 
 def vpin(trades: Sequence[Trade], bucket_size: float = 1000.0) -> float:
     """Estimate VPIN from a sequence of trades.
@@ -80,6 +85,7 @@ def vpin(trades: Sequence[Trade], bucket_size: float = 1000.0) -> float:
 # Kyle's lambda (price-impact coefficient)
 # ---------------------------------------------------------------------------
 
+
 def kyle_lambda(trades: Sequence[Trade], window: int = 50) -> float:
     """Estimate Kyle's lambda via OLS regression of price changes on
     signed order flow within a trailing *window*.
@@ -113,6 +119,7 @@ def kyle_lambda(trades: Sequence[Trade], window: int = 50) -> float:
 # Time-to-expiry features
 # ---------------------------------------------------------------------------
 
+
 def time_to_expiry_features(expiry_time: datetime) -> dict[str, float]:
     """Compute derived features from the time remaining to expiry.
 
@@ -124,7 +131,7 @@ def time_to_expiry_features(expiry_time: datetime) -> dict[str, float]:
 
     return {
         "tau": tau,
-        "tau_sq": tau ** 2,
+        "tau_sq": tau**2,
         "log_tau": math.log(tau) if tau > 0 else -20.0,
         "inv_tau": 1.0 / tau if tau > 1e-8 else 1e8,
     }
@@ -133,6 +140,7 @@ def time_to_expiry_features(expiry_time: datetime) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 # Momentum
 # ---------------------------------------------------------------------------
+
 
 def momentum(prices: Sequence[float], periods: list[int] | None = None) -> dict[str, float]:
     """Compute simple return momentum over multiple look-back periods.
@@ -155,6 +163,7 @@ def momentum(prices: Sequence[float], periods: list[int] | None = None) -> dict[
 # Garman-Klass volatility
 # ---------------------------------------------------------------------------
 
+
 def garman_klass_volatility(ohlc: Sequence[OHLC]) -> float:
     """Garman-Klass volatility estimator using OHLC data.
 
@@ -170,7 +179,7 @@ def garman_klass_volatility(ohlc: Sequence[OHLC]) -> float:
             continue
         hl = math.log(bar.high / bar.low)
         co = math.log(bar.close / bar.open)
-        var_sum += 0.5 * hl ** 2 - (2 * math.log(2) - 1) * co ** 2
+        var_sum += 0.5 * hl**2 - (2 * math.log(2) - 1) * co**2
         n += 1
 
     if n == 0:

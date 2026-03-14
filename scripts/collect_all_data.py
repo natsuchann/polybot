@@ -12,15 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import structlog
-
-structlog.configure(
-    processors=[
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.dev.ConsoleRenderer(),
-    ]
-)
-
+# Use print() not structlog to avoid Windows encoding crashes on tracebacks
 from python.data.collector import PARQUET_DIR, BulkCollector  # noqa: E402
 
 

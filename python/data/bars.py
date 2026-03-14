@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Sequence
+from typing import TYPE_CHECKING
 
 import pandas as pd
 import structlog
 
-from python.models import Trade
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from python.models import Trade
 
 logger = structlog.get_logger()
 
@@ -33,7 +35,9 @@ def dollar_bars(trades: Sequence[Trade], threshold: float = 10_000.0) -> pd.Data
     """
     records = _trades_to_records(trades)
     if not records:
-        return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume", "dollar_volume"])
+        return pd.DataFrame(
+            columns=["timestamp", "open", "high", "low", "close", "volume", "dollar_volume"]
+        )
 
     bars: list[dict] = []
     cum_dollar = 0.0

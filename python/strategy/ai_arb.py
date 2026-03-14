@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import structlog
 
@@ -13,6 +14,9 @@ from python.models import (
     Signal,
     SignalDirection,
 )
+
+if TYPE_CHECKING:
+    from python.strategy.llm_ensemble import LLMEnsemble
 
 logger = structlog.get_logger()
 
@@ -45,8 +49,6 @@ class AIArbStrategy:
         if self.ensemble is None:
             raise RuntimeError("LLMEnsemble not configured")
 
-        from python.strategy.llm_ensemble import LLMEnsemble
-
         ensemble: LLMEnsemble = self.ensemble  # type: ignore[assignment]
         result = await ensemble.get_probability(
             question=market.question,
@@ -68,9 +70,7 @@ class AIArbStrategy:
         )
         return prediction
 
-    def should_trade(
-        self, prediction: AIPrediction, market_price: float
-    ) -> Signal | None:
+    def should_trade(self, prediction: AIPrediction, market_price: float) -> Signal | None:
         """Decide whether the divergence justifies a trade.
 
         Returns a ``Signal`` if edge >= *min_edge*, else ``None``.

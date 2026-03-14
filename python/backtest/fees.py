@@ -30,10 +30,7 @@ def vectorized_fee(
         price_col: Expression producing the price column (0-1).
         quantity_col: Expression or literal for quantity.
     """
-    if isinstance(quantity_col, (int, float)):
-        qty = pl.lit(quantity_col)
-    else:
-        qty = quantity_col
+    qty = pl.lit(quantity_col) if isinstance(quantity_col, (int, float)) else quantity_col
     return qty * pl.lit(0.25) * price_col * (pl.lit(1.0) - price_col).pow(2)
 
 

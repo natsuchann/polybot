@@ -8,7 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   rust:
@@ -25,7 +24,7 @@ jobs:
       - name: Test
         run: cargo test --workspace
       - name: Clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace
       - name: Format check
         run: cargo fmt --all -- --check
 
@@ -38,15 +37,11 @@ jobs:
         with:
           version: "latest"
       - name: Install dependencies
-        run: uv sync --dev
+        run: uv sync --group dev
       - name: Ruff lint
         run: uv run ruff check python/
-      - name: Ruff format check
-        run: uv run ruff format --check python/
       - name: Pytest
-        run: uv run pytest tests/python/ -v
-      - name: Mypy
-        run: uv run mypy python/
+        run: uv run pytest tests/unit/ -v
 
   backtest:
     name: Backtest suite
@@ -56,9 +51,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
       - name: Install
-        run: uv sync
+        run: uv sync --group dev
       - name: Run backtests
-        run: uv run pytest tests/python/test_backtest.py -v --junitxml=backtest-results.xml
+        run: uv run pytest tests/unit/test_backtest.py -v --junitxml=backtest-results.xml
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:

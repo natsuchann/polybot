@@ -51,7 +51,7 @@ class HMMRegimeDetector:
         """
         from hmmlearn.hmm import GaussianHMM  # type: ignore[import-untyped]
 
-        X = returns.reshape(-1, 1)
+        X = returns.reshape(-1, 1)  # noqa: N806
 
         model = GaussianHMM(
             n_components=self.n_states,
@@ -68,9 +68,7 @@ class HMMRegimeDetector:
         self._state_label_map = {}
         for rank, state_idx in enumerate(sorted_indices):
             if self.n_states == 2:
-                self._state_label_map[state_idx] = (
-                    Regime.LOW_VOL if rank == 0 else Regime.HIGH_VOL
-                )
+                self._state_label_map[state_idx] = Regime.LOW_VOL if rank == 0 else Regime.HIGH_VOL
             else:
                 self._state_label_map[state_idx] = _REGIME_MAP.get(rank, Regime.HIGH_VOL)
 
@@ -92,7 +90,11 @@ class HMMRegimeDetector:
         if self._model is None:
             raise RuntimeError("HMM not fitted — call .fit() first")
 
-        obs = np.array([[current_features[0]]]) if current_features.ndim == 1 else current_features[:1]
+        obs = (
+            np.array([[current_features[0]]])
+            if current_features.ndim == 1
+            else current_features[:1]
+        )
         hidden_state = int(self._model.predict(obs)[0])
         regime = self._state_label_map.get(hidden_state, Regime.HIGH_VOL)
 

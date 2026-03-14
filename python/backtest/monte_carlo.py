@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-import math
-from typing import Sequence
+from typing import TYPE_CHECKING
 
 import numpy as np
 import structlog
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = structlog.get_logger()
 
 
 class MCResult(BaseModel):
     """Summary of a Monte Carlo simulation."""
+
     mean_final_equity: float = 0.0
     median_final_equity: float = 0.0
     std_final_equity: float = 0.0
