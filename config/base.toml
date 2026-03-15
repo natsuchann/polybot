@@ -74,11 +74,6 @@ enabled = false
 # Kalshi doesn't have crypto epochs
 target_categories = ["Politics", "Economics"]
 
-[strategies.hmm_regime]
-enabled = false
-n_states = 3
-refit_interval_hours = 24
-
 [strategies.negrisk_arb]
 enabled = false
 min_edge_bps = 50

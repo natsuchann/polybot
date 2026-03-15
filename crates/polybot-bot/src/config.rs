@@ -38,12 +38,41 @@ pub struct BotConfig {
 }
 
 impl BotConfig {
-    /// Load configuration from a TOML file.
+    /// Load configuration from a TOML file, merging with `base.toml` if present.
+    ///
+    /// If a `base.toml` exists in the same directory as `path`, it is loaded
+    /// first as a foundation. The specified file is then deep-merged on top:
+    /// override values replace base values, but base values are kept when not
+    /// overridden. This ensures all strategies defined in `base.toml` are
+    /// present even when an override file (e.g. `paper.toml`) only touches a
+    /// subset of them.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let contents = std::fs::read_to_string(path.as_ref())
-            .with_context(|| format!("failed to read config file: {}", path.as_ref().display()))?;
-        let mut config: BotConfig =
-            toml::from_str(&contents).context("failed to parse bot config TOML")?;
+        let path = path.as_ref();
+
+        // Try to load base.toml from the same directory
+        let base_path = path.parent().unwrap_or(Path::new(".")).join("base.toml");
+
+        let mut base_value = if base_path.exists() && base_path != path {
+            let base_contents = std::fs::read_to_string(&base_path)
+                .with_context(|| format!("failed to read base config: {}", base_path.display()))?;
+            toml::from_str::<toml::Value>(&base_contents).context("failed to parse base.toml")?
+        } else {
+            toml::Value::Table(toml::map::Map::new())
+        };
+
+        // Load the override file
+        let override_contents = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config: {}", path.display()))?;
+        let override_value: toml::Value =
+            toml::from_str(&override_contents).context("failed to parse override config")?;
+
+        // Deep merge: override on top of base
+        deep_merge(&mut base_value, &override_value);
+
+        // Deserialize merged config
+        let mut config: BotConfig = base_value
+            .try_into()
+            .context("failed to deserialize merged config")?;
         config.trading.enabled_strategies = config.enabled_strategies();
         Ok(config)
     }
@@ -65,6 +94,25 @@ impl BotConfig {
             .collect();
         names.sort(); // deterministic order
         names
+    }
+}
+
+/// Deep merge two TOML values. Override values replace base values.
+/// For tables, merge recursively. For other types, override wins.
+fn deep_merge(base: &mut toml::Value, override_val: &toml::Value) {
+    match (base, override_val) {
+        (toml::Value::Table(base_table), toml::Value::Table(override_table)) => {
+            for (key, override_v) in override_table {
+                if let Some(base_v) = base_table.get_mut(key) {
+                    deep_merge(base_v, override_v);
+                } else {
+                    base_table.insert(key.clone(), override_v.clone());
+                }
+            }
+        }
+        (base, override_val) => {
+            *base = override_val.clone();
+        }
     }
 }
 
@@ -836,21 +884,61 @@ mod tests {
         assert_eq!(config.ml.adwin_delta, 0.002);
         assert_eq!(config.ml.mab_discount_factor, 0.999);
 
-        // [strategies] -- sub_dollar, correlation, market_maker, late_window are enabled
-        assert!(config.strategies.contains_key("sub_dollar"));
-        assert!(config.strategies["sub_dollar"].enabled);
-        assert!(config.strategies.contains_key("market_maker"));
+        // All 10 strategy names must be present
+        let expected_strategies = [
+            "market_maker",
+            "late_window",
+            "ai_arb",
+            "correlation",
+            "sub_dollar",
+            "cross_platform",
+            "negrisk_arb",
+            "longshot_bias",
+            "oracle_window",
+            "smart_money",
+        ];
+        assert_eq!(
+            config.strategies.len(),
+            10,
+            "expected 10 strategies, got {}: {:?}",
+            config.strategies.len(),
+            config.strategies.keys().collect::<Vec<_>>()
+        );
+        for name in &expected_strategies {
+            assert!(
+                config.strategies.contains_key(*name),
+                "missing strategy: {}",
+                name
+            );
+        }
+
+        // hmm_regime must NOT be present (it's an ML module, not a strategy)
+        assert!(
+            !config.strategies.contains_key("hmm_regime"),
+            "hmm_regime should not be in strategies"
+        );
+
+        // Enabled in base: market_maker, late_window, correlation, sub_dollar
         assert!(config.strategies["market_maker"].enabled);
-        assert!(config.strategies.contains_key("ai_arb"));
+        assert!(config.strategies["late_window"].enabled);
+        assert!(config.strategies["correlation"].enabled);
+        assert!(config.strategies["sub_dollar"].enabled);
+
+        // Disabled in base: the other 6
         assert!(!config.strategies["ai_arb"].enabled);
+        assert!(!config.strategies["cross_platform"].enabled);
+        assert!(!config.strategies["negrisk_arb"].enabled);
+        assert!(!config.strategies["longshot_bias"].enabled);
+        assert!(!config.strategies["oracle_window"].enabled);
+        assert!(!config.strategies["smart_money"].enabled);
 
         // enabled_strategies derived
         let enabled = &config.trading.enabled_strategies;
+        assert_eq!(enabled.len(), 4);
         assert!(enabled.contains(&"sub_dollar".to_string()));
         assert!(enabled.contains(&"market_maker".to_string()));
         assert!(enabled.contains(&"correlation".to_string()));
         assert!(enabled.contains(&"late_window".to_string()));
-        assert!(!enabled.contains(&"ai_arb".to_string()));
     }
 
     #[test]
@@ -867,5 +955,215 @@ mod tests {
         assert!(!t.enabled);
         assert_eq!(t.evaluation_window, 100);
         assert_eq!(t.initial_elo, 1500.0);
+    }
+
+    #[test]
+    fn test_deep_merge_tables() {
+        let mut base: toml::Value = toml::from_str(
+            r#"
+            [trading]
+            mode = "paper"
+            max_exposure_usd = 100
+
+            [strategies.sub_dollar]
+            enabled = true
+            min_profit_bps = 10
+
+            [strategies.market_maker]
+            enabled = true
+            spread_bps = 50
+            "#,
+        )
+        .unwrap();
+
+        let override_val: toml::Value = toml::from_str(
+            r#"
+            [trading]
+            mode = "live"
+
+            [strategies.market_maker]
+            spread_bps = 40
+            "#,
+        )
+        .unwrap();
+
+        deep_merge(&mut base, &override_val);
+
+        let table = base.as_table().unwrap();
+
+        // trading.mode overridden
+        assert_eq!(table["trading"]["mode"].as_str().unwrap(), "live");
+        // trading.max_exposure_usd preserved from base
+        assert_eq!(
+            table["trading"]["max_exposure_usd"].as_integer().unwrap(),
+            100
+        );
+        // sub_dollar preserved from base (not in override)
+        assert!(
+            table["strategies"]["sub_dollar"]["enabled"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(
+            table["strategies"]["sub_dollar"]["min_profit_bps"]
+                .as_integer()
+                .unwrap(),
+            10
+        );
+        // market_maker.spread_bps overridden
+        assert_eq!(
+            table["strategies"]["market_maker"]["spread_bps"]
+                .as_integer()
+                .unwrap(),
+            40
+        );
+        // market_maker.enabled preserved from base (not overridden)
+        assert!(
+            table["strategies"]["market_maker"]["enabled"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_deep_merge_override_adds_new_keys() {
+        let mut base: toml::Value = toml::from_str(
+            r#"[a]
+x = 1"#,
+        )
+        .unwrap();
+        let override_val: toml::Value = toml::from_str(
+            r#"[a]
+y = 2
+[b]
+z = 3"#,
+        )
+        .unwrap();
+        deep_merge(&mut base, &override_val);
+        let table = base.as_table().unwrap();
+        // x preserved, y added in [a]
+        assert_eq!(table["a"]["x"].as_integer().unwrap(), 1);
+        assert_eq!(table["a"]["y"].as_integer().unwrap(), 2);
+        // [b] added entirely
+        assert_eq!(table["b"]["z"].as_integer().unwrap(), 3);
+    }
+
+    #[test]
+    fn test_deep_merge_scalar_override() {
+        let mut base = toml::Value::Integer(1);
+        let override_val = toml::Value::Integer(2);
+        deep_merge(&mut base, &override_val);
+        assert_eq!(base.as_integer().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_config_merging() {
+        // Create temp directory with base.toml and override.toml
+        let dir = tempfile::tempdir().unwrap();
+
+        let base_toml = r#"
+[trading]
+mode = "paper"
+max_exposure_usd = 100
+
+[strategies.alpha]
+enabled = true
+threshold = 0.5
+
+[strategies.beta]
+enabled = false
+window = 10
+
+[strategies.gamma]
+enabled = true
+spread = 20
+"#;
+
+        let override_toml = r#"
+[trading]
+max_exposure_usd = 500
+
+[strategies.beta]
+enabled = true
+
+[strategies.gamma]
+spread = 30
+"#;
+
+        std::fs::write(dir.path().join("base.toml"), base_toml).unwrap();
+        std::fs::write(dir.path().join("override.toml"), override_toml).unwrap();
+
+        let config = BotConfig::from_file(dir.path().join("override.toml")).unwrap();
+
+        // trading.mode preserved from base (not overridden)
+        assert_eq!(config.trading.mode, "paper");
+        // trading.max_exposure_usd overridden
+        assert_eq!(config.trading.max_exposure_usd, 500.0);
+
+        // All 3 strategies present
+        assert_eq!(config.strategies.len(), 3);
+
+        // alpha: fully from base, not touched by override
+        assert!(config.strategies.contains_key("alpha"));
+        assert!(config.strategies["alpha"].enabled);
+        assert!(config.strategies["alpha"].params.contains_key("threshold"));
+
+        // beta: enabled overridden to true, window preserved from base
+        assert!(config.strategies["beta"].enabled);
+        assert!(config.strategies["beta"].params.contains_key("window"));
+
+        // gamma: enabled preserved from base (true), spread overridden
+        assert!(config.strategies["gamma"].enabled);
+        let spread = config.strategies["gamma"].params["spread"]
+            .as_integer()
+            .unwrap();
+        assert_eq!(spread, 30);
+
+        // enabled_strategies should include alpha, beta, gamma (all enabled)
+        let enabled = &config.trading.enabled_strategies;
+        assert_eq!(enabled.len(), 3);
+        assert!(enabled.contains(&"alpha".to_string()));
+        assert!(enabled.contains(&"beta".to_string()));
+        assert!(enabled.contains(&"gamma".to_string()));
+    }
+
+    #[test]
+    fn test_config_merging_no_base() {
+        // When there is no base.toml, from_file should work as before
+        let dir = tempfile::tempdir().unwrap();
+
+        let standalone = r#"
+[trading]
+mode = "live"
+
+[strategies.solo]
+enabled = true
+"#;
+        std::fs::write(dir.path().join("standalone.toml"), standalone).unwrap();
+
+        let config = BotConfig::from_file(dir.path().join("standalone.toml")).unwrap();
+        assert_eq!(config.trading.mode, "live");
+        assert_eq!(config.strategies.len(), 1);
+        assert!(config.strategies["solo"].enabled);
+    }
+
+    #[test]
+    fn test_config_merging_loading_base_directly() {
+        // When loading base.toml itself, it should not try to merge with itself
+        let dir = tempfile::tempdir().unwrap();
+
+        let base_toml = r#"
+[trading]
+mode = "paper"
+
+[strategies.only_one]
+enabled = true
+"#;
+        std::fs::write(dir.path().join("base.toml"), base_toml).unwrap();
+
+        let config = BotConfig::from_file(dir.path().join("base.toml")).unwrap();
+        assert_eq!(config.trading.mode, "paper");
+        assert_eq!(config.strategies.len(), 1);
+        assert!(config.strategies["only_one"].enabled);
     }
 }

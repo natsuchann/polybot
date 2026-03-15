@@ -133,21 +133,6 @@ fn default_weights() -> HashMap<String, HashMap<String, f64>> {
         .map(|(k, v)| (k.to_string(), *v))
         .collect(),
     );
-    weights.insert(
-        "hmm_regime".to_string(),
-        [
-            ("volume", 0.14),
-            ("spread", 0.09),
-            ("liquidity", 0.09),
-            ("fee", 0.05),
-            ("efficiency", 0.05),
-            ("history", 0.52),
-            ("bias", 0.06),
-        ]
-        .iter()
-        .map(|(k, v)| (k.to_string(), *v))
-        .collect(),
-    );
     weights
 }
 

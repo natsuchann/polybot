@@ -28,6 +28,9 @@ enabled = true
 [strategies.oracle_window]
 enabled = true
 
+[strategies.smart_money]
+enabled = true
+
 [tournament]
 enabled = true
 

@@ -227,8 +227,8 @@ impl StrategyRunner {
                     self.smart_money = Some(SmartMoneyStrategy::new(Default::default()));
                 }
                 // ai_arb and cross_platform require async; handled in process_async
-                "ai_arb" | "cross_platform" | "hmm_regime" => {
-                    debug!(strategy = %name, "strategy_runner.async_or_unsupported_strategy_registered");
+                "ai_arb" | "cross_platform" => {
+                    debug!(strategy = %name, "strategy_runner.async_strategy_registered");
                 }
                 other => {
                     warn!(strategy = %other, "strategy_runner.unknown_strategy");
@@ -417,7 +417,7 @@ impl StrategyRunner {
                     debug!("strategy_runner.negrisk_arb.needs_negrisk_market");
                 }
                 // ai_arb and cross_platform are async -- skip in sync path
-                "ai_arb" | "cross_platform" | "hmm_regime" => {
+                "ai_arb" | "cross_platform" => {
                     debug!(strategy = %strategy_name, "strategy_runner.requires_async");
                 }
                 _ => {}
