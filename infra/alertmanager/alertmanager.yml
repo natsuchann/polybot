@@ -1,0 +1,46 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: 'discord-warnings'
+  group_by: ['alertname', 'severity']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - receiver: 'telegram-critical'
+      match:
+        severity: critical
+      group_wait: 10s
+      repeat_interval: 1h
+    - receiver: 'discord-warnings'
+      match:
+        severity: warning
+
+receivers:
+  - name: 'telegram-critical'
+    telegram_configs:
+      - bot_token: '${TELEGRAM_BOT_TOKEN}'
+        chat_id: ${TELEGRAM_CHAT_ID}
+        api_url: 'https://api.telegram.org'
+        parse_mode: 'HTML'
+        message: |
+          🚨 <b>POLYBOT CRITICAL ALERT</b>
+          <b>Alert:</b> {{ .GroupLabels.alertname }}
+          <b>Status:</b> {{ .Status | toUpper }}
+          {{ range .Alerts }}
+          <b>Summary:</b> {{ .Annotations.summary }}
+          <b>Description:</b> {{ .Annotations.description }}
+          {{ end }}
+
+  - name: 'discord-warnings'
+    webhook_configs:
+      - url: '${DISCORD_WEBHOOK_URL}'
+        send_resolved: true
+
+inhibit_rules:
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'
+    equal: ['alertname']

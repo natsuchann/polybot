@@ -1,0 +1,871 @@
+//! Extended bot configuration loaded from TOML files.
+//!
+//! Covers trading, risk, Redis, ClickHouse, monitoring, alerting, HTTP, and
+//! per-strategy configuration. Field names match `config/base.toml` exactly.
+//! All structs implement `Default` for easy testing.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Top-level bot configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BotConfig {
+    #[serde(default)]
+    pub trading: TradingConfig,
+    #[serde(default)]
+    pub risk: RiskConfig,
+    #[serde(default)]
+    pub redis: RedisConfig,
+    #[serde(default)]
+    pub clickhouse: ClickhouseConfig,
+    #[serde(default)]
+    pub monitoring: MonitoringConfig,
+    #[serde(default)]
+    pub alerting: AlertingConfig,
+    #[serde(default)]
+    pub http: HttpConfig,
+    #[serde(default)]
+    pub strategies: HashMap<String, StrategyParams>,
+    #[serde(default)]
+    pub ml: MlConfig,
+    #[serde(default)]
+    pub tournament: TournamentSectionConfig,
+    #[serde(default)]
+    pub market_selection: Option<toml::Value>,
+}
+
+impl BotConfig {
+    /// Load configuration from a TOML file.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let contents = std::fs::read_to_string(path.as_ref())
+            .with_context(|| format!("failed to read config file: {}", path.as_ref().display()))?;
+        let mut config: BotConfig =
+            toml::from_str(&contents).context("failed to parse bot config TOML")?;
+        config.trading.enabled_strategies = config.enabled_strategies();
+        Ok(config)
+    }
+
+    /// Load configuration from a TOML string.
+    pub fn parse(s: &str) -> Result<Self> {
+        let mut config: BotConfig = toml::from_str(s).context("failed to parse bot config TOML")?;
+        config.trading.enabled_strategies = config.enabled_strategies();
+        Ok(config)
+    }
+
+    /// Derive the list of enabled strategy names from `[strategies.*]` sections.
+    pub fn enabled_strategies(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .strategies
+            .iter()
+            .filter(|(_, params)| params.enabled)
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort(); // deterministic order
+        names
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trading
+// ---------------------------------------------------------------------------
+
+/// Trading mode and limits.
+///
+/// Field names match `[trading]` in `config/base.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradingConfig {
+    /// "paper" or "live".
+    #[serde(default = "default_mode")]
+    pub mode: String,
+
+    /// Maximum total portfolio exposure in USD.
+    /// TOML key: `max_exposure_usd`.
+    #[serde(default = "default_max_exposure")]
+    pub max_exposure_usd: f64,
+
+    /// Maximum number of concurrent positions.
+    #[serde(default = "default_max_positions")]
+    pub max_positions: u32,
+
+    /// Maximum position size as a percentage of portfolio.
+    #[serde(default = "default_max_position_pct")]
+    pub max_position_pct: f64,
+
+    /// Main loop interval in milliseconds (not in base.toml, runtime default).
+    #[serde(default = "default_loop_interval_ms")]
+    pub loop_interval_ms: u64,
+
+    /// Derived list of enabled strategy names (populated by `BotConfig::from_file`/`parse`).
+    #[serde(default)]
+    pub enabled_strategies: Vec<String>,
+}
+
+/// Convenience alias so code that used `max_exposure` keeps compiling.
+impl TradingConfig {
+    pub fn max_exposure(&self) -> f64 {
+        self.max_exposure_usd
+    }
+}
+
+fn default_mode() -> String {
+    "paper".to_string()
+}
+
+fn default_max_exposure() -> f64 {
+    100.0
+}
+
+fn default_max_positions() -> u32 {
+    15
+}
+
+fn default_max_position_pct() -> f64 {
+    5.0
+}
+
+fn default_loop_interval_ms() -> u64 {
+    1000
+}
+
+impl Default for TradingConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_mode(),
+            max_exposure_usd: default_max_exposure(),
+            max_positions: default_max_positions(),
+            max_position_pct: default_max_position_pct(),
+            loop_interval_ms: default_loop_interval_ms(),
+            enabled_strategies: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Risk
+// ---------------------------------------------------------------------------
+
+/// Risk management thresholds.
+///
+/// Field names match `[risk]` in `config/base.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RiskConfig {
+    /// Number of consecutive losses before circuit breaker triggers.
+    #[serde(default = "default_cb_consecutive_losses")]
+    pub circuit_breaker_consecutive_losses: u32,
+
+    /// Maximum daily loss percentage before circuit breaker halts.
+    #[serde(default = "default_cb_daily_loss_pct")]
+    pub circuit_breaker_daily_loss_pct: f64,
+
+    /// Maximum weekly loss percentage before circuit breaker halts.
+    #[serde(default = "default_cb_weekly_loss_pct")]
+    pub circuit_breaker_weekly_loss_pct: f64,
+
+    /// Window size for half-Kelly fraction calculation.
+    #[serde(default = "default_half_kelly_window")]
+    pub half_kelly_window: u32,
+
+    /// Inventory limit as a percentage of portfolio.
+    #[serde(default = "default_inventory_limit_pct")]
+    pub inventory_limit_pct: f64,
+
+    /// Inventory warning threshold as a percentage.
+    #[serde(default = "default_inventory_warn_pct")]
+    pub inventory_warn_pct: f64,
+
+    /// Inventory force-reduce threshold as a percentage.
+    #[serde(default = "default_inventory_force_reduce_pct")]
+    pub inventory_force_reduce_pct: f64,
+}
+
+/// Convenience aliases so code that used old field names keeps compiling.
+impl RiskConfig {
+    pub fn max_consecutive_losses(&self) -> u32 {
+        self.circuit_breaker_consecutive_losses
+    }
+
+    pub fn daily_loss_limit(&self) -> f64 {
+        -(self.circuit_breaker_daily_loss_pct / 100.0 * default_max_exposure())
+    }
+}
+
+fn default_cb_consecutive_losses() -> u32 {
+    3
+}
+
+fn default_cb_daily_loss_pct() -> f64 {
+    15.0
+}
+
+fn default_cb_weekly_loss_pct() -> f64 {
+    25.0
+}
+
+fn default_half_kelly_window() -> u32 {
+    100
+}
+
+fn default_inventory_limit_pct() -> f64 {
+    30.0
+}
+
+fn default_inventory_warn_pct() -> f64 {
+    25.0
+}
+
+fn default_inventory_force_reduce_pct() -> f64 {
+    40.0
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            circuit_breaker_consecutive_losses: default_cb_consecutive_losses(),
+            circuit_breaker_daily_loss_pct: default_cb_daily_loss_pct(),
+            circuit_breaker_weekly_loss_pct: default_cb_weekly_loss_pct(),
+            half_kelly_window: default_half_kelly_window(),
+            inventory_limit_pct: default_inventory_limit_pct(),
+            inventory_warn_pct: default_inventory_warn_pct(),
+            inventory_force_reduce_pct: default_inventory_force_reduce_pct(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Redis
+// ---------------------------------------------------------------------------
+
+/// Redis connection configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedisConfig {
+    /// Redis connection URL.
+    #[serde(default = "default_redis_url")]
+    pub url: String,
+    /// List of channels to subscribe to.
+    #[serde(default = "default_redis_channels")]
+    pub channels: Vec<String>,
+}
+
+fn default_redis_url() -> String {
+    "redis://127.0.0.1:6379".to_string()
+}
+
+fn default_redis_channels() -> Vec<String> {
+    vec![
+        "polymarket:orderbook".to_string(),
+        "polymarket:trades".to_string(),
+        "polymarket:prices".to_string(),
+        "polymarket:fills".to_string(),
+    ]
+}
+
+impl Default for RedisConfig {
+    fn default() -> Self {
+        Self {
+            url: default_redis_url(),
+            channels: default_redis_channels(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClickHouse
+// ---------------------------------------------------------------------------
+
+/// ClickHouse connection configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClickhouseConfig {
+    /// ClickHouse HTTP URL.
+    #[serde(default = "default_clickhouse_url")]
+    pub url: String,
+    /// Database name.
+    #[serde(default = "default_clickhouse_database")]
+    pub database: String,
+}
+
+fn default_clickhouse_url() -> String {
+    "http://127.0.0.1:8123".to_string()
+}
+
+fn default_clickhouse_database() -> String {
+    "polymarket".to_string()
+}
+
+impl Default for ClickhouseConfig {
+    fn default() -> Self {
+        Self {
+            url: default_clickhouse_url(),
+            database: default_clickhouse_database(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monitoring
+// ---------------------------------------------------------------------------
+
+/// Monitoring / observability configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitoringConfig {
+    /// Prometheus metrics port.
+    #[serde(default = "default_prometheus_port")]
+    pub prometheus_port: u16,
+    /// Health check endpoint port.
+    #[serde(default = "default_health_check_port")]
+    pub health_check_port: u16,
+}
+
+fn default_prometheus_port() -> u16 {
+    9090
+}
+
+fn default_health_check_port() -> u16 {
+    8080
+}
+
+impl Default for MonitoringConfig {
+    fn default() -> Self {
+        Self {
+            prometheus_port: default_prometheus_port(),
+            health_check_port: default_health_check_port(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alerting
+// ---------------------------------------------------------------------------
+
+/// Alerting configuration for Discord and Telegram.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AlertingConfig {
+    /// Discord webhook URL (empty to disable).
+    #[serde(default)]
+    pub discord_webhook_url: String,
+    /// Telegram bot token (empty to disable).
+    #[serde(default)]
+    pub telegram_bot_token: String,
+    /// Telegram chat ID for sending messages.
+    #[serde(default)]
+    pub telegram_chat_id: String,
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+/// HTTP server configuration for health, metrics, and kill switch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpConfig {
+    /// Bind address.
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    /// Port to listen on.
+    #[serde(default = "default_port")]
+    pub port: u16,
+}
+
+fn default_bind() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_port() -> u16 {
+    8080
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            port: default_port(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ML
+// ---------------------------------------------------------------------------
+
+/// ML pipeline configuration matching `[ml]` in base.toml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlConfig {
+    #[serde(default = "default_kalman_process_noise")]
+    pub kalman_process_noise: f64,
+    #[serde(default = "default_kalman_measurement_noise")]
+    pub kalman_measurement_noise: f64,
+    #[serde(default = "default_hawkes_mu")]
+    pub hawkes_mu: f64,
+    #[serde(default = "default_hawkes_alpha")]
+    pub hawkes_alpha: f64,
+    #[serde(default = "default_hawkes_beta")]
+    pub hawkes_beta: f64,
+    #[serde(default = "default_hawkes_informed_threshold")]
+    pub hawkes_informed_threshold: f64,
+    #[serde(default = "default_adwin_delta")]
+    pub adwin_delta: f64,
+    #[serde(default = "default_mab_discount_factor")]
+    pub mab_discount_factor: f64,
+    #[serde(default = "default_signal_combiner_lr")]
+    pub signal_combiner_learning_rate: f64,
+}
+
+fn default_kalman_process_noise() -> f64 {
+    0.001
+}
+fn default_kalman_measurement_noise() -> f64 {
+    0.01
+}
+fn default_hawkes_mu() -> f64 {
+    0.1
+}
+fn default_hawkes_alpha() -> f64 {
+    0.5
+}
+fn default_hawkes_beta() -> f64 {
+    1.0
+}
+fn default_hawkes_informed_threshold() -> f64 {
+    3.0
+}
+fn default_adwin_delta() -> f64 {
+    0.002
+}
+fn default_mab_discount_factor() -> f64 {
+    0.999
+}
+fn default_signal_combiner_lr() -> f64 {
+    0.01
+}
+
+impl Default for MlConfig {
+    fn default() -> Self {
+        Self {
+            kalman_process_noise: default_kalman_process_noise(),
+            kalman_measurement_noise: default_kalman_measurement_noise(),
+            hawkes_mu: default_hawkes_mu(),
+            hawkes_alpha: default_hawkes_alpha(),
+            hawkes_beta: default_hawkes_beta(),
+            hawkes_informed_threshold: default_hawkes_informed_threshold(),
+            adwin_delta: default_adwin_delta(),
+            mab_discount_factor: default_mab_discount_factor(),
+            signal_combiner_learning_rate: default_signal_combiner_lr(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tournament section
+// ---------------------------------------------------------------------------
+
+/// Tournament configuration matching `[tournament]` in base.toml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TournamentSectionConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_eval_window")]
+    pub evaluation_window: usize,
+    #[serde(default = "default_promotion_threshold")]
+    pub promotion_threshold: f64,
+    #[serde(default = "default_initial_elo")]
+    pub initial_elo: f64,
+    #[serde(default = "default_k_factor")]
+    pub k_factor: f64,
+}
+
+fn default_eval_window() -> usize {
+    100
+}
+fn default_promotion_threshold() -> f64 {
+    1600.0
+}
+fn default_initial_elo() -> f64 {
+    1500.0
+}
+fn default_k_factor() -> f64 {
+    32.0
+}
+
+impl Default for TournamentSectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            evaluation_window: default_eval_window(),
+            promotion_threshold: default_promotion_threshold(),
+            initial_elo: default_initial_elo(),
+            k_factor: default_k_factor(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-strategy parameters
+// ---------------------------------------------------------------------------
+
+/// Per-strategy parameters.
+///
+/// The `enabled` field controls whether the strategy runs. All other keys
+/// from the TOML section are captured via `#[serde(flatten)]` into `params`.
+/// This means the TOML can contain flat keys like `spread_bps = 50` without
+/// a nested `params = { ... }` table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrategyParams {
+    /// Whether the strategy is enabled.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// All other strategy-specific parameters captured from the TOML section.
+    #[serde(flatten)]
+    pub params: HashMap<String, toml::Value>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+impl Default for StrategyParams {
+    fn default() -> Self {
+        Self {
+            enabled: default_enabled(),
+            params: HashMap::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_bot_config() {
+        let config = BotConfig::default();
+        assert_eq!(config.trading.mode, "paper");
+        assert_eq!(config.trading.max_exposure_usd, 100.0);
+        assert!(config.strategies.is_empty());
+    }
+
+    #[test]
+    fn test_default_trading_config() {
+        let tc = TradingConfig::default();
+        assert_eq!(tc.mode, "paper");
+        assert_eq!(tc.max_exposure_usd, 100.0);
+        assert_eq!(tc.max_positions, 15);
+        assert_eq!(tc.max_position_pct, 5.0);
+        assert_eq!(tc.loop_interval_ms, 1000);
+        assert!(tc.enabled_strategies.is_empty());
+    }
+
+    #[test]
+    fn test_default_risk_config() {
+        let rc = RiskConfig::default();
+        assert_eq!(rc.circuit_breaker_consecutive_losses, 3);
+        assert_eq!(rc.circuit_breaker_daily_loss_pct, 15.0);
+        assert_eq!(rc.circuit_breaker_weekly_loss_pct, 25.0);
+        assert_eq!(rc.half_kelly_window, 100);
+        assert_eq!(rc.inventory_limit_pct, 30.0);
+        assert_eq!(rc.inventory_warn_pct, 25.0);
+        assert_eq!(rc.inventory_force_reduce_pct, 40.0);
+    }
+
+    #[test]
+    fn test_default_redis_config() {
+        let rc = RedisConfig::default();
+        assert_eq!(rc.url, "redis://127.0.0.1:6379");
+        assert_eq!(rc.channels.len(), 4);
+        assert!(rc.channels.contains(&"polymarket:orderbook".to_string()));
+    }
+
+    #[test]
+    fn test_default_clickhouse_config() {
+        let cc = ClickhouseConfig::default();
+        assert_eq!(cc.url, "http://127.0.0.1:8123");
+        assert_eq!(cc.database, "polymarket");
+    }
+
+    #[test]
+    fn test_default_monitoring_config() {
+        let mc = MonitoringConfig::default();
+        assert_eq!(mc.prometheus_port, 9090);
+        assert_eq!(mc.health_check_port, 8080);
+    }
+
+    #[test]
+    fn test_default_alerting_config() {
+        let ac = AlertingConfig::default();
+        assert!(ac.discord_webhook_url.is_empty());
+        assert!(ac.telegram_bot_token.is_empty());
+        assert!(ac.telegram_chat_id.is_empty());
+    }
+
+    #[test]
+    fn test_default_http_config() {
+        let hc = HttpConfig::default();
+        assert_eq!(hc.bind, "0.0.0.0");
+        assert_eq!(hc.port, 8080);
+    }
+
+    #[test]
+    fn test_default_strategy_params() {
+        let sp = StrategyParams::default();
+        assert!(sp.enabled);
+        assert!(sp.params.is_empty());
+    }
+
+    #[test]
+    fn test_from_str_minimal() {
+        let toml = r#"
+            [trading]
+            mode = "live"
+            max_exposure_usd = 5000.0
+        "#;
+        let config = BotConfig::parse(toml).unwrap();
+        assert_eq!(config.trading.mode, "live");
+        assert_eq!(config.trading.max_exposure_usd, 5000.0);
+        // Defaults for unspecified sections
+        assert_eq!(config.risk.circuit_breaker_consecutive_losses, 3);
+        assert_eq!(config.redis.url, "redis://127.0.0.1:6379");
+    }
+
+    #[test]
+    fn test_from_str_full() {
+        let toml = r#"
+            [trading]
+            mode = "paper"
+            max_exposure_usd = 1000.0
+            max_positions = 10
+            max_position_pct = 3.0
+            loop_interval_ms = 500
+
+            [risk]
+            circuit_breaker_consecutive_losses = 5
+            circuit_breaker_daily_loss_pct = 20.0
+            circuit_breaker_weekly_loss_pct = 30.0
+            half_kelly_window = 200
+            inventory_limit_pct = 35.0
+            inventory_warn_pct = 28.0
+            inventory_force_reduce_pct = 45.0
+
+            [redis]
+            url = "redis://redis:6379"
+            channels = ["polymarket:prices"]
+
+            [clickhouse]
+            url = "http://clickhouse:8123"
+            database = "test_db"
+
+            [monitoring]
+            prometheus_port = 9191
+            health_check_port = 8181
+
+            [alerting]
+            discord_webhook_url = "https://discord.com/api/webhooks/test"
+            telegram_bot_token = "123:ABC"
+            telegram_chat_id = "-100123"
+
+            [http]
+            bind = "127.0.0.1"
+            port = 9090
+
+            [strategies.sub_dollar]
+            enabled = true
+            min_profit_bps = 10
+
+            [strategies.market_maker]
+            enabled = false
+            spread_bps = 50
+        "#;
+        let config = BotConfig::parse(toml).unwrap();
+        assert_eq!(config.trading.mode, "paper");
+        assert_eq!(config.trading.max_exposure_usd, 1000.0);
+        assert_eq!(config.trading.max_positions, 10);
+        assert_eq!(config.trading.max_position_pct, 3.0);
+        assert_eq!(config.risk.circuit_breaker_consecutive_losses, 5);
+        assert_eq!(config.risk.circuit_breaker_daily_loss_pct, 20.0);
+        assert_eq!(config.risk.circuit_breaker_weekly_loss_pct, 30.0);
+        assert_eq!(config.risk.half_kelly_window, 200);
+        assert_eq!(config.risk.inventory_limit_pct, 35.0);
+        assert_eq!(config.redis.url, "redis://redis:6379");
+        assert_eq!(config.redis.channels.len(), 1);
+        assert_eq!(config.clickhouse.url, "http://clickhouse:8123");
+        assert_eq!(config.clickhouse.database, "test_db");
+        assert_eq!(config.monitoring.prometheus_port, 9191);
+        assert_eq!(
+            config.alerting.discord_webhook_url,
+            "https://discord.com/api/webhooks/test"
+        );
+        assert_eq!(config.http.bind, "127.0.0.1");
+        assert_eq!(config.http.port, 9090);
+        assert_eq!(config.strategies.len(), 2);
+        assert!(config.strategies["sub_dollar"].enabled);
+        assert!(!config.strategies["market_maker"].enabled);
+        // enabled_strategies derived from strategies map
+        assert_eq!(config.trading.enabled_strategies, vec!["sub_dollar"]);
+        // Flat params captured
+        assert!(
+            config.strategies["sub_dollar"]
+                .params
+                .contains_key("min_profit_bps")
+        );
+        assert!(
+            config.strategies["market_maker"]
+                .params
+                .contains_key("spread_bps")
+        );
+    }
+
+    #[test]
+    fn test_from_str_invalid_toml() {
+        let result = BotConfig::parse("not valid toml {{{{");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_from_file_nonexistent() {
+        let result = BotConfig::from_file("/nonexistent/path.toml");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_serde_roundtrip() {
+        let config = BotConfig::default();
+        let toml_str = toml::to_string(&config).unwrap();
+        let back = BotConfig::parse(&toml_str).unwrap();
+        assert_eq!(back.trading.mode, config.trading.mode);
+        assert_eq!(
+            back.risk.circuit_breaker_consecutive_losses,
+            config.risk.circuit_breaker_consecutive_losses
+        );
+        assert_eq!(back.http.port, config.http.port);
+    }
+
+    #[test]
+    fn test_strategy_params_flat_keys() {
+        let toml = r#"
+            [strategies.test_strat]
+            enabled = true
+            threshold = 0.5
+            window = 100
+        "#;
+        let config = BotConfig::parse(toml).unwrap();
+        let params = &config.strategies["test_strat"];
+        assert!(params.enabled);
+        assert!(params.params.contains_key("threshold"));
+        assert!(params.params.contains_key("window"));
+    }
+
+    #[test]
+    fn test_mode_override() {
+        let toml = r#"
+            [trading]
+            mode = "live"
+        "#;
+        let config = BotConfig::parse(toml).unwrap();
+        assert_eq!(config.trading.mode, "live");
+    }
+
+    #[test]
+    fn test_empty_toml() {
+        let config = BotConfig::parse("").unwrap();
+        assert_eq!(config.trading.mode, "paper");
+        assert_eq!(config.risk.circuit_breaker_consecutive_losses, 3);
+        assert!(config.strategies.is_empty());
+    }
+
+    #[test]
+    fn test_enabled_strategies_derived() {
+        let toml = r#"
+            [strategies.sub_dollar]
+            enabled = true
+            [strategies.market_maker]
+            enabled = true
+            [strategies.ai_arb]
+            enabled = false
+        "#;
+        let config = BotConfig::parse(toml).unwrap();
+        let enabled = &config.trading.enabled_strategies;
+        assert_eq!(enabled.len(), 2);
+        assert!(enabled.contains(&"sub_dollar".to_string()));
+        assert!(enabled.contains(&"market_maker".to_string()));
+        assert!(!enabled.contains(&"ai_arb".to_string()));
+    }
+
+    #[test]
+    fn test_load_base_toml() {
+        // Load the actual config/base.toml from the workspace root.
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let workspace_root = std::path::Path::new(manifest_dir)
+            .parent() // crates/
+            .and_then(|p| p.parent()) // workspace root
+            .expect("could not find workspace root");
+        let config_path = workspace_root.join("config").join("base.toml");
+        let config = BotConfig::from_file(&config_path)
+            .unwrap_or_else(|e| panic!("failed to load {}: {}", config_path.display(), e));
+
+        // [trading]
+        assert_eq!(config.trading.mode, "paper");
+        assert_eq!(config.trading.max_exposure_usd, 100.0);
+        assert_eq!(config.trading.max_positions, 15);
+        assert_eq!(config.trading.max_position_pct, 5.0);
+
+        // [risk]
+        assert_eq!(config.risk.circuit_breaker_consecutive_losses, 3);
+        assert_eq!(config.risk.circuit_breaker_daily_loss_pct, 15.0);
+        assert_eq!(config.risk.circuit_breaker_weekly_loss_pct, 25.0);
+        assert_eq!(config.risk.half_kelly_window, 100);
+        assert_eq!(config.risk.inventory_limit_pct, 30.0);
+        assert_eq!(config.risk.inventory_warn_pct, 25.0);
+        assert_eq!(config.risk.inventory_force_reduce_pct, 40.0);
+
+        // [redis]
+        assert_eq!(config.redis.url, "redis://localhost:6379");
+
+        // [clickhouse]
+        assert_eq!(config.clickhouse.url, "http://localhost:8123");
+        assert_eq!(config.clickhouse.database, "polymarket");
+
+        // [monitoring]
+        assert_eq!(config.monitoring.prometheus_port, 9090);
+        assert_eq!(config.monitoring.health_check_port, 8080);
+
+        // [ml]
+        assert_eq!(config.ml.adwin_delta, 0.002);
+        assert_eq!(config.ml.mab_discount_factor, 0.999);
+
+        // [strategies] -- sub_dollar, correlation, market_maker, late_window are enabled
+        assert!(config.strategies.contains_key("sub_dollar"));
+        assert!(config.strategies["sub_dollar"].enabled);
+        assert!(config.strategies.contains_key("market_maker"));
+        assert!(config.strategies["market_maker"].enabled);
+        assert!(config.strategies.contains_key("ai_arb"));
+        assert!(!config.strategies["ai_arb"].enabled);
+
+        // enabled_strategies derived
+        let enabled = &config.trading.enabled_strategies;
+        assert!(enabled.contains(&"sub_dollar".to_string()));
+        assert!(enabled.contains(&"market_maker".to_string()));
+        assert!(enabled.contains(&"correlation".to_string()));
+        assert!(enabled.contains(&"late_window".to_string()));
+        assert!(!enabled.contains(&"ai_arb".to_string()));
+    }
+
+    #[test]
+    fn test_ml_config_defaults() {
+        let ml = MlConfig::default();
+        assert_eq!(ml.kalman_process_noise, 0.001);
+        assert_eq!(ml.adwin_delta, 0.002);
+        assert_eq!(ml.mab_discount_factor, 0.999);
+    }
+
+    #[test]
+    fn test_tournament_section_defaults() {
+        let t = TournamentSectionConfig::default();
+        assert!(!t.enabled);
+        assert_eq!(t.evaluation_window, 100);
+        assert_eq!(t.initial_elo, 1500.0);
+    }
+}

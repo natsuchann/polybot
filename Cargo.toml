@@ -6,6 +6,9 @@ members = [
     "crates/polybot-execution",
     "crates/polybot-data",
     "crates/polybot-mcp",
+    "crates/polybot-strategy",
+    "crates/polybot-backtest",
+    "crates/polybot-bot",
 ]
 
 [workspace.package]
@@ -32,3 +35,10 @@ reqwest = { version = "0.12", features = ["json"] }
 futures-util = "0.3"
 dashmap = "6"
 prometheus = "0.13"
+mimalloc = "0.1"
+crossbeam-channel = "0.5"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

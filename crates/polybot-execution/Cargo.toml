@@ -23,3 +23,5 @@ hex = "0.4"
 
 [dev-dependencies]
 rust_decimal_macros = "1"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }

@@ -97,6 +97,12 @@ pub struct BinanceWsClient {
     request_id: u64,
 }
 
+impl Default for BinanceWsClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BinanceWsClient {
     /// Create a new client targeting the default Binance WebSocket endpoint.
     pub fn new() -> Self {

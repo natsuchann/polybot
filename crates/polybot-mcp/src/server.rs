@@ -57,9 +57,15 @@ pub fn build_router(engine: ExecutionEngine) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics_endpoint))
         .route("/tools/list", get(list_tools))
         .route("/tools/call", post(call_tool))
         .with_state(state)
+}
+
+/// Prometheus metrics endpoint.
+async fn metrics_endpoint() -> String {
+    polybot_execution::metrics::encode_metrics()
 }
 
 /// Health check endpoint.

@@ -1,0 +1,38 @@
+[package]
+name = "polybot-bot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "polybot"
+path = "src/main.rs"
+
+[dependencies]
+polybot-core = { path = "../polybot-core" }
+polybot-strategy = { path = "../polybot-strategy" }
+polybot-execution = { path = "../polybot-execution" }
+polybot-data = { path = "../polybot-data" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+reqwest = { workspace = true }
+redis = { workspace = true }
+futures-util = { workspace = true }
+dashmap = { workspace = true }
+prometheus = { workspace = true }
+uuid = { workspace = true }
+toml = "0.8"
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+clap = { version = "4", features = ["derive"] }
+mimalloc = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = "1"
+tempfile = "3"

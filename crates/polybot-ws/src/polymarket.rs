@@ -55,6 +55,17 @@ pub struct WsTradeUpdate {
     pub timestamp: Option<u64>,
 }
 
+/// An order status update from the Polymarket WebSocket.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WsOrderStatusUpdate {
+    pub order_id: Option<String>,
+    pub status: Option<String>,
+    pub filled_qty: Option<String>,
+    pub remaining_qty: Option<String>,
+    pub price: Option<String>,
+    pub timestamp: Option<u64>,
+}
+
 /// Top-level envelope for incoming Polymarket WebSocket messages.
 #[derive(Debug, Clone, Deserialize)]
 pub struct WsEnvelope {
@@ -71,6 +82,11 @@ pub struct WsEnvelope {
     pub price: Option<String>,
     pub size: Option<String>,
     pub timestamp: Option<u64>,
+    // Order status fields
+    pub order_id: Option<String>,
+    pub status: Option<String>,
+    pub filled_qty: Option<String>,
+    pub remaining_qty: Option<String>,
 }
 
 /// Parsed message variants from the Polymarket WebSocket.
@@ -78,6 +94,7 @@ pub struct WsEnvelope {
 pub enum PolymarketMessage {
     OrderbookUpdate(WsOrderbookUpdate),
     TradeUpdate(WsTradeUpdate),
+    OrderStatusUpdate(WsOrderStatusUpdate),
     Unknown(String),
 }
 
@@ -85,6 +102,12 @@ pub enum PolymarketMessage {
 pub struct PolymarketWsClient {
     url: String,
     stream: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+}
+
+impl Default for PolymarketWsClient {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PolymarketWsClient {
@@ -156,6 +179,20 @@ impl PolymarketWsClient {
         };
         let payload = serde_json::to_string(&sub)?;
         info!(token_id, "subscribing to Polymarket orderbook");
+        stream.send(Message::Text(payload.into())).await?;
+        Ok(())
+    }
+
+    /// Subscribe to user order status updates.
+    pub async fn subscribe_user_orders(&mut self, api_key: &str) -> Result<()> {
+        let stream = self.stream.as_mut().context("not connected")?;
+        let sub = serde_json::json!({
+            "type": "subscribe",
+            "channel": "user",
+            "auth": api_key,
+        });
+        let payload = serde_json::to_string(&sub)?;
+        info!(channel = "user", "subscribing to user order updates");
         stream.send(Message::Text(payload.into())).await?;
         Ok(())
     }
@@ -234,6 +271,17 @@ impl PolymarketWsClient {
                 timestamp: env.timestamp,
             });
         }
+        // If we have an order_id or an explicit order_status type, treat as order status.
+        if env.order_id.is_some() || env.msg_type.as_deref() == Some("order_status") {
+            return PolymarketMessage::OrderStatusUpdate(WsOrderStatusUpdate {
+                order_id: env.order_id,
+                status: env.status,
+                filled_qty: env.filled_qty,
+                remaining_qty: env.remaining_qty,
+                price: env.price,
+                timestamp: env.timestamp,
+            });
+        }
         PolymarketMessage::Unknown(raw.to_string())
     }
 
@@ -299,6 +347,229 @@ pub fn ws_orderbook_to_core(update: &WsOrderbookUpdate) -> Option<Orderbook> {
         asks,
         timestamp: Utc::now(),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Local orderbook reconstruction
+// ---------------------------------------------------------------------------
+
+use std::collections::VecDeque;
+
+/// Number of discrete price levels (0.01 to 0.99 inclusive).
+const PRICE_LEVELS: usize = 99;
+
+/// Stack-allocated local orderbook with 99 price levels (0.01 to 0.99).
+/// Enables O(1) price lookups without heap allocation.
+pub struct LocalOrderbook {
+    /// Bid quantities at each price level (index 0 = price 0.01, index 98 = price 0.99)
+    bids: [f64; PRICE_LEVELS],
+    /// Ask quantities at each price level
+    asks: [f64; PRICE_LEVELS],
+    /// Timestamp of last update
+    last_update: u64,
+    /// Market/token ID
+    token_id: String,
+}
+
+impl LocalOrderbook {
+    /// Create a new orderbook initialized with zeros.
+    pub fn new(token_id: String) -> Self {
+        Self {
+            bids: [0.0; PRICE_LEVELS],
+            asks: [0.0; PRICE_LEVELS],
+            last_update: 0,
+            token_id,
+        }
+    }
+
+    /// Convert a price (0.01..=0.99) to an array index (0..=98).
+    /// Returns `None` if the price is out of range.
+    pub fn price_to_index(price: f64) -> Option<usize> {
+        // Round to nearest cent to avoid floating-point drift.
+        let idx = (price * 100.0).round() as i64 - 1;
+        if idx >= 0 && (idx as usize) < PRICE_LEVELS {
+            Some(idx as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Convert an array index (0..=98) back to a price.
+    pub fn index_to_price(index: usize) -> f64 {
+        (index as f64 + 1.0) / 100.0
+    }
+
+    /// Set bid quantity at the given price level.
+    pub fn update_bid(&mut self, price: f64, quantity: f64) {
+        if let Some(idx) = Self::price_to_index(price) {
+            self.bids[idx] = quantity;
+        }
+    }
+
+    /// Set ask quantity at the given price level.
+    pub fn update_ask(&mut self, price: f64, quantity: f64) {
+        if let Some(idx) = Self::price_to_index(price) {
+            self.asks[idx] = quantity;
+        }
+    }
+
+    /// Apply an orderbook delta: a set of (price, quantity) updates for both sides.
+    pub fn apply_delta(&mut self, bids: &[(f64, f64)], asks: &[(f64, f64)]) {
+        for &(price, qty) in bids {
+            self.update_bid(price, qty);
+        }
+        for &(price, qty) in asks {
+            self.update_ask(price, qty);
+        }
+    }
+
+    /// Return the highest non-zero bid as (price, quantity), or `None`.
+    pub fn best_bid(&self) -> Option<(f64, f64)> {
+        for idx in (0..PRICE_LEVELS).rev() {
+            if self.bids[idx] > 0.0 {
+                return Some((Self::index_to_price(idx), self.bids[idx]));
+            }
+        }
+        None
+    }
+
+    /// Return the lowest non-zero ask as (price, quantity), or `None`.
+    pub fn best_ask(&self) -> Option<(f64, f64)> {
+        for idx in 0..PRICE_LEVELS {
+            if self.asks[idx] > 0.0 {
+                return Some((Self::index_to_price(idx), self.asks[idx]));
+            }
+        }
+        None
+    }
+
+    /// Mid-price: (best_bid + best_ask) / 2.
+    pub fn mid_price(&self) -> Option<f64> {
+        let (bid, _) = self.best_bid()?;
+        let (ask, _) = self.best_ask()?;
+        Some((bid + ask) / 2.0)
+    }
+
+    /// Spread: best_ask - best_bid.
+    pub fn spread(&self) -> Option<f64> {
+        let (bid, _) = self.best_bid()?;
+        let (ask, _) = self.best_ask()?;
+        Some(ask - bid)
+    }
+
+    /// Return (bid_qty, ask_qty) at the given price level.
+    pub fn depth_at(&self, price: f64) -> (f64, f64) {
+        match Self::price_to_index(price) {
+            Some(idx) => (self.bids[idx], self.asks[idx]),
+            None => (0.0, 0.0),
+        }
+    }
+
+    /// Sum of the top N bid levels (by price, descending).
+    pub fn total_bid_depth(&self, levels: usize) -> f64 {
+        let mut total = 0.0;
+        let mut count = 0;
+        for idx in (0..PRICE_LEVELS).rev() {
+            if self.bids[idx] > 0.0 {
+                total += self.bids[idx];
+                count += 1;
+                if count >= levels {
+                    break;
+                }
+            }
+        }
+        total
+    }
+
+    /// Sum of the top N ask levels (by price, ascending).
+    pub fn total_ask_depth(&self, levels: usize) -> f64 {
+        let mut total = 0.0;
+        let mut count = 0;
+        for idx in 0..PRICE_LEVELS {
+            if self.asks[idx] > 0.0 {
+                total += self.asks[idx];
+                count += 1;
+                if count >= levels {
+                    break;
+                }
+            }
+        }
+        total
+    }
+
+    /// Reset all levels to zero.
+    pub fn clear(&mut self) {
+        self.bids = [0.0; PRICE_LEVELS];
+        self.asks = [0.0; PRICE_LEVELS];
+        self.last_update = 0;
+    }
+
+    /// Get the timestamp of the last update.
+    pub fn last_update(&self) -> u64 {
+        self.last_update
+    }
+
+    /// Set the timestamp of the last update.
+    pub fn set_last_update(&mut self, ts: u64) {
+        self.last_update = ts;
+    }
+
+    /// Get the token ID.
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reconnection buffer
+// ---------------------------------------------------------------------------
+
+/// Buffer for queuing messages during WebSocket reconnection.
+/// Prevents data loss when the connection drops briefly.
+pub struct ReconnectBuffer {
+    buffer: VecDeque<String>,
+    max_size: usize,
+    dropped: u64,
+}
+
+impl ReconnectBuffer {
+    /// Create a new buffer with the given maximum size (default 10,000).
+    pub fn new(max_size: usize) -> Self {
+        Self {
+            buffer: VecDeque::with_capacity(max_size.min(1024)),
+            max_size,
+            dropped: 0,
+        }
+    }
+
+    /// Push a message into the buffer. If full, drop the oldest message.
+    pub fn push(&mut self, msg: String) {
+        if self.buffer.len() >= self.max_size {
+            self.buffer.pop_front();
+            self.dropped += 1;
+        }
+        self.buffer.push_back(msg);
+    }
+
+    /// Drain all buffered messages and return them.
+    pub fn drain(&mut self) -> Vec<String> {
+        self.buffer.drain(..).collect()
+    }
+
+    /// Number of messages currently buffered.
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// Whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    /// Number of messages that were dropped due to buffer overflow.
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped
+    }
 }
 
 #[cfg(test)]
@@ -410,6 +681,10 @@ mod tests {
             price: None,
             size: None,
             timestamp: Some(123),
+            order_id: None,
+            status: None,
+            filled_qty: None,
+            remaining_qty: None,
         };
 
         let msg = PolymarketWsClient::classify_message(env, "{}");
@@ -436,6 +711,10 @@ mod tests {
             price: None,
             size: None,
             timestamp: None,
+            order_id: None,
+            status: None,
+            filled_qty: None,
+            remaining_qty: None,
         };
 
         let msg = PolymarketWsClient::classify_message(env, "{}");
@@ -461,6 +740,10 @@ mod tests {
             price: Some("0.72".into()),
             size: Some("30".into()),
             timestamp: Some(999),
+            order_id: None,
+            status: None,
+            filled_qty: None,
+            remaining_qty: None,
         };
 
         let msg = PolymarketWsClient::classify_message(env, "raw text");
@@ -488,6 +771,10 @@ mod tests {
             price: None,
             size: None,
             timestamp: None,
+            order_id: None,
+            status: None,
+            filled_qty: None,
+            remaining_qty: None,
         };
 
         let raw = r#"{"type":"subscribe_ack"}"#;
@@ -514,6 +801,10 @@ mod tests {
             price: Some("0.10".into()),
             size: Some("5".into()),
             timestamp: None,
+            order_id: None,
+            status: None,
+            filled_qty: None,
+            remaining_qty: None,
         };
 
         let msg = PolymarketWsClient::classify_message(env, "{}");
@@ -534,6 +825,10 @@ mod tests {
             price: Some("0.50".into()),
             size: Some("10".into()),
             timestamp: None,
+            order_id: None,
+            status: None,
+            filled_qty: None,
+            remaining_qty: None,
         };
 
         let msg = PolymarketWsClient::classify_message(env, "{}");
@@ -805,5 +1100,355 @@ mod tests {
             }
             _ => panic!("expected OrderbookUpdate"),
         }
+    }
+
+    // ========================================================================
+    // Order status classification tests
+    // ========================================================================
+
+    #[test]
+    fn test_classify_order_status_by_order_id() {
+        let env = WsEnvelope {
+            msg_type: None,
+            channel: None,
+            market: None,
+            asset_id: None,
+            bids: None,
+            asks: None,
+            side: None,
+            price: Some("0.55".into()),
+            size: None,
+            timestamp: Some(1700000000),
+            order_id: Some("order-abc-123".into()),
+            status: Some("FILLED".into()),
+            filled_qty: Some("10".into()),
+            remaining_qty: Some("0".into()),
+        };
+
+        let msg = PolymarketWsClient::classify_message(env, "{}");
+        match msg {
+            PolymarketMessage::OrderStatusUpdate(update) => {
+                assert_eq!(update.order_id.as_deref(), Some("order-abc-123"));
+                assert_eq!(update.status.as_deref(), Some("FILLED"));
+                assert_eq!(update.filled_qty.as_deref(), Some("10"));
+                assert_eq!(update.remaining_qty.as_deref(), Some("0"));
+                assert_eq!(update.price.as_deref(), Some("0.55"));
+            }
+            _ => panic!("expected OrderStatusUpdate"),
+        }
+    }
+
+    #[test]
+    fn test_classify_order_status_by_msg_type() {
+        let env = WsEnvelope {
+            msg_type: Some("order_status".into()),
+            channel: None,
+            market: None,
+            asset_id: None,
+            bids: None,
+            asks: None,
+            side: None,
+            price: None,
+            size: None,
+            timestamp: None,
+            order_id: None,
+            status: Some("CANCELLED".into()),
+            filled_qty: None,
+            remaining_qty: None,
+        };
+
+        let msg = PolymarketWsClient::classify_message(env, "{}");
+        match msg {
+            PolymarketMessage::OrderStatusUpdate(update) => {
+                assert_eq!(update.status.as_deref(), Some("CANCELLED"));
+                assert!(update.order_id.is_none());
+            }
+            _ => panic!("expected OrderStatusUpdate"),
+        }
+    }
+
+    #[test]
+    fn test_parse_order_status_json() {
+        let json = r#"{
+            "type": "order_status",
+            "order_id": "xyz-789",
+            "status": "PARTIAL_FILL",
+            "filled_qty": "5",
+            "remaining_qty": "15",
+            "price": "0.42",
+            "timestamp": 1700000002
+        }"#;
+
+        let env: WsEnvelope = serde_json::from_str(json).unwrap();
+        assert_eq!(env.order_id.as_deref(), Some("xyz-789"));
+        assert_eq!(env.status.as_deref(), Some("PARTIAL_FILL"));
+        assert_eq!(env.filled_qty.as_deref(), Some("5"));
+        assert_eq!(env.remaining_qty.as_deref(), Some("15"));
+
+        let msg = PolymarketWsClient::classify_message(env, json);
+        assert!(matches!(msg, PolymarketMessage::OrderStatusUpdate(_)));
+    }
+
+    // ====================================================================
+    // LocalOrderbook tests
+    // ====================================================================
+
+    #[test]
+    fn test_local_ob_new_is_empty() {
+        let ob = LocalOrderbook::new("token-1".into());
+        assert_eq!(ob.token_id(), "token-1");
+        assert!(ob.best_bid().is_none());
+        assert!(ob.best_ask().is_none());
+        assert!(ob.mid_price().is_none());
+        assert!(ob.spread().is_none());
+    }
+
+    #[test]
+    fn test_local_ob_price_to_index_valid() {
+        assert_eq!(LocalOrderbook::price_to_index(0.01), Some(0));
+        assert_eq!(LocalOrderbook::price_to_index(0.50), Some(49));
+        assert_eq!(LocalOrderbook::price_to_index(0.99), Some(98));
+    }
+
+    #[test]
+    fn test_local_ob_price_to_index_out_of_range() {
+        assert_eq!(LocalOrderbook::price_to_index(0.0), None);
+        assert_eq!(LocalOrderbook::price_to_index(1.0), None);
+        assert_eq!(LocalOrderbook::price_to_index(-0.5), None);
+        assert_eq!(LocalOrderbook::price_to_index(1.5), None);
+    }
+
+    #[test]
+    fn test_local_ob_index_to_price_roundtrip() {
+        for i in 0..99 {
+            let price = LocalOrderbook::index_to_price(i);
+            let idx = LocalOrderbook::price_to_index(price).unwrap();
+            assert_eq!(idx, i, "roundtrip failed for index {i}");
+        }
+    }
+
+    #[test]
+    fn test_local_ob_update_bid_and_ask() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.50, 100.0);
+        ob.update_ask(0.55, 200.0);
+
+        assert_eq!(ob.depth_at(0.50), (100.0, 0.0));
+        assert_eq!(ob.depth_at(0.55), (0.0, 200.0));
+    }
+
+    #[test]
+    fn test_local_ob_best_bid_ask() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.40, 10.0);
+        ob.update_bid(0.45, 20.0);
+        ob.update_ask(0.55, 30.0);
+        ob.update_ask(0.60, 40.0);
+
+        assert_eq!(ob.best_bid(), Some((0.45, 20.0)));
+        assert_eq!(ob.best_ask(), Some((0.55, 30.0)));
+    }
+
+    #[test]
+    fn test_local_ob_mid_price() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.40, 10.0);
+        ob.update_ask(0.60, 10.0);
+
+        let mid = ob.mid_price().unwrap();
+        assert!((mid - 0.50).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_local_ob_spread() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.48, 10.0);
+        ob.update_ask(0.52, 10.0);
+
+        let spread = ob.spread().unwrap();
+        assert!((spread - 0.04).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_local_ob_depth_at_empty() {
+        let ob = LocalOrderbook::new("t".into());
+        assert_eq!(ob.depth_at(0.50), (0.0, 0.0));
+    }
+
+    #[test]
+    fn test_local_ob_depth_at_out_of_range() {
+        let ob = LocalOrderbook::new("t".into());
+        assert_eq!(ob.depth_at(0.0), (0.0, 0.0));
+        assert_eq!(ob.depth_at(1.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn test_local_ob_apply_delta() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.apply_delta(
+            &[(0.45, 100.0), (0.44, 200.0)],
+            &[(0.55, 150.0), (0.56, 50.0)],
+        );
+
+        assert_eq!(ob.best_bid(), Some((0.45, 100.0)));
+        assert_eq!(ob.best_ask(), Some((0.55, 150.0)));
+        assert_eq!(ob.depth_at(0.44), (200.0, 0.0));
+        assert_eq!(ob.depth_at(0.56), (0.0, 50.0));
+    }
+
+    #[test]
+    fn test_local_ob_apply_delta_overwrite() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.50, 100.0);
+        // Delta sets quantity to zero — level removed.
+        ob.apply_delta(&[(0.50, 0.0)], &[]);
+
+        assert!(ob.best_bid().is_none());
+    }
+
+    #[test]
+    fn test_local_ob_total_bid_depth() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.40, 100.0);
+        ob.update_bid(0.45, 200.0);
+        ob.update_bid(0.50, 300.0);
+
+        // Top 2 bid levels (by price descending): 0.50=300 + 0.45=200 = 500
+        assert!((ob.total_bid_depth(2) - 500.0).abs() < 1e-9);
+        // All levels
+        assert!((ob.total_bid_depth(10) - 600.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_local_ob_total_ask_depth() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_ask(0.55, 100.0);
+        ob.update_ask(0.60, 200.0);
+        ob.update_ask(0.65, 300.0);
+
+        // Top 2 ask levels (by price ascending): 0.55=100 + 0.60=200 = 300
+        assert!((ob.total_ask_depth(2) - 300.0).abs() < 1e-9);
+        // All levels
+        assert!((ob.total_ask_depth(10) - 600.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_local_ob_total_depth_empty() {
+        let ob = LocalOrderbook::new("t".into());
+        assert!((ob.total_bid_depth(5)).abs() < 1e-9);
+        assert!((ob.total_ask_depth(5)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_local_ob_clear() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.50, 100.0);
+        ob.update_ask(0.55, 200.0);
+        ob.set_last_update(42);
+
+        ob.clear();
+
+        assert!(ob.best_bid().is_none());
+        assert!(ob.best_ask().is_none());
+        assert_eq!(ob.last_update(), 0);
+    }
+
+    #[test]
+    fn test_local_ob_last_update() {
+        let mut ob = LocalOrderbook::new("t".into());
+        assert_eq!(ob.last_update(), 0);
+        ob.set_last_update(12345);
+        assert_eq!(ob.last_update(), 12345);
+    }
+
+    #[test]
+    fn test_local_ob_update_out_of_range_ignored() {
+        let mut ob = LocalOrderbook::new("t".into());
+        // These should be silently ignored, not panic.
+        ob.update_bid(0.0, 100.0);
+        ob.update_ask(1.0, 100.0);
+        ob.update_bid(-0.5, 100.0);
+        ob.update_ask(2.0, 100.0);
+        assert!(ob.best_bid().is_none());
+        assert!(ob.best_ask().is_none());
+    }
+
+    #[test]
+    fn test_local_ob_single_level_spread_zero() {
+        let mut ob = LocalOrderbook::new("t".into());
+        ob.update_bid(0.50, 10.0);
+        ob.update_ask(0.50, 10.0);
+        let spread = ob.spread().unwrap();
+        assert!((spread).abs() < 1e-9);
+    }
+
+    // ====================================================================
+    // ReconnectBuffer tests
+    // ====================================================================
+
+    #[test]
+    fn test_reconnect_buffer_new_is_empty() {
+        let buf = ReconnectBuffer::new(100);
+        assert!(buf.is_empty());
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.dropped_count(), 0);
+    }
+
+    #[test]
+    fn test_reconnect_buffer_push_and_drain() {
+        let mut buf = ReconnectBuffer::new(10);
+        buf.push("a".into());
+        buf.push("b".into());
+        buf.push("c".into());
+
+        assert_eq!(buf.len(), 3);
+        assert!(!buf.is_empty());
+
+        let msgs = buf.drain();
+        assert_eq!(msgs, vec!["a", "b", "c"]);
+        assert!(buf.is_empty());
+        assert_eq!(buf.len(), 0);
+    }
+
+    #[test]
+    fn test_reconnect_buffer_drops_oldest_on_overflow() {
+        let mut buf = ReconnectBuffer::new(3);
+        buf.push("1".into());
+        buf.push("2".into());
+        buf.push("3".into());
+        // Buffer is now full; pushing another should drop "1".
+        buf.push("4".into());
+
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf.dropped_count(), 1);
+
+        let msgs = buf.drain();
+        assert_eq!(msgs, vec!["2", "3", "4"]);
+    }
+
+    #[test]
+    fn test_reconnect_buffer_dropped_count_accumulates() {
+        let mut buf = ReconnectBuffer::new(1);
+        buf.push("a".into());
+        buf.push("b".into());
+        buf.push("c".into());
+
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.dropped_count(), 2);
+
+        let msgs = buf.drain();
+        assert_eq!(msgs, vec!["c"]);
+    }
+
+    #[test]
+    fn test_reconnect_buffer_drain_then_reuse() {
+        let mut buf = ReconnectBuffer::new(5);
+        buf.push("x".into());
+        let _ = buf.drain();
+        assert!(buf.is_empty());
+
+        buf.push("y".into());
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.drain(), vec!["y"]);
     }
 }

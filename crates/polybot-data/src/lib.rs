@@ -1,3 +1,10 @@
+pub mod bars;
+pub mod clickhouse_ext;
+pub mod clients;
+pub mod collector;
+pub mod feature_eng;
+pub mod loader;
 pub mod normalize;
+pub mod parquet_store;
 pub mod redis_bridge;
 pub mod storage;

@@ -19,5 +19,18 @@ min_edge_pct = 10.0
 [strategies.cross_platform]
 enabled = true
 
-[strategies.info_arb]
+[strategies.negrisk_arb]
 enabled = true
+
+[strategies.longshot_bias]
+enabled = true
+
+[strategies.oracle_window]
+enabled = true
+
+[tournament]
+enabled = true
+
+[market_selection]
+scan_interval_seconds = 120
+max_universe_size = 200

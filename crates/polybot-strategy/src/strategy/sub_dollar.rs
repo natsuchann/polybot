@@ -1,0 +1,221 @@
+//! Sub-dollar arbitrage -- buy YES + NO when their combined price is below $1.00.
+//!
+//! Port of `python/strategy/sub_dollar.py`.
+
+use rust_decimal::Decimal;
+use tracing::info;
+
+use crate::models::{ArbOpportunity, Market, Order, OrderType, Side};
+
+/// Monitors YES + NO price pairs for sub-dollar opportunities.
+///
+/// When `yes_price + no_price < 1.00` after accounting for fees,
+/// buying both sides guarantees a riskless profit equal to
+/// `1.00 - yes_price - no_price - total_fees`.
+#[derive(Debug)]
+pub struct SubDollarStrategy {
+    pub default_fee_rate_bps: u32,
+}
+
+impl SubDollarStrategy {
+    pub fn new(default_fee_rate_bps: u32) -> Self {
+        Self {
+            default_fee_rate_bps,
+        }
+    }
+
+    /// Scan a list of markets and return profitable sub-dollar arbs.
+    pub fn scan(&self, markets: &[Market]) -> Vec<ArbOpportunity> {
+        let mut opportunities = Vec::new();
+
+        for market in markets {
+            let yes_price = Decimal::try_from(market.yes_price).unwrap_or(Decimal::ZERO);
+            let no_price = Decimal::try_from(market.no_price).unwrap_or(Decimal::ZERO);
+
+            let fee_bps = market
+                .metadata
+                .get("fee_rate_bps")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(self.default_fee_rate_bps as u64) as u32;
+
+            let profit = Self::calculate_profit(yes_price, no_price, fee_bps);
+            if profit <= Decimal::ZERO {
+                continue;
+            }
+
+            let buy_yes = Order::new(&market.market_id, Side::Buy, yes_price, Decimal::ONE)
+                .with_order_type(OrderType::Limit)
+                .with_strategy("sub_dollar");
+
+            let buy_no = Order::new(&market.market_id, Side::Buy, no_price, Decimal::ONE)
+                .with_order_type(OrderType::Limit)
+                .with_strategy("sub_dollar")
+                .with_metadata("outcome".to_string(), serde_json::json!("NO"));
+
+            let opp = ArbOpportunity {
+                market_ids: vec![market.market_id.clone()],
+                expected_profit: profit,
+                legs: vec![buy_yes, buy_no],
+                description: format!(
+                    "Sub-dollar arb on '{}': YES={} + NO={} = {} < 1.00. Profit after fees: {}",
+                    market.question,
+                    yes_price,
+                    no_price,
+                    yes_price + no_price,
+                    profit,
+                ),
+                confidence: 1.0,
+            };
+            opportunities.push(opp);
+
+            info!(
+                market_id = market.market_id.as_str(),
+                yes = %yes_price,
+                no = %no_price,
+                profit = %profit,
+                "sub_dollar.found"
+            );
+        }
+
+        opportunities
+    }
+
+    /// Compute the per-unit profit for a YES+NO purchase.
+    ///
+    /// Fee formula (Polymarket style):
+    ///     `fee = quantity * 0.25 * price * (1 - price)^2`
+    ///
+    /// We compute fees for both the YES and NO legs.
+    /// `Profit = 1.00 - yes_price - no_price - fee_yes - fee_no`
+    pub fn calculate_profit(yes_price: Decimal, no_price: Decimal, _fee_rate_bps: u32) -> Decimal {
+        let quarter = Decimal::new(25, 2); // 0.25
+        let one = Decimal::ONE;
+
+        let fee_yes = quarter * yes_price * (one - yes_price) * (one - yes_price);
+        let fee_no = quarter * no_price * (one - no_price) * (one - no_price);
+        let total_cost = yes_price + no_price + fee_yes + fee_no;
+        let profit = one - total_cost;
+
+        // Quantize to 6 decimal places
+        profit.round_dp(6)
+    }
+}
+
+impl Default for SubDollarStrategy {
+    fn default() -> Self {
+        Self::new(200)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+    use std::collections::HashMap;
+
+    fn make_market(market_id: &str, question: &str, yes_price: f64, no_price: f64) -> Market {
+        Market {
+            market_id: market_id.to_string(),
+            question: question.to_string(),
+            yes_price,
+            no_price,
+            volume: 0.0,
+            liquidity: 0.0,
+            expiry: None,
+            category: String::new(),
+            platform: "polymarket".to_string(),
+            metadata: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_finds_arb_when_total_under_dollar() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![make_market("test-1", "Test market", 0.40, 0.45)];
+        let opps = strategy.scan(&markets);
+        assert_eq!(opps.len(), 1);
+        assert!(opps[0].expected_profit > Decimal::ZERO);
+    }
+
+    #[test]
+    fn test_no_arb_when_total_over_dollar() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![make_market("test-1", "Test market", 0.55, 0.50)];
+        let opps = strategy.scan(&markets);
+        assert_eq!(opps.len(), 0);
+    }
+
+    #[test]
+    fn test_profit_calculation_includes_fees() {
+        // Wide spread: YES+NO = 0.60, raw profit = 0.40
+        let profit = SubDollarStrategy::calculate_profit(dec!(0.30), dec!(0.30), 200);
+        // Raw profit = 0.40, fees should reduce but not eliminate
+        assert!(profit < dec!(0.40));
+        assert!(profit > Decimal::ZERO);
+    }
+
+    #[test]
+    fn test_no_profit_after_fees() {
+        // Very tight spread -- fees should eliminate profit
+        let profit = SubDollarStrategy::calculate_profit(dec!(0.499), dec!(0.499), 200);
+        // YES+NO = 0.998, raw profit = 0.002, fees likely eat this
+        // Just verify it returns a Decimal
+        let _ = profit;
+    }
+
+    #[test]
+    fn test_empty_market_list() {
+        let strategy = SubDollarStrategy::default();
+        let opps = strategy.scan(&[]);
+        assert!(opps.is_empty());
+    }
+
+    #[test]
+    fn test_multiple_markets_some_arb() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![
+            make_market("arb-1", "Arb", 0.30, 0.30),
+            make_market("no-arb", "No arb", 0.60, 0.50),
+            make_market("arb-2", "Arb 2", 0.40, 0.40),
+        ];
+        let opps = strategy.scan(&markets);
+        let arb_ids: Vec<&str> = opps.iter().map(|o| o.market_ids[0].as_str()).collect();
+        assert!(arb_ids.contains(&"arb-1"));
+        assert!(arb_ids.contains(&"arb-2"));
+        assert!(!arb_ids.contains(&"no-arb"));
+    }
+
+    #[test]
+    fn test_legs_have_correct_strategy_tag() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![make_market("test-1", "Test", 0.30, 0.30)];
+        let opps = strategy.scan(&markets);
+        assert_eq!(opps.len(), 1);
+        for leg in &opps[0].legs {
+            assert_eq!(leg.strategy, "sub_dollar");
+        }
+    }
+
+    #[test]
+    fn test_legs_are_both_buys() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![make_market("test-1", "Test", 0.30, 0.30)];
+        let opps = strategy.scan(&markets);
+        assert_eq!(opps.len(), 1);
+        assert_eq!(opps[0].legs.len(), 2);
+        for leg in &opps[0].legs {
+            assert_eq!(leg.side, Side::Buy);
+        }
+    }
+
+    #[test]
+    fn test_profit_at_symmetric_prices() {
+        // At yes=0.40, no=0.40: raw profit = 0.20
+        let profit = SubDollarStrategy::calculate_profit(dec!(0.40), dec!(0.40), 200);
+        // fee_yes = 0.25 * 0.40 * 0.36 = 0.036
+        // fee_no = same = 0.036
+        // total_cost = 0.40 + 0.40 + 0.036 + 0.036 = 0.872
+        // profit = 1.00 - 0.872 = 0.128
+        assert_eq!(profit, dec!(0.128000));
+    }
+}

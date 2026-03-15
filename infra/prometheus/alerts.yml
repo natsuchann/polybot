@@ -1,0 +1,58 @@
+groups:
+  - name: polybot_critical
+    rules:
+      - alert: BotUnhealthy
+        expr: up{job="polybot"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Polybot Python service is down"
+          description: "The polybot Python service has been unreachable for more than 2 minutes."
+
+      - alert: LargeDrawdown
+        expr: polybot_pnl_total < -50
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Large drawdown detected (P&L < -$50)"
+          description: "Total P&L has dropped below -$50. Current value: {{ $value | printf \"%.2f\" }}."
+
+      - alert: CircuitBreakerTripped
+        expr: polybot_circuit_breaker_state >= 2
+        for: 0s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Circuit breaker has been tripped"
+          description: "The circuit breaker is in HALTED state. All trading has been stopped."
+
+      - alert: RustServiceDown
+        expr: up{job="polybot-rust"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Polybot Rust service is down"
+          description: "The polybot Rust service has been unreachable for more than 2 minutes."
+
+  - name: polybot_warnings
+    rules:
+      - alert: HighRedisLag
+        expr: polybot_redis_lag_seconds > 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High Redis pub/sub lag"
+          description: "Redis bridge lag has been above 5 seconds for more than 1 minute. Current lag: {{ $value | printf \"%.2f\" }}s."
+
+      - alert: HighOrderLatency
+        expr: histogram_quantile(0.95, rate(polybot_order_latency_seconds_bucket[5m])) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High order execution latency (p95 > 2s)"
+          description: "95th percentile order latency has been above 2 seconds for more than 5 minutes. Current p95: {{ $value | printf \"%.2f\" }}s."

@@ -489,6 +489,94 @@
           "legendFormat": "Errors"
         }
       ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 37 },
+      "id": 105,
+      "title": "Per-Strategy Performance",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "drawStyle": "line", "fillOpacity": 0, "lineWidth": 2, "pointSize": 3, "showPoints": "auto" },
+          "unit": "currencyUSD"
+        }
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 38 },
+      "id": 20,
+      "title": "Per-Strategy P&L",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "polybot_pnl_strategy{strategy=~\".+\"}", "legendFormat": "{{ strategy }}" }
+      ]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "thresholds": { "mode": "absolute", "steps": [{"color":"red","value":null},{"color":"yellow","value":40},{"color":"green","value":60}] },
+          "unit": "percent", "min": 0, "max": 100
+        }
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 38 },
+      "id": 21,
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "showThresholdLabels": false, "showThresholdMarkers": true },
+      "title": "Strategy Win Rate",
+      "type": "gauge",
+      "targets": [
+        { "expr": "polybot_strategy_win_rate{strategy=~\".+\"} * 100", "legendFormat": "{{ strategy }}" }
+      ]
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 46 },
+      "id": 106,
+      "title": "Position & Data Pipeline",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color": {"mode":"palette-classic"}, "custom": {"drawStyle":"line","fillOpacity":10,"lineWidth":2} } },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 47 },
+      "id": 22,
+      "title": "Position Count",
+      "type": "timeseries",
+      "targets": [{ "expr": "polybot_positions_count", "legendFormat": "Positions" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color":{"mode":"thresholds"}, "thresholds":{"mode":"absolute","steps":[{"color":"green","value":null},{"color":"yellow","value":1},{"color":"red","value":5}]}, "unit":"s" } },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 47 },
+      "id": 23,
+      "options": { "colorMode":"value", "graphMode":"area", "reduceOptions":{"calcs":["lastNotNull"]} },
+      "title": "Redis Lag",
+      "type": "stat",
+      "targets": [{ "expr": "polybot_redis_lag_seconds", "legendFormat": "Lag" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color":{"mode":"thresholds"}, "thresholds":{"mode":"absolute","steps":[{"color":"green","value":null},{"color":"yellow","value":60},{"color":"red","value":300}]}, "unit":"s" } },
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 47 },
+      "id": 24,
+      "options": { "colorMode":"value", "graphMode":"area", "reduceOptions":{"calcs":["lastNotNull"]} },
+      "title": "Data Freshness",
+      "type": "stat",
+      "targets": [{ "expr": "polybot_data_freshness_seconds", "legendFormat": "Freshness" }]
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "color":{"mode":"thresholds"}, "thresholds":{"mode":"absolute","steps":[{"color":"green","value":null},{"color":"yellow","value":5},{"color":"red","value":20}]} } },
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 47 },
+      "id": 25,
+      "options": { "colorMode":"value", "graphMode":"area", "reduceOptions":{"calcs":["lastNotNull"]} },
+      "title": "WS Reconnections",
+      "type": "stat",
+      "targets": [{ "expr": "polybot_ws_reconnections_total", "legendFormat": "Reconnections" }]
     }
   ],
   "schemaVersion": 39,

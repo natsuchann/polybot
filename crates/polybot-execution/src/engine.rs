@@ -4,13 +4,66 @@ use dashmap::DashMap;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{info, instrument, warn};
 use uuid::Uuid;
 
 use polybot_core::Config;
 use polybot_core::types::{Order, OrderSide, OrderStatus, OrderType, Position};
 
+use crate::metrics;
 use crate::signing;
+
+// ---------------------------------------------------------------------------
+// Free functions: smart order type selection & fill probability estimation
+// ---------------------------------------------------------------------------
+
+/// Determines the optimal order type based on the strategy and market conditions.
+/// - GTC (Good-Til-Cancelled): For market maker quotes that need to persist
+/// - FOK (Fill-or-Kill): For directional strategies that need complete fills
+/// - FAK (Fill-and-Kill / IOC): For aggressive takes where partial fills are acceptable
+pub fn select_order_type(strategy: &str, urgency: f64) -> OrderType {
+    match strategy {
+        "market_maker" => OrderType::Limit, // GTC — quotes persist
+        "late_window" | "negrisk_arb" => {
+            if urgency > 0.8 {
+                OrderType::Fok
+            } else {
+                OrderType::Limit
+            }
+        }
+        _ => {
+            if urgency > 0.9 {
+                OrderType::Fok
+            } else {
+                OrderType::Limit
+            }
+        }
+    }
+}
+
+/// Estimate the probability of a limit order being filled based on order book state.
+/// Uses the distance from mid-price and available liquidity at the price level.
+pub fn estimate_fill_probability(
+    order_price: f64,
+    mid_price: f64,
+    spread: f64,
+    side_is_buy: bool,
+) -> f64 {
+    // Guard: when spread is zero or negative the distance calculation would
+    // produce a division-by-zero or a meaningless sign flip.  Return a
+    // neutral 0.5 (coin-flip) so callers get a safe default.
+    if spread <= 0.0 {
+        return 0.5;
+    }
+    let distance = if side_is_buy {
+        (mid_price - order_price) / spread
+    } else {
+        (order_price - mid_price) / spread
+    };
+    // Logistic decay: closer to mid = higher fill probability
+    1.0 / (1.0 + (2.0 * distance).exp())
+}
 
 /// The order execution engine.
 ///
@@ -29,6 +82,8 @@ pub struct ExecutionEngine {
     http: reqwest::Client,
     /// Private key hex for signing (live mode only).
     private_key: Option<String>,
+    /// Monotonically increasing nonce for live order signing.
+    nonce: AtomicU64,
 }
 
 impl ExecutionEngine {
@@ -42,6 +97,7 @@ impl ExecutionEngine {
             clob_base_url: "https://clob.polymarket.com".to_string(),
             http: reqwest::Client::new(),
             private_key: None,
+            nonce: AtomicU64::new(0),
         }
     }
 
@@ -109,6 +165,8 @@ impl ExecutionEngine {
             "paper fill"
         );
 
+        metrics::record_order(&format!("{:?}", order.side), "paper", "Filled");
+
         // Update position
         self.update_position(&order);
 
@@ -136,7 +194,7 @@ impl ExecutionEngine {
                 10
             },
         )
-        .unwrap_or(alloy::primitives::U256::ZERO);
+        .map_err(|e| anyhow::anyhow!("invalid market_id '{}': {}", order.market_id, e))?;
 
         // Convert Decimal amounts to U256 (scale to 6 decimal places for USDC).
         // Polymarket uses USDC with 6 decimals, so 1.0 USDC = 1_000_000.
@@ -148,6 +206,8 @@ impl ExecutionEngine {
             .to_u64()
             .context("taker_amount overflow: price*quantity too large for u64")?;
 
+        let nonce_val = self.nonce.fetch_add(1, Ordering::SeqCst);
+
         let signable = signing::SignableOrder {
             salt: alloy::primitives::U256::from(order.id.as_u128()),
             maker,
@@ -157,7 +217,7 @@ impl ExecutionEngine {
             maker_amount: alloy::primitives::U256::from(maker_amount_scaled),
             taker_amount: alloy::primitives::U256::from(taker_amount_scaled),
             expiration: alloy::primitives::U256::ZERO,
-            nonce: alloy::primitives::U256::ZERO,
+            nonce: alloy::primitives::U256::from(nonce_val),
             fee_rate_bps: alloy::primitives::U256::from(0_u64),
             side: match order.side {
                 OrderSide::Buy => signing::OrderSide::Buy,
@@ -181,7 +241,7 @@ impl ExecutionEngine {
                     OrderSide::Sell => "SELL",
                 },
                 "feeRateBps": "0",
-                "nonce": "0",
+                "nonce": nonce_val.to_string(),
                 "expiration": "0",
                 "signatureType": 0,
             },
@@ -216,6 +276,8 @@ impl ExecutionEngine {
                 qty = %order.quantity,
                 "live order submitted"
             );
+
+            metrics::record_order(&format!("{:?}", order.side), "live", "Open");
         } else {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -350,12 +412,14 @@ impl ExecutionEngine {
             });
 
         // Remove zero positions
-        if let Some(entry) = self.positions.get(&order.market_id) {
-            if entry.quantity == Decimal::ZERO {
-                drop(entry);
-                self.positions.remove(&order.market_id);
-            }
+        if let Some(entry) = self.positions.get(&order.market_id)
+            && entry.quantity == Decimal::ZERO
+        {
+            drop(entry);
+            self.positions.remove(&order.market_id);
         }
+
+        metrics::set_positions_count(self.positions.len() as i64);
     }
 }
 
@@ -548,5 +612,124 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("private key"));
+    }
+
+    // ====================================================================
+    // select_order_type tests
+    // ====================================================================
+
+    #[test]
+    fn test_select_order_type_market_maker_always_limit() {
+        // Market maker quotes should always persist as GTC limit orders.
+        assert_eq!(select_order_type("market_maker", 0.0), OrderType::Limit);
+        assert_eq!(select_order_type("market_maker", 0.5), OrderType::Limit);
+        assert_eq!(select_order_type("market_maker", 1.0), OrderType::Limit);
+    }
+
+    #[test]
+    fn test_select_order_type_late_window_high_urgency() {
+        assert_eq!(select_order_type("late_window", 0.81), OrderType::Fok);
+        assert_eq!(select_order_type("late_window", 1.0), OrderType::Fok);
+    }
+
+    #[test]
+    fn test_select_order_type_late_window_low_urgency() {
+        assert_eq!(select_order_type("late_window", 0.5), OrderType::Limit);
+        assert_eq!(select_order_type("late_window", 0.8), OrderType::Limit);
+    }
+
+    #[test]
+    fn test_select_order_type_negrisk_arb_threshold() {
+        assert_eq!(select_order_type("negrisk_arb", 0.79), OrderType::Limit);
+        assert_eq!(select_order_type("negrisk_arb", 0.81), OrderType::Fok);
+    }
+
+    #[test]
+    fn test_select_order_type_unknown_strategy_high_urgency() {
+        // Unknown strategies need urgency > 0.9 for FOK.
+        assert_eq!(select_order_type("some_other", 0.91), OrderType::Fok);
+    }
+
+    #[test]
+    fn test_select_order_type_unknown_strategy_low_urgency() {
+        assert_eq!(select_order_type("some_other", 0.9), OrderType::Limit);
+        assert_eq!(select_order_type("some_other", 0.5), OrderType::Limit);
+    }
+
+    // ====================================================================
+    // estimate_fill_probability tests
+    // ====================================================================
+
+    #[test]
+    fn test_fill_prob_zero_spread_returns_half() {
+        assert!((estimate_fill_probability(0.50, 0.50, 0.0, true) - 0.5).abs() < 1e-9);
+        assert!((estimate_fill_probability(0.50, 0.50, -1.0, false) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_fill_prob_buy_at_mid_high_probability() {
+        // Buy order right at mid-price: distance = 0, probability = 1/(1+e^0) = 0.5
+        let p = estimate_fill_probability(0.50, 0.50, 0.02, true);
+        assert!((p - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_fill_prob_buy_below_mid_lower_probability() {
+        // Buy well below mid: positive distance => lower fill probability.
+        let p = estimate_fill_probability(0.40, 0.50, 0.02, true);
+        assert!(
+            p < 0.5,
+            "buy far below mid should have low fill probability, got {p}"
+        );
+    }
+
+    #[test]
+    fn test_fill_prob_buy_above_mid_higher_probability() {
+        // Buy above mid: negative distance => higher fill probability.
+        let p = estimate_fill_probability(0.55, 0.50, 0.02, true);
+        assert!(
+            p > 0.5,
+            "buy above mid should have high fill probability, got {p}"
+        );
+    }
+
+    #[test]
+    fn test_fill_prob_sell_at_mid() {
+        let p = estimate_fill_probability(0.50, 0.50, 0.02, false);
+        assert!((p - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_fill_prob_sell_above_mid_lower_probability() {
+        // Sell well above mid: positive distance => lower fill probability.
+        let p = estimate_fill_probability(0.60, 0.50, 0.02, false);
+        assert!(
+            p < 0.5,
+            "sell far above mid should have low fill probability, got {p}"
+        );
+    }
+
+    #[test]
+    fn test_fill_prob_sell_below_mid_higher_probability() {
+        // Sell below mid: negative distance => higher fill probability.
+        let p = estimate_fill_probability(0.45, 0.50, 0.02, false);
+        assert!(
+            p > 0.5,
+            "sell below mid should have high fill probability, got {p}"
+        );
+    }
+
+    #[test]
+    fn test_fill_prob_bounded_zero_to_one() {
+        // Regardless of inputs the result should always be in [0, 1].
+        // At extreme distances f64 saturates to 0.0 or 1.0, which is acceptable.
+        for &dist in &[-100.0, -10.0, -1.0, 0.0, 1.0, 10.0, 100.0] {
+            let price = 0.50 + dist * 0.01;
+            let p = estimate_fill_probability(price, 0.50, 0.01, true);
+            assert!(
+                (0.0..=1.0).contains(&p),
+                "fill probability must be in [0,1], got {p}"
+            );
+        }
     }
 }

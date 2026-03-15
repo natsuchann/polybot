@@ -27,7 +27,7 @@ impl Config {
     }
 
     /// Load configuration from a TOML string.
-    pub fn from_str(s: &str) -> crate::error::Result<Self> {
+    pub fn parse(s: &str) -> crate::error::Result<Self> {
         let config: Config = toml::from_str(s)
             .map_err(|e| crate::error::Error::Config(format!("failed to parse config: {e}")))?;
         Ok(config)
@@ -69,7 +69,7 @@ mod tests {
             clickhouse_url = "http://clickhouse:8123"
             strategies = ["sub_dollar", "market_maker"]
         "#;
-        let config = Config::from_str(toml).unwrap();
+        let config = Config::parse(toml).unwrap();
         assert_eq!(config.trading_mode, "live");
         assert_eq!(config.max_exposure_usd, 5000.0);
         assert_eq!(config.strategies, vec!["sub_dollar", "market_maker"]);
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn test_from_str_invalid_toml() {
-        let result = Config::from_str("not valid toml {{{{");
+        let result = Config::parse("not valid toml {{{{");
         assert!(result.is_err());
     }
 
@@ -86,7 +86,7 @@ mod tests {
         let toml = r#"
             trading_mode = "paper"
         "#;
-        let result = Config::from_str(toml);
+        let result = Config::parse(toml);
         assert!(result.is_err());
     }
 

@@ -46,5 +46,14 @@ min_profit_bps = 15
 [strategies.cross_platform]
 enabled = false
 
-[strategies.info_arb]
+[strategies.negrisk_arb]
+enabled = false
+
+[strategies.longshot_bias]
+enabled = false
+
+[strategies.oracle_window]
+enabled = false
+
+[strategies.smart_money]
 enabled = false

@@ -22,6 +22,7 @@ target/
 *.parquet
 *.feather
 *.arrow
+*.csv.xz
 
 # IDE
 .vscode/
