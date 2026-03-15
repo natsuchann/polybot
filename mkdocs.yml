@@ -52,7 +52,7 @@ nav:
     - VPN Setup: getting-started/vpn-setup.md
   - Architecture:
     - Overview: architecture/overview.md
-    - Crate Architecture: architecture/rust-python.md
+    - Crate Architecture: architecture/crate-architecture.md
     - Data Pipeline: architecture/data-pipeline.md
   - Strategies:
     - Overview: strategies/overview.md
@@ -62,6 +62,10 @@ nav:
     - Late Window: strategies/late-window.md
     - AI Arb: strategies/ai-arb.md
     - Cross-Platform: strategies/cross-platform.md
+    - Oracle Window: strategies/oracle-window.md
+    - NegRisk Arb: strategies/negrisk-arb.md
+    - Longshot Bias: strategies/longshot-bias.md
+    - Smart Money: strategies/smart-money.md
     - Writing Custom: strategies/writing-custom.md
   - Backtesting:
     - Quick Start: backtesting/quick-start.md

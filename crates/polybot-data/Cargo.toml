@@ -21,7 +21,7 @@ uuid = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 thiserror = { workspace = true }
 feed-rs = "2"
-polars = { version = "0.46", features = ["parquet", "lazy", "csv"] }
+polars = { version = "0.46", features = ["parquet", "lazy", "csv", "streaming"] }
 ndarray = "0.16"
 glob-match = "0.2"
 xz2 = "0.1"
@@ -32,8 +32,16 @@ name = "prepare-data"
 path = "src/bin/prepare_data.rs"
 
 [[bin]]
+name = "merge-chunks"
+path = "src/bin/merge_chunks.rs"
+
+[[bin]]
 name = "check-schema"
 path = "src/bin/check_schema.rs"
+
+[[bin]]
+name = "inspect-hf"
+path = "src/bin/inspect_hf.rs"
 
 [dev-dependencies]
 rust_decimal_macros = "1"

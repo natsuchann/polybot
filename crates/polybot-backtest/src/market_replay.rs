@@ -50,8 +50,8 @@ pub struct TradeTick {
     pub timestamp: i64,
     pub condition_id: String,
     pub category: String,
-    pub side: String,      // "BUY" or "SELL"
-    pub outcome: String,   // "YES" or "NO"
+    pub side: String,    // "BUY" or "SELL"
+    pub outcome: String, // "YES" or "NO"
     pub price: f64,
     pub usd_amount: f64,
     pub fee_rate_bps: i64,
@@ -113,11 +113,16 @@ pub fn build_live_market_states(ticks: &[TradeTick]) -> HashMap<String, LiveMark
 
 /// Build market states with explicit YES-normalized flag.
 /// Use this when loading HF quant.parquet data where all trades are YES-normalized.
-pub fn build_live_market_states_yes_normalized(ticks: &[TradeTick]) -> HashMap<String, LiveMarketState> {
+pub fn build_live_market_states_yes_normalized(
+    ticks: &[TradeTick],
+) -> HashMap<String, LiveMarketState> {
     build_live_market_states_inner(ticks, true)
 }
 
-fn build_live_market_states_inner(ticks: &[TradeTick], yes_normalized: bool) -> HashMap<String, LiveMarketState> {
+fn build_live_market_states_inner(
+    ticks: &[TradeTick],
+    yes_normalized: bool,
+) -> HashMap<String, LiveMarketState> {
     let mut states: HashMap<String, LiveMarketState> = HashMap::new();
     const MAX_RECENT: usize = 20;
 
@@ -164,8 +169,7 @@ fn build_live_market_states_inner(ticks: &[TradeTick], yes_normalized: bool) -> 
                 let old_vol = state.yes_volume_usd;
                 state.yes_volume_usd += tick.usd_amount;
                 if state.yes_volume_usd > 0.0 {
-                    state.vwap_yes = (state.vwap_yes * old_vol
-                        + tick.price * tick.usd_amount)
+                    state.vwap_yes = (state.vwap_yes * old_vol + tick.price * tick.usd_amount)
                         / state.yes_volume_usd;
                 }
                 state.yes_trade_count += 1;
@@ -183,8 +187,7 @@ fn build_live_market_states_inner(ticks: &[TradeTick], yes_normalized: bool) -> 
                     let old_no_vol = state.no_volume_usd;
                     state.no_volume_usd += tick.usd_amount;
                     if state.no_volume_usd > 0.0 {
-                        state.vwap_no = (state.vwap_no * old_no_vol
-                            + no_price * tick.usd_amount)
+                        state.vwap_no = (state.vwap_no * old_no_vol + no_price * tick.usd_amount)
                             / state.no_volume_usd;
                     }
                     state.no_trade_count += 1;
@@ -195,8 +198,7 @@ fn build_live_market_states_inner(ticks: &[TradeTick], yes_normalized: bool) -> 
                 let old_vol = state.no_volume_usd;
                 state.no_volume_usd += tick.usd_amount;
                 if state.no_volume_usd > 0.0 {
-                    state.vwap_no = (state.vwap_no * old_vol
-                        + tick.price * tick.usd_amount)
+                    state.vwap_no = (state.vwap_no * old_vol + tick.price * tick.usd_amount)
                         / state.no_volume_usd;
                 }
                 state.no_trade_count += 1;
@@ -303,9 +305,7 @@ mod tests {
 
     #[test]
     fn test_no_price_without_trades() {
-        let ticks = vec![
-            tick(100, "c1", "BUY", "YES", 0.60, 100.0),
-        ];
+        let ticks = vec![tick(100, "c1", "BUY", "YES", 0.60, 100.0)];
         let states = build_live_market_states(&ticks);
         let s = &states["c1"];
         assert_eq!(s.last_yes_price, Some(0.60));
@@ -328,8 +328,20 @@ mod tests {
     #[test]
     fn test_build_resolution_map() {
         let resolutions = vec![
-            ("c1".to_string(), 1.0, 0_i64, "Politics".to_string(), "Will X win?".to_string()),
-            ("c2".to_string(), 0.0, 25_i64, "Crypto".to_string(), "BTC > 100k?".to_string()),
+            (
+                "c1".to_string(),
+                1.0,
+                0_i64,
+                "Politics".to_string(),
+                "Will X win?".to_string(),
+            ),
+            (
+                "c2".to_string(),
+                0.0,
+                25_i64,
+                "Crypto".to_string(),
+                "BTC > 100k?".to_string(),
+            ),
         ];
         let map = build_resolution_map(&resolutions);
         assert_eq!(map.len(), 2);

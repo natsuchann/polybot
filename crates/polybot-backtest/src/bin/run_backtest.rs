@@ -30,12 +30,12 @@ use polybot_backtest::drift_monitor::DriftMonitor;
 use polybot_backtest::engine::{BacktestConfig, BacktestEngine, BacktestRunResult, BacktestSignal};
 use polybot_backtest::fees::FeeModel;
 use polybot_backtest::market_replay::{
-    build_live_market_states, build_live_market_states_yes_normalized,
-    build_resolution_map, MarketResolution, TradeTick,
+    MarketResolution, TradeTick, build_live_market_states, build_live_market_states_yes_normalized,
+    build_resolution_map,
 };
 use polybot_backtest::monte_carlo::{MCResult, MonteCarloSimulator};
 use polybot_backtest::optimizer::{BestParams, Direction, RandomSearchOptimizer};
-use polybot_backtest::signal_generator::{all_generators, SignalDecision};
+use polybot_backtest::signal_generator::{SignalDecision, all_generators};
 use polybot_backtest::walk_forward::{WalkForwardOptimizer, WalkForwardSummary};
 
 // ---------------------------------------------------------------------------
@@ -192,7 +192,10 @@ fn load_hf_trade_ticks(
             }
         }
     }
-    info!(n_categories = category_map.len(), "category map built from markets.parquet");
+    info!(
+        n_categories = category_map.len(),
+        "category map built from markets.parquet"
+    );
 
     // Load trades
     let df = LazyFrame::scan_parquet(trades_path, Default::default())
@@ -213,19 +216,32 @@ fn load_hf_trade_ticks(
     for i in 0..df.height() {
         let cid = match condition_ids.get(i) {
             Some(c) if !c.is_empty() => c,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let price = match prices.get(i) {
             Some(p) if p > 0.0 && p < 1.0 => p,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let usd = match usd_amounts.get(i) {
             Some(u) if u > 0.0 => u,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
 
         let side_raw = sides.get(i).unwrap_or("buy");
-        let side = if side_raw.eq_ignore_ascii_case("sell") { "SELL" } else { "BUY" };
+        let side = if side_raw.eq_ignore_ascii_case("sell") {
+            "SELL"
+        } else {
+            "BUY"
+        };
 
         let category = category_map.get(cid).cloned().unwrap_or_default();
 
@@ -262,7 +278,12 @@ fn load_hf_raw_trade_ticks(
     // Load markets for category + token mapping
     let markets_df = LazyFrame::scan_parquet(markets_path, Default::default())
         .context("failed to scan HF markets.parquet")?
-        .select([col("condition_id"), col("event_title"), col("token1"), col("token2")])
+        .select([
+            col("condition_id"),
+            col("event_title"),
+            col("token1"),
+            col("token2"),
+        ])
         .collect()
         .context("failed to collect markets for raw trade join")?;
 
@@ -310,19 +331,32 @@ fn load_hf_raw_trade_ticks(
     for i in 0..df.height() {
         let cid = match condition_ids.get(i) {
             Some(c) if !c.is_empty() => c,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let price = match prices.get(i) {
             Some(p) if p > 0.0 && p < 1.0 => p,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let usd = match usd_amounts.get(i) {
             Some(u) if u > 0.0 => u,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
 
         let side_raw = sides.get(i).unwrap_or("buy");
-        let side = if side_raw.eq_ignore_ascii_case("sell") { "SELL" } else { "BUY" };
+        let side = if side_raw.eq_ignore_ascii_case("sell") {
+            "SELL"
+        } else {
+            "BUY"
+        };
 
         // Determine YES vs NO from nonusdc_side or token mapping
         let outcome = if let Some(ns) = &nonusdc_sides {
@@ -381,15 +415,24 @@ fn load_legacy_trade_ticks(path: &std::path::Path) -> Result<Vec<TradeTick>> {
     for i in 0..df.height() {
         let cid = match condition_ids.get(i) {
             Some(c) if !c.is_empty() => c,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let price = match prices.get(i) {
             Some(p) if p > 0.0 && p < 1.0 => p,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
         let usd = match usd_amounts.get(i) {
             Some(u) if u > 0.0 => u,
-            _ => { skipped += 1; continue; }
+            _ => {
+                skipped += 1;
+                continue;
+            }
         };
 
         ticks.push(TradeTick {
@@ -460,7 +503,9 @@ fn load_hf_resolutions(path: &std::path::Path) -> Result<Vec<ResolutionTuple>> {
         b.into_iter().filter(|v| v.unwrap_or(false)).count()
     } else if let Ok(i) = closed_raw.cast(&polars::prelude::DataType::Int64) {
         let i = i.i64()?;
-        (0..all_df.height()).filter(|&idx| i.get(idx) == Some(1)).count()
+        (0..all_df.height())
+            .filter(|&idx| i.get(idx) == Some(1))
+            .count()
     } else {
         0
     };
@@ -523,7 +568,10 @@ fn load_hf_resolutions(path: &std::path::Path) -> Result<Vec<ResolutionTuple>> {
         match resolved_price {
             1.0 => n_yes_won += 1,
             0.0 => n_no_won += 1,
-            _ => { n_ambiguous += 1; continue; }
+            _ => {
+                n_ambiguous += 1;
+                continue;
+            }
         }
 
         tuples.push((cid.to_string(), resolved_price, 0_i64, category, question));
@@ -583,7 +631,7 @@ fn parse_outcome_price(raw: &str) -> f64 {
 /// Compute slippage in basis points based on market volume tier.
 fn volume_adjusted_slippage_bps(volume_usd: f64) -> u32 {
     if volume_usd > 100_000.0 {
-        5  // liquid markets
+        5 // liquid markets
     } else if volume_usd > 10_000.0 {
         15 // moderate liquidity
     } else {
@@ -667,7 +715,9 @@ fn main() -> Result<()> {
             {
                 yes_normalized = true;
                 load_hf_trade_ticks(
-                    cli.hf_trades.as_deref().unwrap_or(std::path::Path::new("data/hf_polymarket/quant.parquet")),
+                    cli.hf_trades
+                        .as_deref()
+                        .unwrap_or(std::path::Path::new("data/hf_polymarket/quant.parquet")),
                     &cli.hf_markets,
                 )?
             }
@@ -681,7 +731,9 @@ fn main() -> Result<()> {
             if let Some(ref legacy) = cli.legacy_trades {
                 load_legacy_trade_ticks(legacy)?
             } else {
-                anyhow::bail!("no trade data found: HF quant.parquet missing and no --legacy-trades specified");
+                anyhow::bail!(
+                    "no trade data found: HF quant.parquet missing and no --legacy-trades specified"
+                );
             }
         }
     } else if let Some(ref legacy) = cli.legacy_trades {
@@ -697,7 +749,9 @@ fn main() -> Result<()> {
             warn!("HF quant.parquet not found, falling back to legacy trades");
             load_legacy_trade_ticks(&default_legacy)?
         } else {
-            anyhow::bail!("no trade data found. Provide --hf-trades, --hf-raw-trades, or --legacy-trades");
+            anyhow::bail!(
+                "no trade data found. Provide --hf-trades, --hf-raw-trades, or --legacy-trades"
+            );
         }
     };
 
@@ -766,7 +820,10 @@ fn main() -> Result<()> {
         n_resolved = resolved_count,
         n_unresolved = unresolved_count,
         n_ticks = ticks.len(),
-        resolution_rate = format!("{:.1}%", resolved_count as f64 / market_states.len().max(1) as f64 * 100.0),
+        resolution_rate = format!(
+            "{:.1}%",
+            resolved_count as f64 / market_states.len().max(1) as f64 * 100.0
+        ),
         "tick-level market states built (separate YES/NO prices)"
     );
 
@@ -800,15 +857,11 @@ fn main() -> Result<()> {
 
     // Inject capital into params so strategies can use capital-fraction sizing
     let mut base_params: HashMap<String, serde_json::Value> = HashMap::new();
-    base_params.insert(
-        "_capital".to_string(),
-        serde_json::Value::from(cli.capital),
-    );
+    base_params.insert("_capital".to_string(), serde_json::Value::from(cli.capital));
 
     // 5. Run each generator through the pipeline
     let mut results: Vec<StrategyResult> = Vec::new();
-    let mut optimized_configs: Vec<(String, HashMap<String, serde_json::Value>, f64)> =
-        Vec::new();
+    let mut optimized_configs: Vec<(String, HashMap<String, serde_json::Value>, f64)> = Vec::new();
 
     for generator in &generators {
         let name = generator.name().to_string();
@@ -860,7 +913,8 @@ fn main() -> Result<()> {
                 let best: BestParams = optimizer.optimize(&param_space, 200, |params| {
                     // Inject capital into optimizer params too
                     let mut full_params = params.clone();
-                    full_params.insert("_capital".to_string(), serde_json::Value::from(capital_val));
+                    full_params
+                        .insert("_capital".to_string(), serde_json::Value::from(capital_val));
                     let opt_decisions = generator.generate_signals(&market_states, &full_params);
                     let opt_signals = decisions_to_signals(&opt_decisions, &resolution_map);
                     if opt_signals.is_empty() {
@@ -905,8 +959,7 @@ fn main() -> Result<()> {
             let train_window = run_result.returns.len() / 3;
             let test_window = train_window / 2;
             if train_window > 0 && test_window > 0 {
-                let folds =
-                    wf.run_simple(&run_result.returns, train_window, test_window, None);
+                let folds = wf.run_simple(&run_result.returns, train_window, test_window, None);
                 let summary = WalkForwardOptimizer::summary(&folds);
                 info!(strategy = %name, avg_oos_sharpe = summary.avg_oos_sharpe, consistency = summary.consistency, "walk-forward complete");
                 wf_summary = Some(summary.into());
@@ -928,10 +981,8 @@ fn main() -> Result<()> {
         if run_result.returns.len() >= 20 {
             let mid = run_result.returns.len() / 2;
             let drift = DriftMonitor::new(10);
-            let (psi, level) = drift.calculate_psi(
-                &run_result.returns[..mid],
-                &run_result.returns[mid..],
-            );
+            let (psi, level) =
+                drift.calculate_psi(&run_result.returns[..mid], &run_result.returns[mid..]);
             info!(strategy = %name, psi = format!("{:.4}", psi), ?level, "drift check complete");
             psi_drift = Some(psi);
         }
@@ -1013,7 +1064,10 @@ fn main() -> Result<()> {
                 );
 
                 results.push(StrategyResult {
-                    strategy: format!("COMBINED ({})", profitable_names.join("+")).chars().take(25).collect(),
+                    strategy: format!("COMBINED ({})", profitable_names.join("+"))
+                        .chars()
+                        .take(25)
+                        .collect(),
                     n_trades: combined_result.n_trades,
                     pnl: combined_result.pnl,
                     sharpe: combined_result.sharpe,
@@ -1037,10 +1091,7 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&output_dir)?;
 
     let summary_path = output_dir.join("summary.json");
-    std::fs::write(
-        &summary_path,
-        serde_json::to_string_pretty(&results)?,
-    )?;
+    std::fs::write(&summary_path, serde_json::to_string_pretty(&results)?)?;
     info!(path = %summary_path.display(), "wrote summary");
 
     for result in &results {
@@ -1071,7 +1122,9 @@ fn main() -> Result<()> {
 
     // 8. Print summary table
     println!("\n=== Backtest Results (ranked by Sharpe) ===");
-    println!("=== REAL RESOLUTIONS from HuggingFace | Volume-adjusted slippage | Capital-fraction sizing ===\n");
+    println!(
+        "=== REAL RESOLUTIONS from HuggingFace | Volume-adjusted slippage | Capital-fraction sizing ===\n"
+    );
     println!(
         "{:<25} {:>8} {:>10} {:>8} {:>8} {:>10} {:>8}",
         "Strategy", "Trades", "PnL", "Sharpe", "Sortino", "MaxDD", "WinRate"

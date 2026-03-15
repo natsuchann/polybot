@@ -64,11 +64,17 @@ fn main() -> Result<()> {
                 println!("Usage: prepare-data [OPTIONS]");
                 println!();
                 println!("Options:");
-                println!("  --markets <PATH>   Markets parquet (default: data/parquet/markets_latest.parquet)");
-                println!("  --fills <PATH>     Order fills xz (default: data/poly_data/orderFilled_complete.csv.xz)");
+                println!(
+                    "  --markets <PATH>   Markets parquet (default: data/parquet/markets_latest.parquet)"
+                );
+                println!(
+                    "  --fills <PATH>     Order fills xz (default: data/poly_data/orderFilled_complete.csv.xz)"
+                );
                 println!("  --output <PATH>    Output dir (default: data/backtest)");
                 println!("  --limit <N>        Max trades to process (default: all)");
-                println!("  --proxy <URL>      HTTP proxy for Gamma API (or set POLYMARKET_PROXY env)");
+                println!(
+                    "  --proxy <URL>      HTTP proxy for Gamma API (or set POLYMARKET_PROXY env)"
+                );
                 println!("  --help             Show this help");
                 return Ok(());
             }

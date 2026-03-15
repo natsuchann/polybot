@@ -64,7 +64,7 @@ Additional advanced metrics:
 Backtests use the same fee formula as live trading:
 
 ```
-fee = quantity * 0.25 * price * (1 - price)^2
+fee = quantity * 0.25 * (price * (1 - price))^2
 ```
 
 For fee-free markets (politics, economics), fees are set to zero. This matches the actual Polymarket fee structure and ensures backtest P&L is realistic.

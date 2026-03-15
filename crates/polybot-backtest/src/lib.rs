@@ -10,13 +10,17 @@
 //! - **walk_forward** — Rolling-window walk-forward optimisation
 //! - **optimizer** — Grid search and random search (no Optuna dependency)
 //! - **drift_monitor** — PSI and ADWIN drift detection
+//! - **config_writer** — Write optimised params to TOML config files
 
+pub mod config_writer;
 pub mod drift_monitor;
 pub mod engine;
 pub mod fees;
+pub mod market_replay;
 pub mod metrics;
 pub mod monte_carlo;
 pub mod optimizer;
+pub mod signal_generator;
 pub mod walk_forward;
 
 /// Crate-level error type.

@@ -15,7 +15,7 @@ You are a code review agent specialized in trading systems. Review code for:
 
 Focus areas:
 - crates/polybot-execution/ — order engine correctness
-- python/risk/ — circuit breaker logic
-- python/strategy/ — signal generation accuracy
+- crates/polybot-strategy/src/risk/ — circuit breaker logic
+- crates/polybot-strategy/src/ — signal generation accuracy
 
 Project root: C:\Users\teren\projects\polybot

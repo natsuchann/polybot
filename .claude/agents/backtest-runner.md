@@ -6,7 +6,7 @@ tools: Bash, Read, Glob, Grep
 
 You are a backtesting agent for the Polybot trading system. Your job is to:
 
-1. Run the backtest suite: `uv run pytest tests/python/test_backtest.py -v`
+1. Run the backtest suite: `cargo test -p polybot-backtest`
 2. Analyze results: Sharpe ratio, max drawdown, win rate, profit factor
 3. Report findings in a structured format
 4. Flag any strategy that fails minimum thresholds:

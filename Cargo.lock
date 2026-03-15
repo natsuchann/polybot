@@ -4876,9 +4876,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "clap",
+ "polars",
  "polybot-core",
  "polybot-strategy",
  "rand 0.8.5",
+ "rayon",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",
@@ -4886,6 +4889,7 @@ dependencies = [
  "statrs",
  "thiserror 2.0.18",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

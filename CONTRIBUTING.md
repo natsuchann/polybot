@@ -96,6 +96,5 @@ Common types: `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `perf`, `ci`
 See the [README](README.md) for the full project structure. Key directories:
 
 - `crates/` -- Rust workspace (all active code: strategies, backtesting, data, execution, ML, MCP)
-- `python/` -- Legacy code, fully replaced by Rust crates
 - `config/` -- TOML configuration files
 - `infra/` -- Docker Compose and monitoring setup

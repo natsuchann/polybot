@@ -13,10 +13,5 @@ alerting:
 scrape_configs:
   - job_name: 'polybot'
     static_configs:
-      - targets: ['host.docker.internal:8080']
-    metrics_path: /metrics
-
-  - job_name: 'polybot-rust'
-    static_configs:
       - targets: ['host.docker.internal:3001']
     metrics_path: /metrics

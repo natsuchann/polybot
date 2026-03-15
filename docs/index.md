@@ -61,5 +61,5 @@ scripts/                 # Data collection and utility scripts
 - [Installation](getting-started/installation.md) -- full prerequisites and setup guide
 - [Configuration](getting-started/configuration.md) -- understand the TOML config system
 - [Architecture Overview](architecture/overview.md) -- how the components fit together
-- [Crate Architecture](architecture/rust-python.md) -- the 8 Rust crates and their interactions
+- [Crate Architecture](architecture/crate-architecture.md) -- the 8 crates and their interactions
 - [Strategies Overview](strategies/overview.md) -- all ten strategies compared

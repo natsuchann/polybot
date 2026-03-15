@@ -36,8 +36,8 @@ Options:
 Examples:
   $(basename "$0") up
   $(basename "$0") up --infra-only
-  $(basename "$0") restart polybot-python
-  $(basename "$0") logs polybot-rust
+  $(basename "$0") restart polybot
+  $(basename "$0") logs polybot
   $(basename "$0") health
 EOF
 }
@@ -130,18 +130,11 @@ cmd_health() {
         all_ok=false
     fi
 
-    # Polybot Python
-    if curl -sf http://localhost:8080/health >/dev/null 2>&1; then
-        log_info "Polybot Python:  OK"
-    else
-        log_warn "Polybot Python:  UNAVAILABLE (may not be in production profile)"
-    fi
-
-    # Polybot Rust
+    # Polybot
     if curl -sf http://localhost:3001/health >/dev/null 2>&1; then
-        log_info "Polybot Rust:    OK"
+        log_info "Polybot:         OK"
     else
-        log_warn "Polybot Rust:    UNAVAILABLE (may not be in production profile)"
+        log_warn "Polybot:         UNAVAILABLE (may not be in production profile)"
     fi
 
     if $all_ok; then

@@ -59,18 +59,18 @@ Key parameters:
 Polymarket's fee formula is:
 
 ```
-fee = quantity * 0.25 * price * (1 - price)^2
+fee = quantity * 0.25 * (price * (1 - price))^2
 ```
 
 This formula produces fees that are:
 
 - **Zero** at price = 0 and price = 1
-- **Maximum** at price = ~0.33
-- **Asymmetric** -- buying low-probability outcomes costs more in fees than high-probability ones
+- **Maximum** at price = 0.50 (1.56% effective rate)
+- **Symmetric** -- fee(p) == fee(1-p)
 
 Some markets (politics, economics, pop culture) have **no fees** and offer a 25% maker rebate. Strategies that depend on thin margins (sub-dollar, AI arb) prefer these fee-free markets.
 
-Crypto epoch markets are **fee-enabled** but offer zero maker fees and a 25% rebate, making them ideal for market making.
+Crypto epoch markets are **fee-enabled** but offer zero maker fees and a 20% rebate, making them ideal for market making. Sports markets (NCAAB, Serie A) use a different fee formula (fee_rate=0.0175, exponent=1) with a 25% maker rebate.
 
 ## Category targeting
 

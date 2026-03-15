@@ -7,8 +7,8 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "Polybot Python service is down"
-          description: "The polybot Python service has been unreachable for more than 2 minutes."
+          summary: "Polybot service is down"
+          description: "The polybot service has been unreachable for more than 2 minutes."
 
       - alert: LargeDrawdown
         expr: polybot_pnl_total < -50
@@ -27,15 +27,6 @@ groups:
         annotations:
           summary: "Circuit breaker has been tripped"
           description: "The circuit breaker is in HALTED state. All trading has been stopped."
-
-      - alert: RustServiceDown
-        expr: up{job="polybot-rust"} == 0
-        for: 2m
-        labels:
-          severity: critical
-        annotations:
-          summary: "Polybot Rust service is down"
-          description: "The polybot Rust service has been unreachable for more than 2 minutes."
 
   - name: polybot_warnings
     rules:

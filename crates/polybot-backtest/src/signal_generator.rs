@@ -225,9 +225,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                 ));
             }
             // If one side is very extreme AND volume is concentrated, fade it
-            else if yes_price > max_price
-                && state.buy_volume_usd > state.sell_volume_usd * 2.0
-            {
+            else if yes_price > max_price && state.buy_volume_usd > state.sell_volume_usd * 2.0 {
                 // Overextended buying -> sell YES
                 signals.push((
                     cid.clone(),
@@ -516,7 +514,9 @@ impl LiveSignalGenerator for SmartMoneySignalGen {
                     SignalSide::Sell
                 };
                 let base_qty = position_size(params, yes_price, 100.0);
-                let qty = (base_qty * score / consensus_threshold).min(base_qty * 2.0).max(1.0);
+                let qty = (base_qty * score / consensus_threshold)
+                    .min(base_qty * 2.0)
+                    .max(1.0);
                 signals.push((
                     cid.clone(),
                     SignalDecision {
@@ -639,7 +639,8 @@ impl LiveSignalGenerator for CorrelationSignalGen {
         for (cid, state) in states {
             if state.total_volume_usd >= min_volume
                 && let Some(p) = state.last_yes_price
-                && p > 0.05 && p < 0.95
+                && p > 0.05
+                && p < 0.95
             {
                 groups
                     .entry(state.category.clone())
@@ -679,7 +680,9 @@ impl LiveSignalGenerator for CorrelationSignalGen {
                         SignalSide::Buy
                     };
                     let base_qty = position_size(params, yes_price, 100.0);
-                    let qty = (base_qty * divergence.abs() / div_threshold).min(base_qty * 2.0).max(1.0);
+                    let qty = (base_qty * divergence.abs() / div_threshold)
+                        .min(base_qty * 2.0)
+                        .max(1.0);
                     signals.push((
                         (*cid).clone(),
                         SignalDecision {
@@ -736,8 +739,8 @@ impl LiveSignalGenerator for VolatilitySignalGen {
             }
 
             let mean = prices.iter().sum::<f64>() / prices.len() as f64;
-            let variance = prices.iter().map(|p| (p - mean).powi(2)).sum::<f64>()
-                / prices.len() as f64;
+            let variance =
+                prices.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / prices.len() as f64;
             let volatility = variance.sqrt();
 
             if volatility < vol_threshold {
@@ -758,7 +761,9 @@ impl LiveSignalGenerator for VolatilitySignalGen {
                     SignalSide::Buy
                 };
                 let base_qty = position_size(params, last_price, 100.0);
-                let qty = (base_qty * volatility / vol_threshold).min(base_qty * 1.5).max(1.0);
+                let qty = (base_qty * volatility / vol_threshold)
+                    .min(base_qty * 1.5)
+                    .max(1.0);
                 signals.push((
                     cid.clone(),
                     SignalDecision {
@@ -858,7 +863,9 @@ impl LiveSignalGenerator for VwapDivergenceSignalGen {
                     SignalSide::Buy
                 };
                 let base_qty = position_size(params, last_price, 100.0);
-                let qty = (base_qty * divergence.abs() / div_pct).min(base_qty * 2.0).max(1.0);
+                let qty = (base_qty * divergence.abs() / div_pct)
+                    .min(base_qty * 2.0)
+                    .max(1.0);
                 signals.push((
                     cid.clone(),
                     SignalDecision {
@@ -956,7 +963,10 @@ mod tests {
         let generator = SubDollarSignalGen;
         let mut states = HashMap::new();
         // YES=0.40, NO=0.35 (sum=0.75 < 1.0) -> arb opportunity
-        states.insert("c1".to_string(), make_state("c1", Some(0.40), Some(0.35), 50.0, 50.0));
+        states.insert(
+            "c1".to_string(),
+            make_state("c1", Some(0.40), Some(0.35), 50.0, 50.0),
+        );
 
         let params = HashMap::new();
         let signals = generator.generate_signals(&states, &params);
@@ -969,7 +979,10 @@ mod tests {
         let generator = SubDollarSignalGen;
         let mut states = HashMap::new();
         // YES=0.50, NO=0.50 (sum=1.0) -> no arb
-        states.insert("c1".to_string(), make_state("c1", Some(0.50), Some(0.50), 50.0, 50.0));
+        states.insert(
+            "c1".to_string(),
+            make_state("c1", Some(0.50), Some(0.50), 50.0, 50.0),
+        );
 
         let params = HashMap::new();
         let signals = generator.generate_signals(&states, &params);
@@ -981,7 +994,10 @@ mod tests {
         let generator = SubDollarSignalGen;
         let mut states = HashMap::new();
         // Only YES price, no NO price -> no signal
-        states.insert("c1".to_string(), make_state("c1", Some(0.40), None, 50.0, 50.0));
+        states.insert(
+            "c1".to_string(),
+            make_state("c1", Some(0.40), None, 50.0, 50.0),
+        );
 
         let params = HashMap::new();
         let signals = generator.generate_signals(&states, &params);
@@ -1112,7 +1128,10 @@ mod tests {
         let generator = MarketMakerSignalGen;
         let mut states = HashMap::new();
         // Heavy buy pressure -> market maker sells (provides ask)
-        states.insert("c1".to_string(), make_state("c1", Some(0.50), None, 900.0, 100.0));
+        states.insert(
+            "c1".to_string(),
+            make_state("c1", Some(0.50), None, 900.0, 100.0),
+        );
 
         let params = HashMap::new();
         let signals = generator.generate_signals(&states, &params);
@@ -1163,10 +1182,7 @@ mod tests {
         states.insert("c3".to_string(), s3);
 
         let mut params = HashMap::new();
-        params.insert(
-            "divergence_threshold".to_string(),
-            serde_json::json!(0.10),
-        );
+        params.insert("divergence_threshold".to_string(), serde_json::json!(0.10));
         params.insert("min_volume".to_string(), serde_json::json!(1000.0));
 
         let signals = generator.generate_signals(&states, &params);

@@ -101,12 +101,11 @@ pub fn normalize_polymarket_trade_with_category(
 
     let fee = polybot_core::types::calculate_fee_for_category(price, quantity, fee_category);
 
-    let timestamp: DateTime<Utc> =
-        if let Some(ts) = raw.get("timestamp").and_then(|v| v.as_u64()) {
-            DateTime::from_timestamp_millis(ts as i64).unwrap_or_else(Utc::now)
-        } else {
-            Utc::now()
-        };
+    let timestamp: DateTime<Utc> = if let Some(ts) = raw.get("timestamp").and_then(|v| v.as_u64()) {
+        DateTime::from_timestamp_millis(ts as i64).unwrap_or_else(Utc::now)
+    } else {
+        Utc::now()
+    };
 
     Ok(Trade {
         id: Uuid::new_v4(),

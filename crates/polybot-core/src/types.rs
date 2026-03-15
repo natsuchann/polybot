@@ -96,7 +96,7 @@ pub struct Trade {
 }
 
 /// Market fee category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeeCategory {
     /// Crypto markets: fee_rate=0.25, exponent=2, rebate=20%.
@@ -104,13 +104,8 @@ pub enum FeeCategory {
     /// Sports markets: fee_rate=0.0175, exponent=1, rebate=25%.
     Sports,
     /// No fees (politics, economics, pop culture, etc.).
+    #[default]
     FeeFree,
-}
-
-impl Default for FeeCategory {
-    fn default() -> Self {
-        FeeCategory::FeeFree
-    }
 }
 
 impl FeeCategory {
@@ -222,10 +217,7 @@ mod tests {
             FeeCategory::from_category_str("Economics"),
             FeeCategory::FeeFree
         );
-        assert_eq!(
-            FeeCategory::from_category_str(""),
-            FeeCategory::FeeFree
-        );
+        assert_eq!(FeeCategory::from_category_str(""), FeeCategory::FeeFree);
     }
 
     #[test]

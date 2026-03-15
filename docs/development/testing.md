@@ -1,6 +1,6 @@
 # Testing
 
-Polybot has 1,186 tests across all eight Rust crates. Tests are organized into unit tests (inline in source files) and integration tests (in the `tests/` directory).
+Polybot has 1,291 tests across all eight Rust crates. Tests are organized into unit tests (inline in source files) and integration tests (in the `tests/` directory).
 
 ## Running tests
 

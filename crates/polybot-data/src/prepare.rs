@@ -207,13 +207,13 @@ pub struct ProcessedTrade {
     pub timestamp: i64,
     pub condition_id: String,
     pub category: String,
-    pub side: String,         // "BUY" or "SELL"
-    pub outcome: String,      // "YES" or "NO"
-    pub price: f64,           // USDC per outcome token
-    pub usd_amount: f64,      // total USDC
-    pub token_amount: f64,    // total outcome tokens
-    pub fee_rate_bps: i64,    // fee rate for this market
-    pub resolved_price: f64,  // -1 if not yet resolved
+    pub side: String,        // "BUY" or "SELL"
+    pub outcome: String,     // "YES" or "NO"
+    pub price: f64,          // USDC per outcome token
+    pub usd_amount: f64,     // total USDC
+    pub token_amount: f64,   // total outcome tokens
+    pub fee_rate_bps: i64,   // fee rate for this market
+    pub resolved_price: f64, // -1 if not yet resolved
     pub maker: String,
     pub taker: String,
 }
@@ -269,17 +269,16 @@ pub fn process_order_fills(
         let taker_amount: f64 = record[6].parse().unwrap_or(0.0);
 
         // Identify which side is USDC (asset_id = "0") and which is outcome token
-        let (usdc_amount, token_id, token_amount, taker_direction) =
-            if maker_asset_id == "0" {
-                // Maker pays USDC → taker is SELLING outcome tokens
-                (maker_amount, taker_asset_id, taker_amount, "SELL")
-            } else if taker_asset_id == "0" {
-                // Taker pays USDC → taker is BUYING outcome tokens
-                (taker_amount, maker_asset_id, maker_amount, "BUY")
-            } else {
-                // Neither side is USDC — skip (shouldn't happen)
-                continue;
-            };
+        let (usdc_amount, token_id, token_amount, taker_direction) = if maker_asset_id == "0" {
+            // Maker pays USDC → taker is SELLING outcome tokens
+            (maker_amount, taker_asset_id, taker_amount, "SELL")
+        } else if taker_asset_id == "0" {
+            // Taker pays USDC → taker is BUYING outcome tokens
+            (taker_amount, maker_asset_id, maker_amount, "BUY")
+        } else {
+            // Neither side is USDC — skip (shouldn't happen)
+            continue;
+        };
 
         // Look up the outcome token in our map
         let info = match token_map.get(token_id) {
@@ -323,19 +322,14 @@ pub fn process_order_fills(
             taker: taker.to_string(),
         });
 
-        if processed % 5_000_000 == 0 {
-            info!(
-                processed,
-                mapped,
-                unmapped,
-                "processing order fills"
-            );
+        if processed.is_multiple_of(5_000_000) {
+            info!(processed, mapped, unmapped, "processing order fills");
         }
 
-        if let Some(max) = limit {
-            if mapped as usize >= max {
-                break;
-            }
+        if let Some(max) = limit
+            && mapped as usize >= max
+        {
+            break;
         }
     }
 
@@ -347,6 +341,163 @@ pub fn process_order_fills(
     );
 
     Ok(trades)
+}
+
+/// Process order fills in streaming chunks to avoid OOM on large datasets.
+///
+/// Instead of accumulating all trades into memory, flushes a Parquet chunk
+/// every `chunk_size` mapped trades. Returns the list of chunk file paths.
+pub fn process_order_fills_chunked(
+    xz_path: &Path,
+    token_map: &HashMap<String, TokenInfo>,
+    output_dir: &Path,
+    chunk_size: usize,
+) -> Result<Vec<PathBuf>> {
+    info!(
+        path = %xz_path.display(),
+        chunk_size,
+        "streaming order fills (chunked mode)"
+    );
+
+    let chunks_dir = output_dir.join("chunks");
+    std::fs::create_dir_all(&chunks_dir).context("failed to create chunks directory")?;
+
+    let file = File::open(xz_path).context("failed to open xz file")?;
+    let reader = BufReader::with_capacity(8 * 1024 * 1024, file); // 8MB buffer
+    let decoder = xz2::read::XzDecoder::new(reader);
+    let buf_decoder = BufReader::with_capacity(8 * 1024 * 1024, decoder);
+
+    let mut csv_reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_reader(buf_decoder);
+
+    let mut chunk_buf: Vec<ProcessedTrade> = Vec::with_capacity(chunk_size);
+    let mut chunk_paths: Vec<PathBuf> = Vec::new();
+    let mut chunk_idx: usize = 0;
+    let mut processed = 0u64;
+    let mut mapped = 0u64;
+    let mut unmapped = 0u64;
+
+    for result in csv_reader.records() {
+        let record = match result {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "skipping malformed CSV row");
+                continue;
+            }
+        };
+
+        processed += 1;
+
+        // CSV columns: timestamp, maker, makerAssetId, makerAmountFilled,
+        //              taker, takerAssetId, takerAmountFilled, transactionHash
+        if record.len() < 7 {
+            continue;
+        }
+
+        let timestamp: i64 = record[0].parse().unwrap_or(0);
+        let maker = &record[1];
+        let maker_asset_id = &record[2];
+        let maker_amount: f64 = record[3].parse().unwrap_or(0.0);
+        let taker = &record[4];
+        let taker_asset_id = &record[5];
+        let taker_amount: f64 = record[6].parse().unwrap_or(0.0);
+
+        // Identify which side is USDC (asset_id = "0") and which is outcome token
+        let (usdc_amount, token_id, token_amount, taker_direction) = if maker_asset_id == "0" {
+            (maker_amount, taker_asset_id, taker_amount, "SELL")
+        } else if taker_asset_id == "0" {
+            (taker_amount, maker_asset_id, maker_amount, "BUY")
+        } else {
+            continue;
+        };
+
+        let info = match token_map.get(token_id) {
+            Some(info) => info,
+            None => {
+                unmapped += 1;
+                continue;
+            }
+        };
+
+        let usdc_normalized = usdc_amount / 1_000_000.0;
+        let token_normalized = token_amount / 1_000_000.0;
+
+        let price = if token_normalized > 0.0 {
+            usdc_normalized / token_normalized
+        } else {
+            continue;
+        };
+
+        if price <= 0.0 || price >= 10.0 {
+            continue;
+        }
+
+        mapped += 1;
+
+        chunk_buf.push(ProcessedTrade {
+            timestamp,
+            condition_id: info.condition_id.clone(),
+            category: info.category.clone(),
+            side: taker_direction.to_string(),
+            outcome: if info.is_yes { "YES" } else { "NO" }.to_string(),
+            price,
+            usd_amount: usdc_normalized,
+            token_amount: token_normalized,
+            fee_rate_bps: info.fee_rate_bps,
+            resolved_price: info.resolved_price,
+            maker: maker.to_string(),
+            taker: taker.to_string(),
+        });
+
+        // Flush chunk when buffer is full
+        if chunk_buf.len() >= chunk_size {
+            let chunk_path = chunks_dir.join(format!("trades_chunk_{:04}.parquet", chunk_idx));
+            write_trades_parquet(&chunk_buf, &chunk_path)?;
+            info!(
+                chunk = chunk_idx,
+                rows = chunk_buf.len(),
+                total_mapped = mapped,
+                total_processed = processed,
+                "flushed chunk"
+            );
+            chunk_paths.push(chunk_path);
+            chunk_buf.clear();
+            chunk_idx += 1;
+        }
+
+        if processed.is_multiple_of(5_000_000) {
+            info!(
+                processed,
+                mapped,
+                unmapped,
+                chunks = chunk_idx,
+                "processing order fills (chunked)"
+            );
+        }
+    }
+
+    // Flush remaining trades
+    if !chunk_buf.is_empty() {
+        let chunk_path = chunks_dir.join(format!("trades_chunk_{:04}.parquet", chunk_idx));
+        write_trades_parquet(&chunk_buf, &chunk_path)?;
+        info!(
+            chunk = chunk_idx,
+            rows = chunk_buf.len(),
+            "flushed final chunk"
+        );
+        chunk_paths.push(chunk_path);
+    }
+
+    info!(
+        total_rows = processed,
+        mapped_trades = mapped,
+        unmapped_tokens = unmapped,
+        total_chunks = chunk_paths.len(),
+        "chunked order fill processing complete"
+    );
+
+    Ok(chunk_paths)
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +560,67 @@ pub fn write_trades_parquet(trades: &[ProcessedTrade], output_path: &Path) -> Re
         rows = df.height(),
         path = %output_path.display(),
         "trades parquet written"
+    );
+
+    Ok(())
+}
+
+/// Merge chunked trade Parquet files into a single `trades.parquet`.
+///
+/// Uses Polars lazy scan + concat to avoid loading all chunks into memory
+/// at once. Each chunk is scanned lazily, concatenated, and then sunk to
+/// the final output file.
+pub fn merge_trade_chunks(chunk_paths: &[PathBuf], output_path: &Path) -> Result<()> {
+    if chunk_paths.is_empty() {
+        warn!("no trade chunks to merge");
+        return Ok(());
+    }
+
+    info!(
+        chunks = chunk_paths.len(),
+        output = %output_path.display(),
+        "merging trade chunks"
+    );
+
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent).context("failed to create output directory")?;
+    }
+
+    // Build lazy frames from each chunk file
+    let lazy_frames: Vec<LazyFrame> = chunk_paths
+        .iter()
+        .map(|p| {
+            LazyFrame::scan_parquet(p, Default::default())
+                .with_context(|| format!("failed to scan chunk: {}", p.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Concat all lazy frames and sink to parquet
+    let combined =
+        concat(&lazy_frames, UnionArgs::default()).context("failed to concat lazy frames")?;
+
+    combined
+        .sink_parquet(&output_path, ParquetWriteOptions::default(), None)
+        .context("failed to sink merged parquet")?;
+
+    // Log final row count by scanning the result
+    let final_df = LazyFrame::scan_parquet(output_path, Default::default())
+        .context("failed to scan merged file")?;
+    let row_count = final_df
+        .select([col("timestamp").count().alias("count")])
+        .collect()
+        .context("failed to count merged rows")?;
+    let total_rows = row_count
+        .column("count")
+        .ok()
+        .and_then(|c| c.u32().ok())
+        .and_then(|c| c.get(0))
+        .unwrap_or(0);
+
+    info!(
+        rows = total_rows,
+        path = %output_path.display(),
+        "merged trades parquet written"
     );
 
     Ok(())
@@ -517,12 +729,10 @@ pub fn build_token_map_from_gamma(proxy: Option<&str>) -> Result<HashMap<String,
     info!("fetching markets from Gamma API (fallback)");
 
     let client = {
-        let mut builder = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30));
+        let mut builder =
+            reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30));
         if let Some(proxy_url) = proxy {
-            builder = builder.proxy(
-                reqwest::Proxy::all(proxy_url).context("invalid proxy URL")?,
-            );
+            builder = builder.proxy(reqwest::Proxy::all(proxy_url).context("invalid proxy URL")?);
         }
         builder.build().context("failed to build HTTP client")?
     };
@@ -590,10 +800,7 @@ pub fn build_token_map_from_gamma(proxy: Option<&str>) -> Result<HashMap<String,
                     .unwrap_or("")
                     .to_string();
 
-                let closed = obj
-                    .get("closed")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let closed = obj.get("closed").and_then(|v| v.as_bool()).unwrap_or(false);
 
                 // Parse clobTokenIds (string-wrapped JSON array or actual array)
                 let clob_ids: Vec<String> = obj
@@ -632,25 +839,29 @@ pub fn build_token_map_from_gamma(proxy: Option<&str>) -> Result<HashMap<String,
                     closed,
                 };
 
-                if let Some(yes_tok) = clob_ids.first() {
-                    if !yes_tok.is_empty() {
-                        map.insert(yes_tok.clone(), info_base.clone());
-                    }
+                if let Some(yes_tok) = clob_ids.first()
+                    && !yes_tok.is_empty()
+                {
+                    map.insert(yes_tok.clone(), info_base.clone());
                 }
-                if let Some(no_tok) = clob_ids.get(1) {
-                    if !no_tok.is_empty() {
-                        let mut no_info = info_base;
-                        no_info.is_yes = false;
-                        map.insert(no_tok.clone(), no_info);
-                    }
+                if let Some(no_tok) = clob_ids.get(1)
+                    && !no_tok.is_empty()
+                {
+                    let mut no_info = info_base;
+                    no_info.is_yes = false;
+                    map.insert(no_tok.clone(), no_info);
                 }
             }
 
             total_fetched += markets.len() as u64;
             offset += limit;
 
-            if total_fetched % 5000 == 0 {
-                info!(fetched = total_fetched, tokens = map.len(), "gamma fetch progress");
+            if total_fetched.is_multiple_of(5000) {
+                info!(
+                    fetched = total_fetched,
+                    tokens = map.len(),
+                    "gamma fetch progress"
+                );
             }
 
             // Small delay to be polite
@@ -694,23 +905,44 @@ pub fn run_pipeline(config: &PrepareConfig) -> Result<()> {
 
     // Step 3: Process order fills
     if config.order_fills_xz.exists() {
-        let trades = process_order_fills(&config.order_fills_xz, &token_map, config.limit)?;
-
-        // Step 4: Write processed trades
         let trades_path = config.output_dir.join("trades.parquet");
-        write_trades_parquet(&trades, &trades_path)?;
 
-        // Step 5: Summary stats
-        let mut category_counts: HashMap<String, usize> = HashMap::new();
-        for trade in &trades {
-            *category_counts.entry(trade.category.clone()).or_default() += 1;
-        }
+        if config.limit.is_some() {
+            // Limited mode: use original in-memory processing (quick tests)
+            let trades = process_order_fills(&config.order_fills_xz, &token_map, config.limit)?;
 
-        info!("=== Per-Category Trade Counts ===");
-        let mut sorted: Vec<_> = category_counts.iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(a.1));
-        for (cat, count) in sorted {
-            info!(category = cat, count, "category");
+            // Step 4: Write processed trades
+            write_trades_parquet(&trades, &trades_path)?;
+
+            // Step 5: Summary stats
+            let mut category_counts: HashMap<String, usize> = HashMap::new();
+            for trade in &trades {
+                *category_counts.entry(trade.category.clone()).or_default() += 1;
+            }
+
+            info!("=== Per-Category Trade Counts ===");
+            let mut sorted: Vec<_> = category_counts.iter().collect();
+            sorted.sort_by(|a, b| b.1.cmp(a.1));
+            for (cat, count) in sorted {
+                info!(category = cat, count, "category");
+            }
+        } else {
+            // Full dataset: use chunked streaming to avoid OOM
+            const CHUNK_SIZE: usize = 5_000_000;
+            info!(
+                chunk_size = CHUNK_SIZE,
+                "using chunked streaming mode for full dataset"
+            );
+
+            let chunk_paths = process_order_fills_chunked(
+                &config.order_fills_xz,
+                &token_map,
+                &config.output_dir,
+                CHUNK_SIZE,
+            )?;
+
+            // Step 4: Merge chunks into final trades.parquet
+            merge_trade_chunks(&chunk_paths, &trades_path)?;
         }
     } else {
         warn!(
@@ -756,7 +988,8 @@ mod tests {
 
     #[test]
     fn test_parse_token_ids_long_numeric() {
-        let long_id = "65818619657568813474341868652308942079804919287380422192892211131408793125422";
+        let long_id =
+            "65818619657568813474341868652308942079804919287380422192892211131408793125422";
         let result = parse_token_ids(&format!(r#"["{long_id}"]"#));
         assert_eq!(result, vec![long_id]);
     }
@@ -784,8 +1017,20 @@ mod tests {
     #[test]
     fn test_prepare_config_default() {
         let config = PrepareConfig::default();
-        assert!(config.markets_parquet.to_str().unwrap().contains("markets_latest"));
-        assert!(config.order_fills_xz.to_str().unwrap().contains("orderFilled"));
+        assert!(
+            config
+                .markets_parquet
+                .to_str()
+                .unwrap()
+                .contains("markets_latest")
+        );
+        assert!(
+            config
+                .order_fills_xz
+                .to_str()
+                .unwrap()
+                .contains("orderFilled")
+        );
         assert!(config.output_dir.to_str().unwrap().contains("backtest"));
         assert!(config.limit.is_none());
     }
