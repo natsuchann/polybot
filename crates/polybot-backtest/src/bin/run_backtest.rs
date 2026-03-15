@@ -35,8 +35,8 @@ use polybot_backtest::engine::{
 };
 use polybot_backtest::fees::FeeModel;
 use polybot_backtest::market_replay::{
-    MarketResolution, TradeTick, build_live_market_states, build_live_market_states_yes_normalized,
-    build_resolution_map,
+    LiveMarketStateBuilder, MarketResolution, TradeTick, build_live_market_states,
+    build_live_market_states_yes_normalized, build_resolution_map,
 };
 use polybot_backtest::monte_carlo::{MCResult, MonteCarloSimulator};
 use polybot_backtest::optimizer::{BestParams, Direction, RandomSearchOptimizer};
@@ -189,12 +189,18 @@ struct StrategyResult {
 /// Resolution tuple: (condition_id, resolved_price, fee_rate_bps, category, question).
 type ResolutionTuple = (String, f64, i64, String, String);
 
+/// Chunk size for streaming parquet processing.
+/// 5M rows per chunk balances memory vs. overhead (~1GB per chunk).
+const STREAMING_CHUNK_SIZE: usize = 5_000_000;
+
 /// Load HuggingFace quant.parquet trades (YES-normalized, 418M trades).
+///
+/// Small datasets (max_rows > 0 or < 10M rows): loads into Vec<TradeTick>.
+/// Large datasets: streams through parquet in chunks, building market states
+/// directly without holding all ticks in memory.
 ///
 /// Schema: timestamp, block_number, transaction_hash, log_index, market_id,
 ///         condition_id, event_id, price, usd_amount, token_amount, side, maker, taker
-///
-/// Joins with markets.parquet category data via condition_id.
 fn load_hf_trade_ticks(
     trades_path: &std::path::Path,
     markets_path: &std::path::Path,
@@ -202,7 +208,104 @@ fn load_hf_trade_ticks(
 ) -> Result<Vec<TradeTick>> {
     info!(path = %trades_path.display(), "loading HF quant.parquet trades (YES-normalized)");
 
-    // Load markets for category lookup (condition_id → event_title)
+    let category_map = load_hf_category_map(markets_path)?;
+
+    // Load trades (with optional row limit to prevent OOM on 418M rows)
+    let lf = LazyFrame::scan_parquet(trades_path, Default::default())
+        .context("failed to scan HF trades parquet")?;
+    let lf = if max_rows > 0 {
+        info!(max_rows, "limiting trade rows to prevent OOM");
+        lf.slice(0, max_rows as u32)
+    } else {
+        lf
+    };
+    let df = lf.collect().context("failed to collect HF trades")?;
+
+    info!(total_rows = df.height(), "HF trades parquet loaded");
+
+    let ticks = df_to_hf_ticks(&df, &category_map)?;
+    Ok(ticks)
+}
+
+/// Stream all 418M HF trades through parquet in chunks, building market
+/// states directly without holding all ticks in memory.
+///
+/// Returns the fully-built market states and total tick count.
+fn stream_hf_market_states(
+    trades_path: &std::path::Path,
+    markets_path: &std::path::Path,
+) -> Result<(HashMap<String, polybot_backtest::market_replay::LiveMarketState>, usize)> {
+    info!(
+        path = %trades_path.display(),
+        chunk_size = STREAMING_CHUNK_SIZE,
+        "streaming HF quant.parquet in chunks (memory-safe)"
+    );
+
+    let category_map = load_hf_category_map(markets_path)?;
+
+    // Count total rows first for progress
+    let total_rows = {
+        let lf = LazyFrame::scan_parquet(trades_path, Default::default())
+            .context("failed to scan parquet for row count")?;
+        lf.select([col("condition_id").count().alias("n")])
+            .collect()?
+            .column("n")?
+            .u32()?
+            .get(0)
+            .unwrap_or(0) as usize
+    };
+    info!(total_rows, "total trades to process");
+
+    let mut builder = LiveMarketStateBuilder::new(true); // YES-normalized
+    let mut total_ticks = 0_usize;
+    let mut offset = 0_usize;
+    let mut chunk_num = 0_usize;
+
+    loop {
+        let lf = LazyFrame::scan_parquet(trades_path, Default::default())
+            .context("failed to scan parquet chunk")?
+            .slice(offset as i64, STREAMING_CHUNK_SIZE as u32);
+        let df = lf.collect().context("failed to collect parquet chunk")?;
+
+        if df.height() == 0 {
+            break;
+        }
+
+        let ticks = df_to_hf_ticks(&df, &category_map)?;
+        let chunk_ticks = ticks.len();
+        builder.process_ticks(&ticks);
+        total_ticks += chunk_ticks;
+        offset += df.height();
+        chunk_num += 1;
+
+        // Drop ticks immediately — only market states survive
+        drop(ticks);
+
+        info!(
+            chunk = chunk_num,
+            rows_processed = offset,
+            ticks = total_ticks,
+            markets = builder.market_count(),
+            progress = format!("{:.1}%", offset as f64 / total_rows.max(1) as f64 * 100.0),
+            "chunk processed"
+        );
+
+        if df.height() < STREAMING_CHUNK_SIZE {
+            break; // last chunk
+        }
+    }
+
+    info!(
+        total_ticks,
+        total_markets = builder.market_count(),
+        "streaming complete — all trades processed"
+    );
+
+    Ok((builder.finish(), total_ticks))
+}
+
+/// Load category map from markets.parquet (condition_id → event_title).
+fn load_hf_category_map(markets_path: &std::path::Path) -> Result<HashMap<String, String>> {
     let markets_df = LazyFrame::scan_parquet(markets_path, Default::default())
         .context("failed to scan HF markets.parquet for category join")?
         .select([col("condition_id"), col("event_title")])
@@ -223,21 +326,14 @@ fn load_hf_trade_ticks(
         n_categories = category_map.len(),
         "category map built from markets.parquet"
     );
+    Ok(category_map)
+}
 
-    // Load trades (with optional row limit to prevent OOM on 418M rows)
-    let lf = LazyFrame::scan_parquet(trades_path, Default::default())
-        .context("failed to scan HF trades parquet")?;
-    let lf = if max_rows > 0 {
-        info!(max_rows, "limiting trade rows to prevent OOM");
-        lf.slice(0, max_rows as u32)
-    } else {
-        lf
-    };
-    let df = lf.collect().context("failed to collect HF trades")?;
-
-    info!(total_rows = df.height(), "HF trades parquet loaded");
-
-    // HF timestamps may be u64 or i64 — handle both
+/// Convert a polars DataFrame of HF quant trades into TradeTick structs.
+fn df_to_hf_ticks(
+    df: &polars::prelude::DataFrame,
+    category_map: &HashMap<String, String>,
+) -> Result<Vec<TradeTick>> {
     let ts_col = df.column("timestamp")?;
     let timestamps_vec: Vec<i64> = if let Ok(u) = ts_col.u64() {
         u.into_iter().map(|v| v.unwrap_or(0) as i64).collect()
@@ -290,18 +386,16 @@ fn load_hf_trade_ticks(
             condition_id: cid.to_string(),
             category,
             side: side.to_string(),
-            outcome: "YES".to_string(), // quant.parquet is YES-normalized
+            outcome: "YES".to_string(),
             price,
             usd_amount: usd,
-            fee_rate_bps: 0, // HF has no fee data; we use FeeModel::Crypto
+            fee_rate_bps: 0,
         });
     }
 
-    info!(
-        n_ticks = ticks.len(),
-        n_skipped = skipped,
-        "HF YES-normalized trade ticks loaded"
-    );
+    if skipped > 0 {
+        info!(n_skipped = skipped, "skipped invalid HF rows in chunk");
+    }
     Ok(ticks)
 }
 
@@ -931,86 +1025,6 @@ fn main() -> Result<()> {
 
     info!(?cli, "backtest pipeline starting");
 
-    // 1. Load trade ticks — priority: HF raw > HF quant > legacy
-    //    Track whether data is YES-normalized (for NO-price derivation)
-    let mut yes_normalized = false;
-    let ticks = if let Some(ref raw_path) = cli.hf_raw_trades {
-        if raw_path.exists() {
-            load_hf_raw_trade_ticks(raw_path, &cli.hf_markets)?
-        } else {
-            warn!(path = %raw_path.display(), "HF raw trades not found, falling back");
-            {
-                yes_normalized = true;
-                load_hf_trade_ticks(
-                    cli.hf_trades
-                        .as_deref()
-                        .unwrap_or(std::path::Path::new("data/hf_polymarket/quant.parquet")),
-                    &cli.hf_markets,
-                    cli.max_ticks,
-                )?
-            }
-        }
-    } else if let Some(ref hf_path) = cli.hf_trades {
-        if hf_path.exists() {
-            yes_normalized = true;
-            load_hf_trade_ticks(hf_path, &cli.hf_markets, cli.max_ticks)?
-        } else {
-            warn!(path = %hf_path.display(), "HF quant trades not found");
-            if let Some(ref legacy) = cli.legacy_trades {
-                load_legacy_trade_ticks(legacy)?
-            } else {
-                anyhow::bail!(
-                    "no trade data found: HF quant.parquet missing and no --legacy-trades specified"
-                );
-            }
-        }
-    } else if let Some(ref legacy) = cli.legacy_trades {
-        load_legacy_trade_ticks(legacy)?
-    } else {
-        // Default: try HF quant, then legacy paths
-        let default_hf = PathBuf::from("data/hf_polymarket/quant.parquet");
-        let default_legacy = PathBuf::from("data/backtest/trades.parquet");
-        if default_hf.exists() {
-            yes_normalized = true;
-            load_hf_trade_ticks(&default_hf, &cli.hf_markets, cli.max_ticks)?
-        } else if default_legacy.exists() {
-            warn!("HF quant.parquet not found, falling back to legacy trades");
-            load_legacy_trade_ticks(&default_legacy)?
-        } else {
-            anyhow::bail!(
-                "no trade data found. Provide --hf-trades, --hf-raw-trades, or --legacy-trades"
-            );
-        }
-    };
-
-    // 1b. Limit ticks if --max-ticks specified (memory management for large datasets)
-    let ticks = if cli.max_ticks > 0 && ticks.len() > cli.max_ticks {
-        info!(
-            original = ticks.len(),
-            limit = cli.max_ticks,
-            "truncating ticks to --max-ticks limit"
-        );
-        ticks.into_iter().take(cli.max_ticks).collect()
-    } else {
-        ticks
-    };
-
-    // 1c. Temporal split: use first 70% of ticks for state building
-    let ticks = if cli.temporal_split {
-        let mut sorted = ticks;
-        sorted.sort_by_key(|t| t.timestamp);
-        let split_idx = (sorted.len() as f64 * 0.7) as usize;
-        let (train, _test) = sorted.split_at(split_idx);
-        info!(
-            train_ticks = train.len(),
-            test_ticks = sorted.len() - split_idx,
-            "temporal split: using first 70% for state building"
-        );
-        train.to_vec()
-    } else {
-        ticks
-    };
-
     // 2. Load resolutions (ONLY for P&L — never shown to strategies)
     //    Priority: HF markets (real) > resolutions.parquet
     //    NEVER fall back to synthetic/hash-based resolutions.
@@ -1032,28 +1046,114 @@ fn main() -> Result<()> {
     };
     let resolution_map = build_resolution_map(&resolution_tuples);
 
-    // 3. Build live market states from tick-level data
-    //    Each market gets separate YES/NO prices, volume, momentum
-    //    For YES-normalized HF data, derives NO prices as complement
-    let market_states = if yes_normalized {
-        info!("YES-normalized data detected — deriving NO prices as 1.0 - YES");
-        build_live_market_states_yes_normalized(&ticks)
+    // 1. Load trade data and build market states.
+    //    Two paths:
+    //    A) Streaming: for full HF quant.parquet (418M rows) — processes in 5M-row
+    //       chunks, never holding all ticks in memory. Used when --max-ticks 0 (default).
+    //    B) In-memory: for small/limited datasets, HF raw trades, or legacy data.
+    //
+    //    Streaming builds market states directly; in-memory loads ticks first.
+    let n_ticks;
+    let ticks_opt: Option<Vec<TradeTick>>; // Some for in-memory path, None for streaming
+
+    // Determine HF quant path for streaming check
+    let hf_quant_path = cli
+        .hf_trades
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("data/hf_polymarket/quant.parquet"));
+
+    let use_streaming = cli.max_ticks == 0
+        && cli.hf_raw_trades.is_none()
+        && cli.legacy_trades.is_none()
+        && hf_quant_path.exists()
+        && !cli.temporal_split
+        && !cli.exit_mode;
+
+    let mut market_states = if use_streaming {
+        // --- Path A: Stream all 418M trades in chunks ---
+        let (states, total) = stream_hf_market_states(&hf_quant_path, &cli.hf_markets)?;
+        n_ticks = total;
+        ticks_opt = None;
+        states
     } else {
-        build_live_market_states(&ticks)
+        // --- Path B: In-memory loading ---
+        let mut yes_normalized = false;
+        let ticks = if let Some(ref raw_path) = cli.hf_raw_trades {
+            if raw_path.exists() {
+                load_hf_raw_trade_ticks(raw_path, &cli.hf_markets)?
+            } else {
+                warn!(path = %raw_path.display(), "HF raw trades not found, falling back");
+                yes_normalized = true;
+                load_hf_trade_ticks(&hf_quant_path, &cli.hf_markets, cli.max_ticks)?
+            }
+        } else if hf_quant_path.exists() {
+            yes_normalized = true;
+            load_hf_trade_ticks(&hf_quant_path, &cli.hf_markets, cli.max_ticks)?
+        } else if let Some(ref legacy) = cli.legacy_trades {
+            load_legacy_trade_ticks(legacy)?
+        } else {
+            let default_legacy = PathBuf::from("data/backtest/trades.parquet");
+            if default_legacy.exists() {
+                warn!("HF quant.parquet not found, falling back to legacy trades");
+                load_legacy_trade_ticks(&default_legacy)?
+            } else {
+                anyhow::bail!(
+                    "no trade data found. Provide --hf-trades, --hf-raw-trades, or --legacy-trades"
+                );
+            }
+        };
+
+        // Limit ticks
+        let ticks = if cli.max_ticks > 0 && ticks.len() > cli.max_ticks {
+            info!(original = ticks.len(), limit = cli.max_ticks, "truncating ticks");
+            ticks.into_iter().take(cli.max_ticks).collect()
+        } else {
+            ticks
+        };
+
+        // Temporal split
+        let ticks = if cli.temporal_split {
+            let mut sorted = ticks;
+            sorted.sort_by_key(|t| t.timestamp);
+            let split_idx = (sorted.len() as f64 * 0.7) as usize;
+            let (train, _test) = sorted.split_at(split_idx);
+            info!(
+                train_ticks = train.len(),
+                test_ticks = sorted.len() - split_idx,
+                "temporal split: using first 70% for state building"
+            );
+            train.to_vec()
+        } else {
+            ticks
+        };
+
+        n_ticks = ticks.len();
+        let states = if yes_normalized {
+            info!("YES-normalized data detected — deriving NO prices as 1.0 - YES");
+            build_live_market_states_yes_normalized(&ticks)
+        } else {
+            build_live_market_states(&ticks)
+        };
+        ticks_opt = Some(ticks);
+        states
     };
 
     // 3a. Populate question field from resolution map
-    let mut market_states = market_states;
     for (cid, state) in market_states.iter_mut() {
         if let Some(resolution) = resolution_map.get(cid) {
             state.question = resolution.question.clone();
         }
     }
 
-    // 3b. Build per-market tick map for exit mode
+    // 3b. Build per-market tick map for exit mode (only with in-memory ticks)
     let market_ticks = if cli.exit_mode {
-        info!("exit mode enabled — building per-market tick sequences");
-        build_market_ticks(&ticks)
+        if let Some(ref ticks) = ticks_opt {
+            info!("exit mode enabled — building per-market tick sequences");
+            build_market_ticks(ticks)
+        } else {
+            warn!("exit mode not supported with streaming — skipping");
+            HashMap::new()
+        }
     } else {
         HashMap::new()
     };
@@ -1075,7 +1175,7 @@ fn main() -> Result<()> {
         n_markets = market_states.len(),
         n_resolved = resolved_count,
         n_unresolved = unresolved_count,
-        n_ticks = ticks.len(),
+        n_ticks = n_ticks,
         resolution_rate = format!(
             "{:.1}%",
             resolved_count as f64 / market_states.len().max(1) as f64 * 100.0

@@ -125,14 +125,58 @@ pub fn build_live_market_states_yes_normalized(
     build_live_market_states_inner(ticks, true)
 }
 
+/// Incremental builder for streaming large datasets through in chunks.
+///
+/// Call [`process_ticks`] repeatedly with each batch, then [`finish`] to
+/// retrieve the final market states. This avoids holding all raw ticks
+/// in memory at once — only the aggregated per-market states are retained.
+pub struct LiveMarketStateBuilder {
+    pub states: HashMap<String, LiveMarketState>,
+    yes_normalized: bool,
+}
+
+impl LiveMarketStateBuilder {
+    pub fn new(yes_normalized: bool) -> Self {
+        Self {
+            states: HashMap::new(),
+            yes_normalized,
+        }
+    }
+
+    /// Process a batch of ticks, updating internal market states.
+    pub fn process_ticks(&mut self, ticks: &[TradeTick]) {
+        process_ticks_into(&mut self.states, ticks, self.yes_normalized);
+    }
+
+    /// Return the total number of markets seen so far.
+    pub fn market_count(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Consume the builder and return the final market states.
+    pub fn finish(self) -> HashMap<String, LiveMarketState> {
+        self.states
+    }
+}
+
 fn build_live_market_states_inner(
     ticks: &[TradeTick],
     yes_normalized: bool,
 ) -> HashMap<String, LiveMarketState> {
     let mut states: HashMap<String, LiveMarketState> = HashMap::new();
-    const MAX_RECENT: usize = 20;
-    const MAX_RECENT_TS: usize = 100;
+    process_ticks_into(&mut states, ticks, yes_normalized);
+    states
+}
 
+const MAX_RECENT: usize = 20;
+const MAX_RECENT_TS: usize = 100;
+
+/// Core tick processing logic shared by batch and streaming builders.
+fn process_ticks_into(
+    states: &mut HashMap<String, LiveMarketState>,
+    ticks: &[TradeTick],
+    yes_normalized: bool,
+) {
     let yes_only = yes_normalized;
 
     for tick in ticks {
@@ -223,8 +267,6 @@ fn build_live_market_states_inner(
             _ => {}
         }
     }
-
-    states
 }
 
 // ---------------------------------------------------------------------------
