@@ -21,6 +21,7 @@ pub mod metrics;
 pub mod monte_carlo;
 pub mod optimizer;
 pub mod signal_generator;
+pub mod tick_simulator;
 pub mod walk_forward;
 
 /// Crate-level error type.

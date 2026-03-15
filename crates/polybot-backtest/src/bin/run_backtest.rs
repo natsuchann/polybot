@@ -134,6 +134,24 @@ struct Cli {
     /// Injects LLM probabilities into the AI Arb strategy.
     #[arg(long)]
     llm_cache: Option<PathBuf>,
+
+    /// Run event-driven tick simulator instead of batch backtest.
+    /// Processes ticks chronologically, enters positions at specific timestamps,
+    /// and exits on take-profit, stop-loss, or time limit (default 7 days).
+    #[arg(long)]
+    tick_sim: bool,
+
+    /// Take-profit threshold as percentage (default: 10%).
+    #[arg(long, default_value_t = 10.0)]
+    tp_pct: f64,
+
+    /// Stop-loss threshold as percentage (default: 5%).
+    #[arg(long, default_value_t = 5.0)]
+    sl_pct: f64,
+
+    /// Max hold time in hours before forced exit (default: 168 = 7 days).
+    #[arg(long, default_value_t = 168)]
+    max_hold_hours: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,6 +1273,98 @@ fn main() -> Result<()> {
         } else {
             warn!(path = %llm_path.display(), "LLM cache not found, AI Arb uses heuristic");
         }
+    }
+
+    // --- TICK SIMULATOR MODE ---
+    if cli.tick_sim {
+        info!(
+            tp_pct = cli.tp_pct,
+            sl_pct = cli.sl_pct,
+            max_hold_hours = cli.max_hold_hours,
+            "running event-driven tick simulator"
+        );
+
+        // Tick simulator requires in-memory ticks (sorted chronologically)
+        let mut sim_ticks = ticks_opt.unwrap_or_default();
+        if sim_ticks.is_empty() {
+            anyhow::bail!(
+                "--tick-sim requires in-memory ticks. Use --max-ticks to limit data size."
+            );
+        }
+        sim_ticks.sort_by_key(|t| t.timestamp);
+
+        // Build question map from resolutions
+        let question_map: HashMap<String, String> = resolution_map
+            .iter()
+            .map(|(cid, res)| (cid.clone(), res.question.clone()))
+            .collect();
+
+        let sim_config = polybot_backtest::tick_simulator::TickSimConfig {
+            capital: cli.capital,
+            max_hold_ms: cli.max_hold_hours as i64 * 3_600_000,
+            take_profit_pct: cli.tp_pct / 100.0,
+            stop_loss_pct: cli.sl_pct / 100.0,
+            max_positions: 50,
+            min_ticks_for_signal: 10,
+            eval_interval: 1000,
+        };
+
+        let sim_result = polybot_backtest::tick_simulator::run_tick_simulation(
+            &sim_ticks,
+            &generators,
+            &resolution_map,
+            &sim_config,
+            true, // YES-normalized for HF data
+            &question_map,
+        );
+
+        // Print results
+        println!("\n=== Tick Simulator Results ===");
+        println!(
+            "=== TP: {}% | SL: {}% | Max hold: {}h | Ticks: {} | Markets: {} ===\n",
+            cli.tp_pct,
+            cli.sl_pct,
+            cli.max_hold_hours,
+            sim_result.total_ticks_processed,
+            sim_result.total_markets_seen,
+        );
+        println!(
+            "{:<25} {:>8} {:>10} {:>8} {:>8} {:>8} {:>8} {:>8}  {:<30}",
+            "Strategy", "Trades", "PnL", "Sharpe", "WinRate", "PF", "AvgHold", "MaxDD", "Exits (TP/SL/Time/End)"
+        );
+        println!("{}", "-".repeat(135));
+        for s in &sim_result.strategies {
+            let tp = s.exits_by_reason.get("take_profit").unwrap_or(&0);
+            let sl = s.exits_by_reason.get("stop_loss").unwrap_or(&0);
+            let time = s.exits_by_reason.get("time_limit").unwrap_or(&0);
+            let end = s.exits_by_reason.get("end_of_data").unwrap_or(&0);
+            println!(
+                "{:<25} {:>8} {:>10.2} {:>8.4} {:>7.1}% {:>8.2} {:>6.1}h {:>8.4}  TP:{} SL:{} Time:{} End:{}",
+                s.strategy,
+                s.n_trades,
+                s.pnl,
+                s.sharpe,
+                s.win_rate * 100.0,
+                s.profit_factor,
+                s.avg_hold_hours,
+                s.max_drawdown,
+                tp, sl, time, end,
+            );
+        }
+        println!(
+            "\n{:<25} {:>8} {:>10.2}",
+            "TOTAL", sim_result.total_trades, sim_result.total_pnl
+        );
+
+        // Save results
+        let date_str = Utc::now().format("%Y-%m-%d").to_string();
+        let output_dir = cli.output.join(&date_str);
+        std::fs::create_dir_all(&output_dir)?;
+        let sim_path = output_dir.join("tick_sim.json");
+        std::fs::write(&sim_path, serde_json::to_string_pretty(&sim_result)?)?;
+        info!(path = %sim_path.display(), "wrote tick simulator results");
+
+        return Ok(());
     }
 
     // 5. Run each generator through the pipeline
