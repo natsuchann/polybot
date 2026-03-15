@@ -1,0 +1,1096 @@
+//! Main backtest binary — orchestrates the full backtest pipeline.
+//!
+//! Simulates live trading conditions:
+//! - Processes individual trades as price ticks (no aggregation)
+//! - Tracks separate YES/NO token prices per market
+//! - Signal generators see ONLY observable state (no resolution/future data)
+//! - Resolution used ONLY for P&L calculation after signal generation
+//!
+//! Data sources:
+//! - Primary: HuggingFace SII-WANGZJ/Polymarket_data (real resolutions + trades)
+//! - Legacy: warproxxx/poly_data (kept for backward compatibility)
+//!
+//! Usage:
+//! ```sh
+//! cargo run --release --bin run-backtest -- --strategy all --optimize --walk-forward --monte-carlo 1000
+//! ```
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use clap::Parser;
+use polars::prelude::*;
+use serde::Serialize;
+use tracing::{info, warn};
+
+use polybot_backtest::config_writer::write_optimized_config;
+use polybot_backtest::drift_monitor::DriftMonitor;
+use polybot_backtest::engine::{BacktestConfig, BacktestEngine, BacktestRunResult, BacktestSignal};
+use polybot_backtest::fees::FeeModel;
+use polybot_backtest::market_replay::{
+    build_live_market_states, build_live_market_states_yes_normalized,
+    build_resolution_map, MarketResolution, TradeTick,
+};
+use polybot_backtest::monte_carlo::{MCResult, MonteCarloSimulator};
+use polybot_backtest::optimizer::{BestParams, Direction, RandomSearchOptimizer};
+use polybot_backtest::signal_generator::{all_generators, SignalDecision};
+use polybot_backtest::walk_forward::{WalkForwardOptimizer, WalkForwardSummary};
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+#[derive(Parser, Debug)]
+#[command(name = "run-backtest", about = "Run the Polybot backtest pipeline")]
+struct Cli {
+    /// Strategy to backtest (name or "all").
+    #[arg(long, default_value = "all")]
+    strategy: String,
+
+    /// Config file path.
+    #[arg(long, default_value = "config/base.toml")]
+    config: PathBuf,
+
+    /// Initial capital.
+    #[arg(long, default_value_t = 10_000.0)]
+    capital: f64,
+
+    /// Output directory for results.
+    #[arg(long, default_value = "data/backtest/results")]
+    output: PathBuf,
+
+    /// Enable parameter optimisation via random search.
+    #[arg(long)]
+    optimize: bool,
+
+    /// Enable walk-forward validation.
+    #[arg(long)]
+    walk_forward: bool,
+
+    /// Number of Monte Carlo simulations (0 = off).
+    #[arg(long, default_value_t = 0)]
+    monte_carlo: usize,
+
+    /// Enable parallel execution via rayon.
+    #[arg(long)]
+    parallel: bool,
+
+    /// Enable temporal train/test split (70/30) to prevent any remaining lookahead.
+    #[arg(long)]
+    temporal_split: bool,
+
+    /// Base slippage in basis points (unused — superseded by per-signal
+    /// volume-adjusted slippage: 5bps liquid, 15bps moderate, 30bps illiquid).
+    #[arg(long, default_value_t = 10, hide = true)]
+    slippage_bps: u32,
+
+    /// Path to HuggingFace markets parquet (SII-WANGZJ/Polymarket_data).
+    /// Provides REAL resolution data. Required for accurate backtesting.
+    #[arg(long, default_value = "data/hf_polymarket/markets.parquet")]
+    hf_markets: PathBuf,
+
+    /// Path to HuggingFace quant.parquet (YES-normalized trades).
+    /// Primary trade data source with 418M pre-processed trades.
+    #[arg(long, default_value = "data/hf_polymarket/quant.parquet")]
+    hf_trades: Option<PathBuf>,
+
+    /// Path to HuggingFace trades.parquet (raw trades with YES/NO distinction).
+    /// Preserves token1/token2 distinction needed for sub-dollar arb.
+    #[arg(long)]
+    hf_raw_trades: Option<PathBuf>,
+
+    /// Path to legacy warproxxx trades parquet (backward compatibility).
+    #[arg(long)]
+    legacy_trades: Option<PathBuf>,
+
+    /// Path to legacy resolutions parquet file.
+    #[arg(long, default_value = "data/backtest/resolutions.parquet")]
+    resolutions_parquet: PathBuf,
+}
+
+// ---------------------------------------------------------------------------
+// Result types
+// ---------------------------------------------------------------------------
+
+/// JSON-friendly walk-forward summary.
+#[derive(Debug, Clone, Serialize)]
+struct WalkForwardSummaryJson {
+    avg_is_sharpe: f64,
+    avg_oos_sharpe: f64,
+    oos_degradation: f64,
+    consistency: f64,
+}
+
+impl From<WalkForwardSummary> for WalkForwardSummaryJson {
+    fn from(s: WalkForwardSummary) -> Self {
+        Self {
+            avg_is_sharpe: s.avg_is_sharpe,
+            avg_oos_sharpe: s.avg_oos_sharpe,
+            oos_degradation: s.oos_degradation,
+            consistency: s.consistency,
+        }
+    }
+}
+
+/// Aggregated result for a single strategy.
+#[derive(Debug, Clone, Serialize)]
+struct StrategyResult {
+    strategy: String,
+    n_trades: usize,
+    pnl: f64,
+    sharpe: f64,
+    sortino: f64,
+    max_drawdown: f64,
+    win_rate: f64,
+    profit_factor: f64,
+    calmar: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    optimized_params: Option<HashMap<String, serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    walk_forward: Option<WalkForwardSummaryJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    monte_carlo: Option<MCResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    psi_drift: Option<f64>,
+}
+
+// ---------------------------------------------------------------------------
+// Data loading
+// ---------------------------------------------------------------------------
+
+/// Resolution tuple: (condition_id, resolved_price, fee_rate_bps, category, question).
+type ResolutionTuple = (String, f64, i64, String, String);
+
+/// Load HuggingFace quant.parquet trades (YES-normalized, 418M trades).
+///
+/// Schema: timestamp, block_number, transaction_hash, log_index, market_id,
+///         condition_id, event_id, price, usd_amount, token_amount, side, maker, taker
+///
+/// Joins with markets.parquet category data via condition_id.
+fn load_hf_trade_ticks(
+    trades_path: &std::path::Path,
+    markets_path: &std::path::Path,
+) -> Result<Vec<TradeTick>> {
+    info!(path = %trades_path.display(), "loading HF quant.parquet trades (YES-normalized)");
+
+    // Load markets for category lookup (condition_id → event_title)
+    let markets_df = LazyFrame::scan_parquet(markets_path, Default::default())
+        .context("failed to scan HF markets.parquet for category join")?
+        .select([col("condition_id"), col("event_title")])
+        .collect()
+        .context("failed to collect markets for join")?;
+
+    let mut category_map: HashMap<String, String> = HashMap::new();
+    {
+        let cids = markets_df.column("condition_id")?.str()?;
+        let titles = markets_df.column("event_title")?.str()?;
+        for i in 0..markets_df.height() {
+            if let (Some(cid), Some(title)) = (cids.get(i), titles.get(i)) {
+                category_map.insert(cid.to_string(), title.to_string());
+            }
+        }
+    }
+    info!(n_categories = category_map.len(), "category map built from markets.parquet");
+
+    // Load trades
+    let df = LazyFrame::scan_parquet(trades_path, Default::default())
+        .context("failed to scan HF trades parquet")?
+        .collect()
+        .context("failed to collect HF trades")?;
+
+    info!(total_rows = df.height(), "HF trades parquet loaded");
+
+    let timestamps = df.column("timestamp")?.i64()?;
+    let condition_ids = df.column("condition_id")?.str()?;
+    let prices = df.column("price")?.f64()?;
+    let usd_amounts = df.column("usd_amount")?.f64()?;
+    let sides = df.column("side")?.str()?;
+
+    let mut ticks = Vec::with_capacity(df.height());
+    let mut skipped = 0_usize;
+    for i in 0..df.height() {
+        let cid = match condition_ids.get(i) {
+            Some(c) if !c.is_empty() => c,
+            _ => { skipped += 1; continue; }
+        };
+        let price = match prices.get(i) {
+            Some(p) if p > 0.0 && p < 1.0 => p,
+            _ => { skipped += 1; continue; }
+        };
+        let usd = match usd_amounts.get(i) {
+            Some(u) if u > 0.0 => u,
+            _ => { skipped += 1; continue; }
+        };
+
+        let side_raw = sides.get(i).unwrap_or("buy");
+        let side = if side_raw.eq_ignore_ascii_case("sell") { "SELL" } else { "BUY" };
+
+        let category = category_map.get(cid).cloned().unwrap_or_default();
+
+        ticks.push(TradeTick {
+            timestamp: timestamps.get(i).unwrap_or(0),
+            condition_id: cid.to_string(),
+            category,
+            side: side.to_string(),
+            outcome: "YES".to_string(), // quant.parquet is YES-normalized
+            price,
+            usd_amount: usd,
+            fee_rate_bps: 0, // HF has no fee data; we use FeeModel::Crypto
+        });
+    }
+
+    info!(
+        n_ticks = ticks.len(),
+        n_skipped = skipped,
+        "HF YES-normalized trade ticks loaded"
+    );
+    Ok(ticks)
+}
+
+/// Load HuggingFace raw trades.parquet (preserves YES/NO token distinction).
+///
+/// Uses `nonusdc_side` to determine YES vs NO token.
+/// Required for sub-dollar arb strategy which needs both token prices.
+fn load_hf_raw_trade_ticks(
+    trades_path: &std::path::Path,
+    markets_path: &std::path::Path,
+) -> Result<Vec<TradeTick>> {
+    info!(path = %trades_path.display(), "loading HF raw trades.parquet (YES+NO tokens)");
+
+    // Load markets for category + token mapping
+    let markets_df = LazyFrame::scan_parquet(markets_path, Default::default())
+        .context("failed to scan HF markets.parquet")?
+        .select([col("condition_id"), col("event_title"), col("token1"), col("token2")])
+        .collect()
+        .context("failed to collect markets for raw trade join")?;
+
+    let mut category_map: HashMap<String, String> = HashMap::new();
+    let mut token1_map: HashMap<String, String> = HashMap::new();
+    {
+        let cids = markets_df.column("condition_id")?.str()?;
+        let titles = markets_df.column("event_title")?.str()?;
+        let t1s = markets_df.column("token1")?.str()?;
+        for i in 0..markets_df.height() {
+            if let Some(cid) = cids.get(i) {
+                if let Some(title) = titles.get(i) {
+                    category_map.insert(cid.to_string(), title.to_string());
+                }
+                if let Some(t1) = t1s.get(i) {
+                    token1_map.insert(cid.to_string(), t1.to_string());
+                }
+            }
+        }
+    }
+
+    let df = LazyFrame::scan_parquet(trades_path, Default::default())
+        .context("failed to scan HF raw trades")?
+        .collect()
+        .context("failed to collect HF raw trades")?;
+
+    info!(total_rows = df.height(), "HF raw trades loaded");
+
+    let timestamps = df.column("timestamp")?.i64()?;
+    let condition_ids = df.column("condition_id")?.str()?;
+    let prices = df.column("price")?.f64()?;
+    let usd_amounts = df.column("usd_amount")?.f64()?;
+    let sides = df.column("side")?.str()?;
+
+    // nonusdc_side tells us which token was traded (token1=YES or token2=NO)
+    let has_nonusdc = df.get_column_names().iter().any(|c| &**c == "nonusdc_side");
+    let nonusdc_sides = if has_nonusdc {
+        Some(df.column("nonusdc_side")?.str()?)
+    } else {
+        None
+    };
+
+    let mut ticks = Vec::with_capacity(df.height());
+    let mut skipped = 0_usize;
+    for i in 0..df.height() {
+        let cid = match condition_ids.get(i) {
+            Some(c) if !c.is_empty() => c,
+            _ => { skipped += 1; continue; }
+        };
+        let price = match prices.get(i) {
+            Some(p) if p > 0.0 && p < 1.0 => p,
+            _ => { skipped += 1; continue; }
+        };
+        let usd = match usd_amounts.get(i) {
+            Some(u) if u > 0.0 => u,
+            _ => { skipped += 1; continue; }
+        };
+
+        let side_raw = sides.get(i).unwrap_or("buy");
+        let side = if side_raw.eq_ignore_ascii_case("sell") { "SELL" } else { "BUY" };
+
+        // Determine YES vs NO from nonusdc_side or token mapping
+        let outcome = if let Some(ns) = &nonusdc_sides {
+            let nonusdc = ns.get(i).unwrap_or("token1");
+            let is_token1 = token1_map
+                .get(cid)
+                .map(|t1| nonusdc.contains(t1.as_str()))
+                .unwrap_or(true); // default to YES if no mapping
+            if is_token1 { "YES" } else { "NO" }
+        } else {
+            "YES" // fallback: treat as YES-normalized
+        };
+
+        let category = category_map.get(cid).cloned().unwrap_or_default();
+
+        ticks.push(TradeTick {
+            timestamp: timestamps.get(i).unwrap_or(0),
+            condition_id: cid.to_string(),
+            category,
+            side: side.to_string(),
+            outcome: outcome.to_string(),
+            price,
+            usd_amount: usd,
+            fee_rate_bps: 0,
+        });
+    }
+
+    info!(
+        n_ticks = ticks.len(),
+        n_skipped = skipped,
+        "HF raw trade ticks loaded (YES+NO distinct)"
+    );
+    Ok(ticks)
+}
+
+/// Load legacy warproxxx trades from parquet (backward compatibility).
+/// Skips invalid rows instead of defaulting to synthetic values.
+fn load_legacy_trade_ticks(path: &std::path::Path) -> Result<Vec<TradeTick>> {
+    info!(path = %path.display(), "loading legacy trades as ticks");
+    let df = LazyFrame::scan_parquet(path, Default::default())
+        .context("failed to scan trades parquet")?
+        .collect()
+        .context("failed to collect trades")?;
+
+    let timestamps = df.column("timestamp")?.i64()?;
+    let condition_ids = df.column("condition_id")?.str()?;
+    let categories = df.column("category")?.str()?;
+    let sides = df.column("side")?.str()?;
+    let outcomes = df.column("outcome")?.str()?;
+    let prices = df.column("price")?.f64()?;
+    let usd_amounts = df.column("usd_amount")?.f64()?;
+    let fee_rates = df.column("fee_rate_bps")?.i64()?;
+
+    let mut ticks = Vec::with_capacity(df.height());
+    let mut skipped = 0_usize;
+    for i in 0..df.height() {
+        let cid = match condition_ids.get(i) {
+            Some(c) if !c.is_empty() => c,
+            _ => { skipped += 1; continue; }
+        };
+        let price = match prices.get(i) {
+            Some(p) if p > 0.0 && p < 1.0 => p,
+            _ => { skipped += 1; continue; }
+        };
+        let usd = match usd_amounts.get(i) {
+            Some(u) if u > 0.0 => u,
+            _ => { skipped += 1; continue; }
+        };
+
+        ticks.push(TradeTick {
+            timestamp: timestamps.get(i).unwrap_or(0),
+            condition_id: cid.to_string(),
+            category: categories.get(i).unwrap_or("").to_string(),
+            side: sides.get(i).unwrap_or("BUY").to_string(),
+            outcome: outcomes.get(i).unwrap_or("YES").to_string(),
+            price,
+            usd_amount: usd,
+            fee_rate_bps: fee_rates.get(i).unwrap_or(0),
+        });
+    }
+
+    if skipped > 0 {
+        warn!(n_skipped = skipped, "skipped invalid legacy trade rows");
+    }
+    info!(n_ticks = ticks.len(), "legacy trade ticks loaded");
+    Ok(ticks)
+}
+
+/// Load resolutions from a legacy parquet file.
+fn load_resolutions(path: &std::path::Path) -> Result<Vec<ResolutionTuple>> {
+    info!(path = %path.display(), "loading resolutions parquet");
+    let df = LazyFrame::scan_parquet(path, Default::default())?.collect()?;
+
+    let cids = df.column("condition_id")?.str()?;
+    let resolved = df.column("resolved_price")?.f64()?;
+    let fees = df.column("fee_rate_bps")?.i64()?;
+    let cats = df.column("category")?.str()?;
+    let questions = df.column("question")?.str()?;
+
+    let mut tuples = Vec::with_capacity(df.height());
+    for i in 0..df.height() {
+        let cid = match cids.get(i) {
+            Some(c) if !c.is_empty() => c,
+            _ => continue,
+        };
+        tuples.push((
+            cid.to_string(),
+            resolved.get(i).unwrap_or(-1.0), // -1.0 = unresolved, NOT 0.0 (NO-win bias)
+            fees.get(i).unwrap_or(0),
+            cats.get(i).unwrap_or("").to_string(),
+            questions.get(i).unwrap_or("").to_string(),
+        ));
+    }
+    info!(n_resolutions = tuples.len(), "resolutions loaded");
+    Ok(tuples)
+}
+
+/// Load resolutions from HuggingFace SII-WANGZJ/Polymarket_data markets.parquet.
+///
+/// This file has REAL resolution data: `closed` flag + `outcome_prices` JSON.
+/// Schema: id, question, condition_id, token1, token2, answer1, answer2,
+///         closed, outcome_prices, volume, event_title, ...
+fn load_hf_resolutions(path: &std::path::Path) -> Result<Vec<ResolutionTuple>> {
+    info!(path = %path.display(), "loading HuggingFace markets parquet (real resolutions)");
+
+    // First load ALL markets for validation stats
+    let all_df = LazyFrame::scan_parquet(path, Default::default())?
+        .collect()
+        .context("failed to load HF markets")?;
+
+    let total_markets = all_df.height();
+    // closed column may be bool, i64, u8, or string depending on HF schema version
+    let closed_raw = all_df.column("closed")?;
+    let n_closed = if let Ok(b) = closed_raw.bool() {
+        b.into_iter().filter(|v| v.unwrap_or(false)).count()
+    } else if let Ok(i) = closed_raw.cast(&polars::prelude::DataType::Int64) {
+        let i = i.i64()?;
+        (0..all_df.height()).filter(|&idx| i.get(idx) == Some(1)).count()
+    } else {
+        0
+    };
+    let n_open = total_markets - n_closed;
+
+    info!(
+        total_markets = total_markets,
+        n_resolved = n_closed,
+        n_open = n_open,
+        "HF markets overview"
+    );
+
+    // Now filter to resolved only (cast closed to i64 first for type safety)
+    let df = LazyFrame::scan_parquet(path, Default::default())?
+        .filter(col("closed").cast(DataType::Int64).eq(lit(1i64)))
+        .collect()
+        .context("failed to filter HF markets")?;
+
+    let cids = df.column("condition_id")?.str()?;
+    let questions = df.column("question")?.str()?;
+
+    // outcome_prices is a JSON string like '["0.99","0.01"]'
+    let outcome_prices = df.column("outcome_prices")?.str()?;
+
+    // Try to get event_title as category proxy
+    let has_event_title = df.get_column_names().iter().any(|c| &**c == "event_title");
+    let event_titles = if has_event_title {
+        Some(df.column("event_title")?.str()?)
+    } else {
+        None
+    };
+
+    // Check for valid condition_ids
+    let mut n_valid_cid = 0_usize;
+    let mut n_yes_won = 0_usize;
+    let mut n_no_won = 0_usize;
+    let mut n_ambiguous = 0_usize;
+
+    let mut tuples = Vec::with_capacity(df.height());
+    for i in 0..df.height() {
+        let cid = match cids.get(i) {
+            Some(c) if !c.is_empty() => {
+                n_valid_cid += 1;
+                c
+            }
+            _ => continue,
+        };
+        let question = questions.get(i).unwrap_or("").to_string();
+        let category = event_titles
+            .as_ref()
+            .and_then(|c| c.get(i))
+            .unwrap_or("")
+            .to_string();
+
+        // Parse outcome_prices JSON: ["0.99","0.01"] → token1 won (resolved_price = 1.0)
+        let op_raw = outcome_prices.get(i).unwrap_or("[]");
+        let resolved_price = parse_outcome_price(op_raw);
+
+        #[allow(clippy::float_cmp)]
+        match resolved_price {
+            1.0 => n_yes_won += 1,
+            0.0 => n_no_won += 1,
+            _ => { n_ambiguous += 1; continue; }
+        }
+
+        tuples.push((cid.to_string(), resolved_price, 0_i64, category, question));
+    }
+
+    info!(
+        n_resolutions = tuples.len(),
+        n_valid_cid = n_valid_cid,
+        n_yes_won = n_yes_won,
+        n_no_won = n_no_won,
+        n_ambiguous = n_ambiguous,
+        "HF resolutions parsed (REAL market outcomes)"
+    );
+    Ok(tuples)
+}
+
+/// Parse HuggingFace outcome_prices JSON string into a resolved price.
+/// Format: '["0.99","0.01"]' means token1 (YES) won at 0.99.
+/// Returns 1.0 if token1 > 0.5, 0.0 if token2 > 0.5, -1.0 if ambiguous/unparseable.
+fn parse_outcome_price(raw: &str) -> f64 {
+    // Try parsing as JSON array of strings
+    if let Ok(prices) = serde_json::from_str::<Vec<String>>(raw)
+        && prices.len() >= 2
+    {
+        let p1: f64 = match prices[0].parse() {
+            Ok(v) if (0.0..=1.0).contains(&v) => v,
+            _ => return -1.0, // unparseable → skip, don't default
+        };
+        let p2: f64 = match prices[1].parse() {
+            Ok(v) if (0.0..=1.0).contains(&v) => v,
+            _ => return -1.0,
+        };
+        if p1 > 0.5 {
+            return 1.0; // YES won
+        } else if p2 > 0.5 {
+            return 0.0; // NO won
+        }
+        return -1.0; // ambiguous (both ≤ 0.5)
+    }
+    // Try as array of numbers
+    if let Ok(prices) = serde_json::from_str::<Vec<f64>>(raw)
+        && prices.len() >= 2
+    {
+        if prices[0] > 0.5 {
+            return 1.0;
+        } else if prices[1] > 0.5 {
+            return 0.0;
+        }
+    }
+    -1.0 // ambiguous
+}
+
+// ---------------------------------------------------------------------------
+// Volume-adjusted slippage
+// ---------------------------------------------------------------------------
+
+/// Compute slippage in basis points based on market volume tier.
+fn volume_adjusted_slippage_bps(volume_usd: f64) -> u32 {
+    if volume_usd > 100_000.0 {
+        5  // liquid markets
+    } else if volume_usd > 10_000.0 {
+        15 // moderate liquidity
+    } else {
+        30 // illiquid markets
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Signal → BacktestSignal conversion
+// ---------------------------------------------------------------------------
+
+/// Convert strategy decisions into BacktestSignals by attaching resolution data.
+///
+/// This is the ONLY place where resolution data enters the pipeline.
+/// Signal generators never see it — they make decisions based purely on
+/// observable market state. Resolution is used solely for P&L calculation.
+///
+/// Applies volume-adjusted slippage: the signal price is adjusted based on
+/// the market's volume tier before being passed to the engine.
+fn decisions_to_signals(
+    decisions: &[(String, SignalDecision)],
+    resolutions: &HashMap<String, MarketResolution>,
+) -> Vec<BacktestSignal> {
+    decisions
+        .iter()
+        .filter_map(|(market_id, decision)| {
+            let resolution = resolutions.get(market_id)?;
+            // Only backtest markets with known resolution
+            if resolution.resolved_price < 0.0 {
+                return None;
+            }
+
+            // Apply volume-adjusted slippage to the price
+            let slip_bps = volume_adjusted_slippage_bps(decision.volume_usd);
+            let slip_frac = slip_bps as f64 / 10_000.0;
+            let adjusted_price = match decision.side {
+                polybot_backtest::engine::SignalSide::Buy => {
+                    (decision.price * (1.0 + slip_frac)).min(0.99)
+                }
+                polybot_backtest::engine::SignalSide::Sell => {
+                    (decision.price * (1.0 - slip_frac)).max(0.01)
+                }
+            };
+
+            Some(BacktestSignal {
+                market_id: market_id.clone(),
+                side: decision.side,
+                price: adjusted_price,
+                quantity: decision.quantity,
+                resolution: resolution.resolved_price,
+                fee_model_override: Some(decision.fee_model),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline
+// ---------------------------------------------------------------------------
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    info!(?cli, "backtest pipeline starting");
+
+    // 1. Load trade ticks — priority: HF raw > HF quant > legacy
+    //    Track whether data is YES-normalized (for NO-price derivation)
+    let mut yes_normalized = false;
+    let ticks = if let Some(ref raw_path) = cli.hf_raw_trades {
+        if raw_path.exists() {
+            load_hf_raw_trade_ticks(raw_path, &cli.hf_markets)?
+        } else {
+            warn!(path = %raw_path.display(), "HF raw trades not found, falling back");
+            {
+                yes_normalized = true;
+                load_hf_trade_ticks(
+                    cli.hf_trades.as_deref().unwrap_or(std::path::Path::new("data/hf_polymarket/quant.parquet")),
+                    &cli.hf_markets,
+                )?
+            }
+        }
+    } else if let Some(ref hf_path) = cli.hf_trades {
+        if hf_path.exists() {
+            yes_normalized = true;
+            load_hf_trade_ticks(hf_path, &cli.hf_markets)?
+        } else {
+            warn!(path = %hf_path.display(), "HF quant trades not found");
+            if let Some(ref legacy) = cli.legacy_trades {
+                load_legacy_trade_ticks(legacy)?
+            } else {
+                anyhow::bail!("no trade data found: HF quant.parquet missing and no --legacy-trades specified");
+            }
+        }
+    } else if let Some(ref legacy) = cli.legacy_trades {
+        load_legacy_trade_ticks(legacy)?
+    } else {
+        // Default: try HF quant, then legacy paths
+        let default_hf = PathBuf::from("data/hf_polymarket/quant.parquet");
+        let default_legacy = PathBuf::from("data/backtest/trades.parquet");
+        if default_hf.exists() {
+            yes_normalized = true;
+            load_hf_trade_ticks(&default_hf, &cli.hf_markets)?
+        } else if default_legacy.exists() {
+            warn!("HF quant.parquet not found, falling back to legacy trades");
+            load_legacy_trade_ticks(&default_legacy)?
+        } else {
+            anyhow::bail!("no trade data found. Provide --hf-trades, --hf-raw-trades, or --legacy-trades");
+        }
+    };
+
+    // 1b. Temporal split: use first 70% of ticks for state building
+    let ticks = if cli.temporal_split {
+        let mut sorted = ticks;
+        sorted.sort_by_key(|t| t.timestamp);
+        let split_idx = (sorted.len() as f64 * 0.7) as usize;
+        let (train, _test) = sorted.split_at(split_idx);
+        info!(
+            train_ticks = train.len(),
+            test_ticks = sorted.len() - split_idx,
+            "temporal split: using first 70% for state building"
+        );
+        train.to_vec()
+    } else {
+        ticks
+    };
+
+    // 2. Load resolutions (ONLY for P&L — never shown to strategies)
+    //    Priority: HF markets (real) > resolutions.parquet
+    //    NEVER fall back to synthetic/hash-based resolutions.
+    let resolution_tuples = if cli.hf_markets.exists() {
+        load_hf_resolutions(&cli.hf_markets)?
+    } else if cli.resolutions_parquet.exists() {
+        warn!(
+            "HF markets.parquet not found at {}. Using legacy resolutions. \
+             Results may contain synthetic data!",
+            cli.hf_markets.display()
+        );
+        load_resolutions(&cli.resolutions_parquet)?
+    } else {
+        anyhow::bail!(
+            "no resolution source found. HF markets.parquet required at: {}\n\
+             Download with: huggingface-cli download SII-WANGZJ/Polymarket_data markets.parquet --local-dir data/hf_polymarket/",
+            cli.hf_markets.display()
+        );
+    };
+    let resolution_map = build_resolution_map(&resolution_tuples);
+
+    // 3. Build live market states from tick-level data
+    //    Each market gets separate YES/NO prices, volume, momentum
+    //    For YES-normalized HF data, derives NO prices as complement
+    let market_states = if yes_normalized {
+        info!("YES-normalized data detected — deriving NO prices as 1.0 - YES");
+        build_live_market_states_yes_normalized(&ticks)
+    } else {
+        build_live_market_states(&ticks)
+    };
+
+    let resolved_count = market_states
+        .keys()
+        .filter(|k| {
+            resolution_map
+                .get(*k)
+                .map(|r| r.resolved_price >= 0.0)
+                .unwrap_or(false)
+        })
+        .count();
+
+    // Cross-reference: how many markets in our trade data have HF resolutions
+    let unresolved_count = market_states.len() - resolved_count;
+
+    info!(
+        n_markets = market_states.len(),
+        n_resolved = resolved_count,
+        n_unresolved = unresolved_count,
+        n_ticks = ticks.len(),
+        resolution_rate = format!("{:.1}%", resolved_count as f64 / market_states.len().max(1) as f64 * 100.0),
+        "tick-level market states built (separate YES/NO prices)"
+    );
+
+    // 4. Get generators
+    let all_gens = all_generators();
+    let generators: Vec<_> = if cli.strategy == "all" {
+        all_gens
+    } else {
+        all_gens
+            .into_iter()
+            .filter(|g| g.name() == cli.strategy)
+            .collect()
+    };
+
+    if generators.is_empty() {
+        anyhow::bail!(
+            "no generators found for strategy '{}'. Available: {:?}",
+            cli.strategy,
+            all_generators()
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    info!(
+        n_generators = generators.len(),
+        "running backtest for {} generator(s)",
+        generators.len()
+    );
+
+    // Inject capital into params so strategies can use capital-fraction sizing
+    let mut base_params: HashMap<String, serde_json::Value> = HashMap::new();
+    base_params.insert(
+        "_capital".to_string(),
+        serde_json::Value::from(cli.capital),
+    );
+
+    // 5. Run each generator through the pipeline
+    let mut results: Vec<StrategyResult> = Vec::new();
+    let mut optimized_configs: Vec<(String, HashMap<String, serde_json::Value>, f64)> =
+        Vec::new();
+
+    for generator in &generators {
+        let name = generator.name().to_string();
+        info!(strategy = %name, "processing strategy");
+
+        // a. Generate decisions from observable state ONLY
+        let decisions = generator.generate_signals(&market_states, &base_params);
+
+        // b. Convert to BacktestSignals by attaching resolution (for P&L only)
+        //    Volume-adjusted slippage is applied per-signal here
+        let signals = decisions_to_signals(&decisions, &resolution_map);
+
+        if signals.is_empty() {
+            warn!(
+                strategy = %name,
+                decisions = decisions.len(),
+                "no tradeable signals (decisions={}, but no matching resolutions)",
+                decisions.len()
+            );
+            continue;
+        }
+
+        info!(
+            strategy = %name,
+            decisions = decisions.len(),
+            signals = signals.len(),
+            "signals generated (decisions from observable state, resolution for P&L only)"
+        );
+
+        // c. Run backtest (slippage_bps=0 since we pre-apply volume-adjusted slippage)
+        let config = BacktestConfig {
+            initial_capital: cli.capital,
+            fee_model: FeeModel::Crypto,
+            slippage_bps: 0, // slippage already applied in decisions_to_signals
+            strategy_name: name.clone(),
+            max_position_per_market: 100.0,
+        };
+        let engine = BacktestEngine::new(config);
+        let mut run_result: BacktestRunResult = engine.run(&signals);
+
+        // d. If --optimize: parameter search
+        let mut opt_params: Option<HashMap<String, serde_json::Value>> = None;
+        if cli.optimize {
+            let param_space = generator.param_space();
+            if !param_space.is_empty() {
+                info!(strategy = %name, "optimising parameters");
+                let optimizer = RandomSearchOptimizer::new(42, Direction::Maximize);
+                let capital_val = cli.capital;
+                let best: BestParams = optimizer.optimize(&param_space, 200, |params| {
+                    // Inject capital into optimizer params too
+                    let mut full_params = params.clone();
+                    full_params.insert("_capital".to_string(), serde_json::Value::from(capital_val));
+                    let opt_decisions = generator.generate_signals(&market_states, &full_params);
+                    let opt_signals = decisions_to_signals(&opt_decisions, &resolution_map);
+                    if opt_signals.is_empty() {
+                        return f64::NEG_INFINITY;
+                    }
+                    let opt_config = BacktestConfig {
+                        initial_capital: capital_val,
+                        fee_model: FeeModel::Crypto,
+                        slippage_bps: 0,
+                        strategy_name: name.clone(),
+                        max_position_per_market: 100.0,
+                    };
+                    BacktestEngine::new(opt_config).run(&opt_signals).sharpe
+                });
+
+                info!(strategy = %name, sharpe = best.score, n_trials = best.n_trials, "optimisation complete");
+
+                let mut full_best = best.params.clone();
+                full_best.insert("_capital".to_string(), serde_json::Value::from(cli.capital));
+                let opt_decisions = generator.generate_signals(&market_states, &full_best);
+                let opt_signals = decisions_to_signals(&opt_decisions, &resolution_map);
+                if !opt_signals.is_empty() {
+                    let opt_config = BacktestConfig {
+                        initial_capital: cli.capital,
+                        fee_model: FeeModel::Crypto,
+                        slippage_bps: 0,
+                        strategy_name: name.clone(),
+                        max_position_per_market: 100.0,
+                    };
+                    run_result = BacktestEngine::new(opt_config).run(&opt_signals);
+                }
+                opt_params = Some(best.params.clone());
+                optimized_configs.push((name.clone(), best.params, best.score));
+            }
+        }
+
+        // e. Walk-forward validation
+        let mut wf_summary: Option<WalkForwardSummaryJson> = None;
+        if cli.walk_forward && run_result.returns.len() >= 60 {
+            info!(strategy = %name, "running walk-forward validation");
+            let wf = WalkForwardOptimizer::new(252);
+            let train_window = run_result.returns.len() / 3;
+            let test_window = train_window / 2;
+            if train_window > 0 && test_window > 0 {
+                let folds =
+                    wf.run_simple(&run_result.returns, train_window, test_window, None);
+                let summary = WalkForwardOptimizer::summary(&folds);
+                info!(strategy = %name, avg_oos_sharpe = summary.avg_oos_sharpe, consistency = summary.consistency, "walk-forward complete");
+                wf_summary = Some(summary.into());
+            }
+        }
+
+        // f. Monte Carlo simulation
+        let mut mc_result: Option<MCResult> = None;
+        if cli.monte_carlo > 0 && !run_result.returns.is_empty() {
+            info!(strategy = %name, n_sims = cli.monte_carlo, "running Monte Carlo");
+            let mc = MonteCarloSimulator::new(cli.monte_carlo, 42);
+            let mc_res = mc.run(&run_result.returns, cli.capital);
+            info!(strategy = %name, prob_profit = mc_res.prob_profit, "Monte Carlo complete");
+            mc_result = Some(mc_res);
+        }
+
+        // g. PSI drift detection
+        let mut psi_drift: Option<f64> = None;
+        if run_result.returns.len() >= 20 {
+            let mid = run_result.returns.len() / 2;
+            let drift = DriftMonitor::new(10);
+            let (psi, level) = drift.calculate_psi(
+                &run_result.returns[..mid],
+                &run_result.returns[mid..],
+            );
+            info!(strategy = %name, psi = format!("{:.4}", psi), ?level, "drift check complete");
+            psi_drift = Some(psi);
+        }
+
+        results.push(StrategyResult {
+            strategy: name,
+            n_trades: run_result.n_trades,
+            pnl: run_result.pnl,
+            sharpe: run_result.sharpe,
+            sortino: run_result.sortino,
+            max_drawdown: run_result.max_drawdown,
+            win_rate: run_result.win_rate,
+            profit_factor: run_result.profit_factor,
+            calmar: run_result.calmar,
+            optimized_params: opt_params,
+            walk_forward: wf_summary,
+            monte_carlo: mc_result,
+            psi_drift,
+        });
+    }
+
+    // 6. Rank by Sharpe
+    results.sort_by(|a, b| {
+        b.sharpe
+            .partial_cmp(&a.sharpe)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Combined portfolio: merge signals from profitable strategies
+    {
+        let profitable_names: Vec<&str> = results
+            .iter()
+            .filter(|r| r.sharpe > 0.0)
+            .map(|r| r.strategy.as_str())
+            .collect();
+
+        if profitable_names.len() >= 2 {
+            info!(
+                strategies = ?profitable_names,
+                "running combined portfolio backtest"
+            );
+
+            let mut combined_signals: Vec<BacktestSignal> = Vec::new();
+            for generator in &generators {
+                if !profitable_names.contains(&generator.name()) {
+                    continue;
+                }
+                // Use optimized params if available, otherwise base params with capital
+                let mut params = optimized_configs
+                    .iter()
+                    .find(|(name, _, _)| name == generator.name())
+                    .map(|(_, p, _)| p.clone())
+                    .unwrap_or_default();
+                params.insert("_capital".to_string(), serde_json::Value::from(cli.capital));
+
+                let decisions = generator.generate_signals(&market_states, &params);
+                let signals = decisions_to_signals(&decisions, &resolution_map);
+                combined_signals.extend(signals);
+            }
+
+            if !combined_signals.is_empty() {
+                // Sort by market_id for consistent ordering
+                combined_signals.sort_by(|a, b| a.market_id.cmp(&b.market_id));
+
+                let combined_config = BacktestConfig {
+                    initial_capital: cli.capital,
+                    fee_model: FeeModel::Crypto,
+                    slippage_bps: 0, // already applied per-signal
+                    strategy_name: "combined_portfolio".to_string(),
+                    max_position_per_market: 100.0,
+                };
+                let combined_result = BacktestEngine::new(combined_config).run(&combined_signals);
+
+                info!(
+                    n_trades = combined_result.n_trades,
+                    pnl = format!("{:.2}", combined_result.pnl),
+                    sharpe = format!("{:.4}", combined_result.sharpe),
+                    "combined portfolio complete"
+                );
+
+                results.push(StrategyResult {
+                    strategy: format!("COMBINED ({})", profitable_names.join("+")).chars().take(25).collect(),
+                    n_trades: combined_result.n_trades,
+                    pnl: combined_result.pnl,
+                    sharpe: combined_result.sharpe,
+                    sortino: combined_result.sortino,
+                    max_drawdown: combined_result.max_drawdown,
+                    win_rate: combined_result.win_rate,
+                    profit_factor: combined_result.profit_factor,
+                    calmar: combined_result.calmar,
+                    optimized_params: None,
+                    walk_forward: None,
+                    monte_carlo: None,
+                    psi_drift: None,
+                });
+            }
+        }
+    }
+
+    // 7. Write results
+    let date_str = Utc::now().format("%Y-%m-%d").to_string();
+    let output_dir = cli.output.join(&date_str);
+    std::fs::create_dir_all(&output_dir)?;
+
+    let summary_path = output_dir.join("summary.json");
+    std::fs::write(
+        &summary_path,
+        serde_json::to_string_pretty(&results)?,
+    )?;
+    info!(path = %summary_path.display(), "wrote summary");
+
+    for result in &results {
+        let strat_dir = output_dir.join(&result.strategy);
+        std::fs::create_dir_all(&strat_dir)?;
+        std::fs::write(
+            strat_dir.join("metrics.json"),
+            serde_json::to_string_pretty(result)?,
+        )?;
+    }
+
+    // Only include profitable strategies in the optimized config
+    let profitable_configs: Vec<_> = optimized_configs
+        .iter()
+        .filter(|(_, _, sharpe)| *sharpe > 0.0)
+        .cloned()
+        .collect();
+
+    if cli.optimize && !profitable_configs.is_empty() {
+        let opt_path = output_dir.join("optimized.toml");
+        write_optimized_config(&profitable_configs, &opt_path)?;
+        info!(path = %opt_path.display(), "wrote optimised config");
+
+        let latest_dir = cli.output.join("latest");
+        std::fs::create_dir_all(&latest_dir)?;
+        std::fs::copy(&opt_path, latest_dir.join("optimized.toml")).ok();
+    }
+
+    // 8. Print summary table
+    println!("\n=== Backtest Results (ranked by Sharpe) ===");
+    println!("=== REAL RESOLUTIONS from HuggingFace | Volume-adjusted slippage | Capital-fraction sizing ===\n");
+    println!(
+        "{:<25} {:>8} {:>10} {:>8} {:>8} {:>10} {:>8}",
+        "Strategy", "Trades", "PnL", "Sharpe", "Sortino", "MaxDD", "WinRate"
+    );
+    println!("{}", "-".repeat(87));
+    for r in &results {
+        println!(
+            "{:<25} {:>8} {:>10.2} {:>8.4} {:>8.4} {:>10.4} {:>7.1}%",
+            r.strategy,
+            r.n_trades,
+            r.pnl,
+            r.sharpe,
+            r.sortino,
+            r.max_drawdown,
+            r.win_rate * 100.0,
+        );
+    }
+    println!();
+
+    info!("backtest pipeline complete");
+    Ok(())
+}

@@ -1,4 +1,4 @@
-.PHONY: setup build test test-integration test-all lint fmt fmt-check check docker-up docker-down docker-logs paper live backtest prepare-data download-data collect clean help
+.PHONY: setup build test test-integration test-all lint fmt fmt-check check docker-up docker-down docker-logs paper live backtest prepare-data download-data collect backtest-full backtest-quick backtest-strategy paper-optimized clean help
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -58,6 +58,21 @@ download-data: ## Download pre-built historical datasets
 
 collect: ## Run market data collector (VPN required for UK)
 	cargo test -p polybot-data -- collector --nocapture
+
+backtest-full: ## Run full backtest with HF data, optimization + validation
+	cargo run --release --bin run-backtest -- --strategy all --optimize --walk-forward --monte-carlo 1000 --hf-markets data/hf_polymarket/markets.parquet --temporal-split
+
+backtest-quick: ## Run quick backtest with HF data (no optimization)
+	cargo run --release --bin run-backtest -- --strategy all --hf-markets data/hf_polymarket/markets.parquet
+
+backtest-strategy: ## Run single strategy backtest (STRATEGY=name)
+	cargo run --release --bin run-backtest -- --strategy $(STRATEGY) --optimize --hf-markets data/hf_polymarket/markets.parquet
+
+backtest-legacy: ## Run backtest with legacy warproxxx data
+	cargo run --release --bin run-backtest -- --strategy all --legacy-trades data/backtest/trades.parquet --optimize
+
+paper-optimized: ## Paper trade with optimized config
+	cargo run --release --bin polybot -- --config data/backtest/results/latest/optimized.toml
 
 clean: ## Clean build artifacts
 	cargo clean

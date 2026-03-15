@@ -37,7 +37,7 @@ scripts/                 # Data collection, backtesting, backup utilities
 - Run `cargo test --workspace` before committing
 - Rust: clippy for linting, tracing for logging
 - Use `rust_decimal::Decimal` for prices (never f64)
-- Fee formula: `fee = quantity * 0.25 * p * (1 - p)^2`
+- Fee formula (crypto): `fee = quantity * 0.25 * (p * (1 - p))^2` — max 1.56% at p=0.50
 - Collect ALL market data — never subset or filter unless specifically asked
 - Keep all documentation (CLAUDE.md, README.md, CONTRIBUTING.md, docs/) updated when making structural changes
 
@@ -65,10 +65,17 @@ cargo test --workspace && cargo clippy --workspace
 ## Data Pipeline
 Three-tier system for comprehensive market data:
 
-**Tier 1 — Pre-built datasets** (backtesting, minutes to set up):
-- `data/poly_data/` — warproxxx/poly_data on-chain trades (git clone + snapshot download)
-- `data/pmxt/` — pmxt.dev hourly orderbook snapshots
-- `data/kaggle/` — Kaggle datasets (manual download)
+**PRIMARY — HuggingFace SII-WANGZJ/Polymarket_data** (backtesting, real resolutions):
+- `data/hf_polymarket/markets.parquet` — 85MB, 538K markets with REAL resolution data
+- `data/hf_polymarket/quant.parquet` — 29GB, 418M YES-normalized trades
+- `data/hf_polymarket/trades.parquet` — 29GB, 418M raw trades (YES/NO distinct)
+- `data/hf_polymarket/users.parquet` — 29GB, wallet-level data for smart money analysis
+- All backtesting uses HF data by default. No synthetic/hash-based resolutions.
+
+**LEGACY — warproxxx/poly_data** (backward compatibility only):
+- `data/poly_data/` — warproxxx/poly_data on-chain trades
+- `data/backtest/trades.parquet` — processed legacy trades
+- Use `--legacy-trades` flag to use this data
 
 **Tier 2 — Smart REST collector** (daily refresh, streaming writes):
 - `crates/polybot-data/` — Bulk collector with streaming batch Parquet writes
