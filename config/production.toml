@@ -3,18 +3,18 @@
 
 [trading]
 mode = "live"
-max_exposure_usd = 1000
-max_positions = 25
-max_position_pct = 8.0
+max_exposure_usd = 2000
+max_positions = 30
+max_position_pct = 12.0
 
 [risk]
-circuit_breaker_consecutive_losses = 3
-circuit_breaker_daily_loss_pct = 10.0
-circuit_breaker_weekly_loss_pct = 20.0
+circuit_breaker_consecutive_losses = 5
+circuit_breaker_daily_loss_pct = 15.0
+circuit_breaker_weekly_loss_pct = 25.0
 half_kelly_window = 200
-inventory_limit_pct = 25.0
-inventory_warn_pct = 20.0
-inventory_force_reduce_pct = 35.0
+inventory_limit_pct = 35.0
+inventory_warn_pct = 25.0
+inventory_force_reduce_pct = 45.0
 
 [strategies.market_maker]
 enabled = true
@@ -44,16 +44,22 @@ enabled = true
 min_profit_bps = 15
 
 [strategies.cross_platform]
-enabled = false
+enabled = false  # Enable when Kalshi data is loaded
 
 [strategies.negrisk_arb]
-enabled = false
+enabled = true
+min_edge_bps = 30
 
 [strategies.longshot_bias]
-enabled = false
+enabled = true
+min_bias_bps = 75
+min_volume = 3000.0
 
 [strategies.oracle_window]
-enabled = false
+enabled = true
+window_hours = 4.0
 
 [strategies.smart_money]
-enabled = false
+enabled = true
+min_trade_size = 30
+consensus_threshold = 0.55

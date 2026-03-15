@@ -1,8 +1,8 @@
 [trading]
 mode = "paper"
-max_exposure_usd = 100
-max_positions = 15
-max_position_pct = 5.0
+max_exposure_usd = 500
+max_positions = 20
+max_position_pct = 10.0
 
 # ---------------------------------------------------------------------------
 # Fee configuration — per-market-category fee models
@@ -26,13 +26,13 @@ prometheus_port = 9090
 health_check_port = 8080
 
 [risk]
-circuit_breaker_consecutive_losses = 3
-circuit_breaker_daily_loss_pct = 15.0
-circuit_breaker_weekly_loss_pct = 25.0
+circuit_breaker_consecutive_losses = 5
+circuit_breaker_daily_loss_pct = 20.0
+circuit_breaker_weekly_loss_pct = 35.0
 half_kelly_window = 100
-inventory_limit_pct = 30.0
-inventory_warn_pct = 25.0
-inventory_force_reduce_pct = 40.0
+inventory_limit_pct = 40.0
+inventory_warn_pct = 30.0
+inventory_force_reduce_pct = 50.0
 
 [strategies.market_maker]
 enabled = true

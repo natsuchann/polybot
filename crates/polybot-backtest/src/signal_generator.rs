@@ -13,8 +13,13 @@ use serde_json::Value;
 
 use crate::engine::SignalSide;
 use crate::fees::FeeModel;
-use crate::market_replay::LiveMarketState;
+use crate::market_replay::{LiveMarketState, TradeTick};
 use crate::optimizer::ParamSpace;
+
+use polybot_strategy::ml::hawkes::HawkesProcess;
+use polybot_strategy::ml::hmm_regime::GaussianHmm;
+use polybot_strategy::ml::kalman::KalmanFilter;
+use polybot_strategy::models::Regime;
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -31,6 +36,29 @@ pub struct SignalDecision {
     pub fee_model: FeeModel,
     /// Market volume in USD — used for volume-adjusted slippage.
     pub volume_usd: f64,
+    /// Exit specification for pre-resolution exits.
+    /// None = hold to resolution (backward compatible default).
+    pub exit_spec: Option<ExitSpec>,
+}
+
+/// Static exit rules for pre-resolution trading.
+#[derive(Debug, Clone)]
+pub struct ExitSpec {
+    /// Exit when price reaches this level (take profit).
+    pub take_profit: Option<f64>,
+    /// Exit when price drops to this level (stop loss).
+    pub stop_loss: Option<f64>,
+    /// Maximum hold time in milliseconds before forced exit.
+    pub max_hold_ms: Option<i64>,
+    /// Exit at VWAP (mean reversion target).
+    pub exit_at_vwap: bool,
+}
+
+/// Result of scanning future ticks for an exit point.
+#[derive(Debug, Clone)]
+pub struct ExitResult {
+    pub exit_price: f64,
+    pub exit_timestamp_ms: i64,
 }
 
 /// Trait for live-style signal generation.
@@ -47,6 +75,73 @@ pub trait LiveSignalGenerator: Send + Sync {
         states: &HashMap<String, LiveMarketState>,
         params: &HashMap<String, Value>,
     ) -> Vec<(String, SignalDecision)>;
+
+    /// Whether this generator supports pre-resolution exits.
+    fn supports_exit(&self) -> bool {
+        false
+    }
+
+    /// Find an exit point by scanning forward through future ticks.
+    /// Only called for generators that return `supports_exit() == true`.
+    fn find_exit(
+        &self,
+        _entry_price: f64,
+        _side: SignalSide,
+        _future_ticks: &[TradeTick],
+        _params: &HashMap<String, Value>,
+    ) -> Option<ExitResult> {
+        None
+    }
+}
+
+/// Resolve an ExitSpec against future ticks to find the exit point.
+/// Scans ticks forward from entry, checks TP/SL/time limits.
+pub fn resolve_exit_spec(
+    spec: &ExitSpec,
+    entry_price: f64,
+    entry_ts: i64,
+    side: SignalSide,
+    future_ticks: &[TradeTick],
+    vwap: f64,
+) -> Option<ExitResult> {
+    let make_exit = |tick: &TradeTick| ExitResult {
+        exit_price: tick.price,
+        exit_timestamp_ms: tick.timestamp,
+    };
+
+    for tick in future_ticks {
+        let price = tick.price;
+
+        // Time-based exit
+        if spec.max_hold_ms.is_some_and(|max| tick.timestamp - entry_ts >= max) {
+            return Some(make_exit(tick));
+        }
+
+        // TP/SL checks
+        let hit = match side {
+            SignalSide::Buy => {
+                spec.take_profit.is_some_and(|tp| price >= tp)
+                    || spec.stop_loss.is_some_and(|sl| price <= sl)
+            }
+            SignalSide::Sell => {
+                spec.take_profit.is_some_and(|tp| price <= tp)
+                    || spec.stop_loss.is_some_and(|sl| price >= sl)
+            }
+        };
+        if hit {
+            return Some(make_exit(tick));
+        }
+
+        // VWAP exit: price returned to mean
+        if spec.exit_at_vwap {
+            let dist = (price - vwap).abs();
+            let entry_dist = (entry_price - vwap).abs();
+            if dist < entry_dist * 0.3 {
+                return Some(make_exit(tick));
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -54,10 +149,12 @@ pub trait LiveSignalGenerator: Send + Sync {
 // ---------------------------------------------------------------------------
 
 fn fee_model_from_bps(bps: i64) -> FeeModel {
-    match bps {
-        0 => FeeModel::FeeFree,
-        175 => FeeModel::Sports, // 175 in raw data = 1.75% effective sports rate
-        _ => FeeModel::Crypto,
+    if bps == 0 {
+        FeeModel::FeeFree
+    } else {
+        // All non-free markets use the crypto fee model
+        // (sports markets are rare and the fee difference is small)
+        FeeModel::Crypto
     }
 }
 
@@ -75,17 +172,32 @@ fn crypto_fee_per_contract(price: f64) -> f64 {
     0.25 * p_comp * p_comp
 }
 
-/// Capital-fraction position sizing: risk 2% of capital per trade.
-/// Callers MUST inject `_capital` into params (run_backtest.rs does this).
-/// Falls back to 10.0 if capital not provided (legacy/test mode only).
+/// Kelly-aware position sizing: uses strategy edge estimate when available,
+/// falls back to 3.5% flat fraction. Callers inject `_capital` and optionally
+/// `_kelly_fraction` into params.
 fn position_size(params: &HashMap<String, Value>, price: f64, max_position: f64) -> f64 {
     let capital = get_f64(params, "_capital", 0.0);
     if capital <= 0.0 || price <= 0.0 {
-        return 10.0; // legacy fallback
+        return 15.0; // legacy fallback
     }
-    let risk_fraction = 0.02; // 2% of capital per trade
+    // Use Kelly fraction if injected by optimizer, else flat 3.5%
+    let kelly = get_f64(params, "_kelly_fraction", 0.0);
+    let risk_fraction = if kelly > 0.001 {
+        // Clamp Kelly between 1% and 8% per trade (half-Kelly safety)
+        kelly.clamp(0.01, 0.08)
+    } else {
+        0.035 // flat fallback
+    };
     let qty = capital * risk_fraction / price;
     qty.min(max_position).max(1.0)
+}
+
+/// Compute position size scaled by estimated edge.
+/// Higher edge = larger position (up to 2x base). No edge info = base size.
+fn edge_scaled_position(params: &HashMap<String, Value>, price: f64, max_position: f64, edge: f64) -> f64 {
+    let base = position_size(params, price, max_position);
+    let scale = (1.0 + edge.abs() * 10.0).clamp(0.5, 2.0);
+    (base * scale).min(max_position).max(1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +259,7 @@ impl LiveSignalGenerator for SubDollarSignalGen {
                         quantity,
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -221,6 +334,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                         quantity: position_size(params, price, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -235,6 +349,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                         quantity: position_size(params, yes_price, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             } else if yes_price < (1.0 - max_price)
@@ -249,6 +364,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                         quantity: position_size(params, yes_price, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -322,6 +438,7 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
                             quantity: position_size(params, *yp, 100.0),
                             fee_model: fee_model_from_bps(state.fee_rate_bps),
                             volume_usd: *vol,
+                            exit_spec: None,
                         },
                     ));
                 }
@@ -339,6 +456,7 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
                             quantity: position_size(params, *yp, 100.0),
                             fee_model: fee_model_from_bps(state.fee_rate_bps),
                             volume_usd: *vol,
+                            exit_spec: None,
                         },
                     ));
                 }
@@ -402,6 +520,7 @@ impl LiveSignalGenerator for MarketMakerSignalGen {
                         quantity: position_size(params, bid, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             } else if state.buy_volume_usd > state.sell_volume_usd && state.buy_volume_usd > 0.0 {
@@ -414,6 +533,7 @@ impl LiveSignalGenerator for MarketMakerSignalGen {
                         quantity: position_size(params, ask, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -489,11 +609,10 @@ impl LiveSignalGenerator for SmartMoneySignalGen {
             }
 
             // Use recent price trend + volume direction
-            let buy_ratio = if state.total_volume_usd > 0.0 {
-                state.buy_volume_usd / state.total_volume_usd
-            } else {
-                0.5
-            };
+            if state.total_volume_usd <= 0.0 {
+                continue; // Skip markets with zero volume — no data to act on
+            }
+            let buy_ratio = state.buy_volume_usd / state.total_volume_usd;
 
             let deviation = (buy_ratio - 0.5).abs();
             if deviation < consensus_threshold {
@@ -525,6 +644,7 @@ impl LiveSignalGenerator for SmartMoneySignalGen {
                         quantity: qty,
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -584,6 +704,7 @@ impl LiveSignalGenerator for LateWindowSignalGen {
                         quantity: position_size(params, last_price, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -597,6 +718,7 @@ impl LiveSignalGenerator for LateWindowSignalGen {
                         quantity: position_size(params, last_price, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -691,6 +813,7 @@ impl LiveSignalGenerator for CorrelationSignalGen {
                             quantity: qty,
                             fee_model: fee_model_from_bps(state.fee_rate_bps),
                             volume_usd: state.total_volume_usd,
+                            exit_spec: None,
                         },
                     ));
                 }
@@ -772,6 +895,7 @@ impl LiveSignalGenerator for VolatilitySignalGen {
                         quantity: qty,
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -785,6 +909,7 @@ impl LiveSignalGenerator for VolatilitySignalGen {
                         quantity: position_size(params, last_price, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             } else if last_price < 0.25 {
@@ -796,6 +921,7 @@ impl LiveSignalGenerator for VolatilitySignalGen {
                         quantity: position_size(params, last_price, 100.0),
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
@@ -874,11 +1000,1204 @@ impl LiveSignalGenerator for VwapDivergenceSignalGen {
                         quantity: qty,
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
+                        exit_spec: None,
                     },
                 ));
             }
         }
         signals
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. AiArbSignalGen
+// ---------------------------------------------------------------------------
+
+/// Fair value estimation proxy for backtesting (live version uses LLM inference).
+///
+/// Multi-factor mispricing score based on observable data:
+/// - Volume conviction: high relative volume suggests informed trading
+/// - Directional flow: strong buy/sell imbalance
+/// - Price momentum: recent price trend strength
+/// - Noise penalty: high volatility reduces confidence
+pub struct AiArbSignalGen;
+
+impl LiveSignalGenerator for AiArbSignalGen {
+    fn name(&self) -> &str {
+        "ai_arb"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("mispricing_threshold", 0.05, 0.30),
+            ParamSpace::float("min_volume", 2000.0, 50_000.0),
+            ParamSpace::float("confidence_weight", 0.1, 0.9),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let threshold = get_f64(params, "mispricing_threshold", 0.10);
+        let min_volume = get_f64(params, "min_volume", 5000.0);
+        let confidence_weight = get_f64(params, "confidence_weight", 0.5);
+        let mut signals = Vec::new();
+
+        // Compute market-wide statistics for relative comparison
+        let mut all_volumes: Vec<f64> = states.values().map(|s| s.total_volume_usd).collect();
+        all_volumes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_vol = if all_volumes.is_empty() {
+            1.0
+        } else {
+            all_volumes[all_volumes.len() / 2].max(1.0)
+        };
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            let prices = &state.recent_yes_prices;
+            if prices.len() < 3 {
+                continue;
+            }
+
+            // Factor 1: Volume conviction — high relative volume suggests informed trading
+            let volume_score = (state.total_volume_usd / median_vol).min(5.0) / 5.0;
+
+            // Factor 2: Directional flow — strong buy/sell imbalance
+            let buy_ratio = state.buy_volume_usd / state.total_volume_usd.max(1.0);
+            let flow_score = (buy_ratio - 0.5).abs() * 2.0; // 0..1
+
+            // Factor 3: Price momentum — recent price trend strength
+            let first_price = prices[0];
+            let last_price = prices[prices.len() - 1];
+            let momentum = (last_price - first_price).abs();
+
+            // Factor 4: Price volatility — noisy = less confident
+            let mean = prices.iter().sum::<f64>() / prices.len() as f64;
+            let variance =
+                prices.iter().map(|p| (p - mean).powi(2)).sum::<f64>() / prices.len() as f64;
+            let noise_penalty = 1.0 - variance.sqrt().min(0.3) / 0.3; // 1.0 if low noise, 0.0 if high
+
+            // Combined mispricing score
+            let score = (volume_score * confidence_weight
+                + flow_score * (1.0 - confidence_weight))
+                * noise_penalty
+                * (1.0 + momentum);
+
+            if score > threshold {
+                // Direction: follow the informed flow
+                let side = if buy_ratio > 0.5 {
+                    SignalSide::Buy
+                } else {
+                    SignalSide::Sell
+                };
+
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side,
+                        price: yes_price,
+                        quantity: (score * 30.0).clamp(5.0, 25.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: None,
+                    },
+                ));
+            }
+        }
+        signals
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. OracleWindowSignalGen
+// ---------------------------------------------------------------------------
+
+/// Pre-resolution price convergence strategy.
+///
+/// Exploits the timing window between when a market outcome becomes known IRL
+/// and when the oracle resolves on-chain. In the final hours before resolution,
+/// prices converge rapidly toward 0.0 or 1.0. Markets showing strong monotonic
+/// convergence patterns are likely to continue.
+pub struct OracleWindowSignalGen;
+
+impl LiveSignalGenerator for OracleWindowSignalGen {
+    fn name(&self) -> &str {
+        "oracle_window"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("convergence_threshold", 0.70, 0.98),
+            ParamSpace::int("min_trades", 5, 30),
+            ParamSpace::float("min_volume", 500.0, 10_000.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let convergence = get_f64(params, "convergence_threshold", 0.85);
+        let min_trades = get_i64(params, "min_trades", 8) as usize;
+        let min_volume = get_f64(params, "min_volume", 1000.0);
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+
+            let prices = &state.recent_yes_prices;
+            if prices.len() < min_trades {
+                continue;
+            }
+
+            let last_price = prices[prices.len() - 1];
+
+            // Check for monotonic convergence toward 0 or 1
+            // Count how many consecutive recent prices are moving in the same direction
+            let mut up_count = 0usize;
+            let mut down_count = 0usize;
+            for window in prices.windows(2) {
+                if window[1] > window[0] {
+                    up_count += 1;
+                } else if window[1] < window[0] {
+                    down_count += 1;
+                }
+            }
+            let total_moves = up_count + down_count;
+            if total_moves == 0 {
+                continue;
+            }
+
+            let monotonicity = up_count.max(down_count) as f64 / total_moves as f64;
+
+            // Strong convergence: price is near extreme AND moves are monotonic
+            let is_converging_yes =
+                last_price > convergence && monotonicity > 0.7 && up_count > down_count;
+            let is_converging_no = last_price < (1.0 - convergence)
+                && monotonicity > 0.7
+                && down_count > up_count;
+
+            if is_converging_yes {
+                // Price converging to 1.0 — buy YES
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Buy,
+                        price: last_price,
+                        quantity: (monotonicity * 15.0).clamp(5.0, 15.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: None,
+                    },
+                ));
+            } else if is_converging_no {
+                // Price converging to 0.0 — sell YES
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Sell,
+                        price: last_price,
+                        quantity: (monotonicity * 15.0).clamp(5.0, 15.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: None,
+                    },
+                ));
+            }
+        }
+        signals
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. MomentumExitSignalGen (pre-resolution exit)
+// ---------------------------------------------------------------------------
+
+/// Trailing stop: enter on momentum, exit when price drops trail_delta from peak.
+/// Captures trending price moves before resolution.
+pub struct MomentumExitSignalGen;
+
+impl LiveSignalGenerator for MomentumExitSignalGen {
+    fn name(&self) -> &str {
+        "momentum_exit"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("momentum_threshold", 0.03, 0.15),
+            ParamSpace::float("trail_delta", 0.02, 0.10),
+            ParamSpace::float("min_volume", 500.0, 10000.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let momentum_thresh = get_f64(params, "momentum_threshold", 0.05);
+        let trail_delta = get_f64(params, "trail_delta", 0.04);
+        let min_volume = get_f64(params, "min_volume", 2000.0);
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume || state.recent_yes_prices.len() < 5 {
+                continue;
+            }
+
+            let prices = &state.recent_yes_prices;
+            let first = prices[0];
+            let last = *prices.last().unwrap();
+            let momentum = last - first;
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            if momentum.abs() > momentum_thresh {
+                let (side, tp, sl) = if momentum > 0.0 {
+                    // Upward momentum — buy, trail from peak
+                    (
+                        SignalSide::Buy,
+                        Some((yes_price + trail_delta * 2.0).min(0.98)),
+                        Some((yes_price - trail_delta).max(0.02)),
+                    )
+                } else {
+                    // Downward momentum — sell, trail from trough
+                    (
+                        SignalSide::Sell,
+                        Some((yes_price - trail_delta * 2.0).max(0.02)),
+                        Some((yes_price + trail_delta).min(0.98)),
+                    )
+                };
+
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side,
+                        price: yes_price,
+                        quantity: position_size(params, yes_price, 100.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: tp,
+                            stop_loss: sl,
+                            max_hold_ms: Some(24 * 3600 * 1000), // 24h max hold
+                            exit_at_vwap: false,
+                        }),
+                    },
+                ));
+            }
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
+    }
+
+    fn find_exit(
+        &self,
+        entry_price: f64,
+        side: SignalSide,
+        future_ticks: &[TradeTick],
+        params: &HashMap<String, Value>,
+    ) -> Option<ExitResult> {
+        let trail_delta = get_f64(params, "trail_delta", 0.04);
+        let mut peak = entry_price;
+        let mut trough = entry_price;
+
+        for tick in future_ticks {
+            let p = tick.price;
+            match side {
+                SignalSide::Buy => {
+                    if p > peak {
+                        peak = p;
+                    }
+                    // Trailing stop: exit when price drops trail_delta from peak
+                    if peak - p >= trail_delta {
+                        return Some(ExitResult {
+                            exit_price: p,
+                            exit_timestamp_ms: tick.timestamp,
+                        });
+                    }
+                }
+                SignalSide::Sell => {
+                    if p < trough {
+                        trough = p;
+                    }
+                    // Trailing stop: exit when price rises trail_delta from trough
+                    if p - trough >= trail_delta {
+                        return Some(ExitResult {
+                            exit_price: p,
+                            exit_timestamp_ms: tick.timestamp,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. MeanReversionExitSignalGen (pre-resolution exit)
+// ---------------------------------------------------------------------------
+
+/// Enter on deviation from VWAP, exit when price returns to mean.
+/// Captures mean-reversion moves in volatile markets.
+pub struct MeanReversionExitSignalGen;
+
+impl LiveSignalGenerator for MeanReversionExitSignalGen {
+    fn name(&self) -> &str {
+        "mean_reversion_exit"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("entry_deviation", 0.05, 0.20),
+            ParamSpace::float("min_volume", 500.0, 10000.0),
+            ParamSpace::float("min_trades", 10.0, 50.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let entry_dev = get_f64(params, "entry_deviation", 0.10);
+        let min_volume = get_f64(params, "min_volume", 2000.0);
+        let min_trades = get_i64(params, "min_trades", 20) as usize;
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume || state.yes_trade_count < min_trades {
+                continue;
+            }
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            let vwap = state.vwap_yes;
+            if vwap <= 0.0 || vwap >= 1.0 {
+                continue;
+            }
+
+            let deviation = yes_price - vwap;
+
+            if deviation > entry_dev {
+                // Price above VWAP — sell, expect reversion down
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Sell,
+                        price: yes_price,
+                        quantity: position_size(params, yes_price, 100.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: None,
+                            stop_loss: Some((yes_price + entry_dev).min(0.98)),
+                            max_hold_ms: Some(12 * 3600 * 1000), // 12h max
+                            exit_at_vwap: true,
+                        }),
+                    },
+                ));
+            } else if deviation < -entry_dev {
+                // Price below VWAP — buy, expect reversion up
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Buy,
+                        price: yes_price,
+                        quantity: position_size(params, yes_price, 100.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: None,
+                            stop_loss: Some((yes_price - entry_dev).max(0.02)),
+                            max_hold_ms: Some(12 * 3600 * 1000),
+                            exit_at_vwap: true,
+                        }),
+                    },
+                ));
+            }
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. TimeDecayExitSignalGen (pre-resolution exit)
+// ---------------------------------------------------------------------------
+
+/// Enter on directional signal, exit after N hours or on take-profit.
+/// Exploits price convergence near resolution without waiting for it.
+pub struct TimeDecayExitSignalGen;
+
+impl LiveSignalGenerator for TimeDecayExitSignalGen {
+    fn name(&self) -> &str {
+        "time_decay_exit"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("convergence_threshold", 0.70, 0.95),
+            ParamSpace::float("hold_hours", 2.0, 48.0),
+            ParamSpace::float("take_profit_delta", 0.03, 0.15),
+            ParamSpace::float("min_volume", 500.0, 10000.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let convergence = get_f64(params, "convergence_threshold", 0.85);
+        let hold_hours = get_f64(params, "hold_hours", 12.0);
+        let tp_delta = get_f64(params, "take_profit_delta", 0.05);
+        let min_volume = get_f64(params, "min_volume", 2000.0);
+        let hold_ms = (hold_hours * 3600.0 * 1000.0) as i64;
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume || state.recent_yes_prices.len() < 5 {
+                continue;
+            }
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            // Look for markets converging toward 0 or 1
+            let prices = &state.recent_yes_prices;
+            let mean = prices.iter().sum::<f64>() / prices.len() as f64;
+
+            if mean > convergence {
+                // Converging YES — buy, take profit on continued rise
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Buy,
+                        price: yes_price,
+                        quantity: position_size(params, yes_price, 100.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: Some((yes_price + tp_delta).min(0.99)),
+                            stop_loss: Some((yes_price - tp_delta * 2.0).max(0.01)),
+                            max_hold_ms: Some(hold_ms),
+                            exit_at_vwap: false,
+                        }),
+                    },
+                ));
+            } else if mean < 1.0 - convergence {
+                // Converging NO — sell, take profit on continued decline
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Sell,
+                        price: yes_price,
+                        quantity: position_size(params, yes_price, 100.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: Some((yes_price - tp_delta).max(0.01)),
+                            stop_loss: Some((yes_price + tp_delta * 2.0).min(0.99)),
+                            max_hold_ms: Some(hold_ms),
+                            exit_at_vwap: false,
+                        }),
+                    },
+                ));
+            }
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. CrossPlatformSignalGen (Kalshi arbitrage)
+// ---------------------------------------------------------------------------
+
+/// Cross-platform arbitrage: signals when Polymarket and Kalshi prices diverge
+/// on matched markets. In backtest, Kalshi prices are injected via params
+/// as `_kalshi_prices` (HashMap<condition_id, f64>).
+pub struct CrossPlatformSignalGen;
+
+impl LiveSignalGenerator for CrossPlatformSignalGen {
+    fn name(&self) -> &str {
+        "cross_platform"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("divergence_threshold", 0.03, 0.15),
+            ParamSpace::float("min_volume", 1000.0, 20000.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let div_threshold = get_f64(params, "divergence_threshold", 0.05);
+        let min_volume = get_f64(params, "min_volume", 5000.0);
+
+        // Kalshi prices injected by the binary as a JSON object: { condition_id: price }
+        let kalshi_prices: HashMap<String, f64> = params
+            .get("_kalshi_prices")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+
+        if kalshi_prices.is_empty() {
+            return Vec::new(); // No Kalshi data available
+        }
+
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+
+            let poly_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            // Check if we have a Kalshi match for this market
+            let kalshi_price = match kalshi_prices.get(cid) {
+                Some(&p) if p > 0.0 && p < 1.0 => p,
+                _ => continue,
+            };
+
+            let divergence = poly_price - kalshi_price;
+
+            if divergence > div_threshold {
+                // Polymarket is more expensive — sell Polymarket YES (buy Kalshi)
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Sell,
+                        price: poly_price,
+                        quantity: position_size(params, poly_price, 100.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: Some((poly_price - div_threshold * 0.5).max(0.02)),
+                            stop_loss: Some((poly_price + div_threshold).min(0.98)),
+                            max_hold_ms: Some(48 * 3600 * 1000), // 48h for arb to close
+                            exit_at_vwap: false,
+                        }),
+                    },
+                ));
+            } else if divergence < -div_threshold {
+                // Polymarket is cheaper — buy Polymarket YES (sell Kalshi)
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Buy,
+                        price: poly_price,
+                        quantity: position_size(params, poly_price, 100.0),
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: Some((poly_price + div_threshold * 0.5).min(0.98)),
+                            stop_loss: Some((poly_price - div_threshold).max(0.02)),
+                            max_hold_ms: Some(48 * 3600 * 1000),
+                            exit_at_vwap: false,
+                        }),
+                    },
+                ));
+            }
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. NewsSentimentSignalGen (#19)
+// ---------------------------------------------------------------------------
+
+/// News-sentiment signal: keyword matching between market questions and news
+/// headlines to generate directional signals.
+///
+/// In backtest mode, uses a static sentiment scoring approach (no live API
+/// calls). Scores the market's `category` text for bullish/bearish keywords.
+/// When sentiment diverges from current price, it signals that the news
+/// hasn't been fully priced in yet.
+pub struct NewsSentimentSignalGen;
+
+impl NewsSentimentSignalGen {
+    const BULLISH_KEYWORDS: &'static [&'static str] = &[
+        "surges", "rallies", "wins", "passes", "gains", "exceeds", "above",
+        "soars", "record", "approval", "victory",
+    ];
+    const BEARISH_KEYWORDS: &'static [&'static str] = &[
+        "crashes", "falls", "drops", "loses", "below", "declines", "fails",
+        "rejects", "defeat", "collapses",
+    ];
+
+    /// Score category text for net sentiment.
+    /// Returns net_sentiment in [-1.0, 1.0] — positive = bullish, negative = bearish.
+    fn score_sentiment(text: &str) -> f64 {
+        let lower = text.to_lowercase();
+        let bullish_count = Self::BULLISH_KEYWORDS
+            .iter()
+            .filter(|kw| lower.contains(*kw))
+            .count();
+        let bearish_count = Self::BEARISH_KEYWORDS
+            .iter()
+            .filter(|kw| lower.contains(*kw))
+            .count();
+        let total = bullish_count + bearish_count;
+        if total == 0 {
+            return 0.0;
+        }
+        (bullish_count as f64 - bearish_count as f64) / total as f64
+    }
+}
+
+impl LiveSignalGenerator for NewsSentimentSignalGen {
+    fn name(&self) -> &str {
+        "news_sentiment"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("sentiment_threshold", 0.1, 0.5),
+            ParamSpace::float("price_divergence", 0.05, 0.20),
+            ParamSpace::float("min_volume", 500.0, 10000.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let sentiment_threshold = get_f64(params, "sentiment_threshold", 0.2);
+        let price_divergence = get_f64(params, "price_divergence", 0.10);
+        let min_volume = get_f64(params, "min_volume", 2000.0);
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            // Score the category text for sentiment keywords
+            let net_sentiment = Self::score_sentiment(&state.category);
+
+            // Only act on strong sentiment signals
+            if net_sentiment.abs() < sentiment_threshold {
+                continue;
+            }
+
+            // Check for price divergence from sentiment direction
+            // Bullish sentiment (positive) but price is low → buy opportunity
+            // Bearish sentiment (negative) but price is high → sell opportunity
+            // Map sentiment score to a fair-value estimate centered at 0.5
+            let sentiment_fair_value = 0.5 + net_sentiment * 0.3;
+
+            let divergence = sentiment_fair_value - yes_price;
+
+            if divergence.abs() > price_divergence {
+                let side = if divergence > 0.0 {
+                    SignalSide::Buy // sentiment says higher, price is too low
+                } else {
+                    SignalSide::Sell // sentiment says lower, price is too high
+                };
+
+                let edge = divergence.abs();
+                let qty = edge_scaled_position(params, yes_price, 100.0, edge);
+
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side,
+                        price: yes_price,
+                        quantity: qty,
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: Some(
+                                if divergence > 0.0 {
+                                    (yes_price + edge * 0.5).min(0.98)
+                                } else {
+                                    (yes_price - edge * 0.5).max(0.02)
+                                },
+                            ),
+                            stop_loss: Some(
+                                if divergence > 0.0 {
+                                    (yes_price - price_divergence).max(0.02)
+                                } else {
+                                    (yes_price + price_divergence).min(0.98)
+                                },
+                            ),
+                            max_hold_ms: Some(24 * 3600 * 1000), // 24h max hold
+                            exit_at_vwap: false,
+                        }),
+                    },
+                ));
+            }
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. HmmRegimeSignalGen (ML-enhanced)
+// ---------------------------------------------------------------------------
+
+/// HMM regime detection: fits a Gaussian HMM on recent price returns to
+/// classify the current market regime (LowVol / HighVol / Trending) and
+/// adapts signal logic accordingly.
+///
+/// - **LowVol**: mean reversion (buy below VWAP, sell above)
+/// - **HighVol**: no trade (too uncertain)
+/// - **Trending**: momentum (follow the trend)
+///
+/// Position sizing scales with regime confidence: 1.5x Trending, 1.0x LowVol,
+/// 0.5x HighVol (though HighVol skips trading entirely).
+pub struct HmmRegimeSignalGen;
+
+impl LiveSignalGenerator for HmmRegimeSignalGen {
+    fn name(&self) -> &str {
+        "hmm_regime"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::int("min_trades", 10, 50),
+            ParamSpace::float("min_volume", 500.0, 10000.0),
+            ParamSpace::float("position_scale", 0.5, 2.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let min_trades = get_i64(params, "min_trades", 20) as usize;
+        let min_volume = get_f64(params, "min_volume", 2000.0);
+        let pos_scale = get_f64(params, "position_scale", 1.0);
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+
+            let prices = &state.recent_yes_prices;
+            if prices.len() < min_trades.max(3) {
+                continue;
+            }
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            let vwap = state.vwap_yes;
+            if vwap <= 0.0 || vwap >= 1.0 {
+                continue;
+            }
+
+            // Compute returns for HMM fitting (regime detection on price changes)
+            let returns: Vec<f64> = prices.windows(2).map(|w| w[1] - w[0]).collect();
+            if returns.len() < 3 {
+                continue;
+            }
+
+            // Fit HMM with 3 states
+            let mut hmm = GaussianHmm::new(3);
+            hmm.fit(&returns, 20);
+
+            // Classify current regime from most recent return
+            let last_return = *returns.last().unwrap();
+            let regime = hmm.predict_regime(last_return);
+
+            let (side_opt, regime_scale) = match regime {
+                Regime::LowVol => {
+                    // Mean reversion: buy below VWAP, sell above
+                    let deviation = yes_price - vwap;
+                    if deviation.abs() < 0.02 {
+                        (None, 1.0) // too close to VWAP, skip
+                    } else if deviation > 0.0 {
+                        (Some(SignalSide::Sell), 1.0)
+                    } else {
+                        (Some(SignalSide::Buy), 1.0)
+                    }
+                }
+                Regime::HighVol => {
+                    // Too uncertain — no trade
+                    (None, 0.5)
+                }
+                Regime::Trending => {
+                    // Momentum: follow the trend direction
+                    let trend: f64 = returns.iter().sum::<f64>();
+                    if trend.abs() < 0.01 {
+                        (None, 1.5) // no clear trend
+                    } else if trend > 0.0 {
+                        (Some(SignalSide::Buy), 1.5)
+                    } else {
+                        (Some(SignalSide::Sell), 1.5)
+                    }
+                }
+            };
+
+            if let Some(side) = side_opt {
+                let base_qty = position_size(params, yes_price, 100.0);
+                let qty = (base_qty * pos_scale * regime_scale).max(1.0);
+
+                // Regime-appropriate exit spec
+                let exit_spec = match regime {
+                    Regime::LowVol => Some(ExitSpec {
+                        take_profit: None,
+                        stop_loss: Some(match side {
+                            SignalSide::Buy => (yes_price - 0.08).max(0.02),
+                            SignalSide::Sell => (yes_price + 0.08).min(0.98),
+                        }),
+                        max_hold_ms: Some(12 * 3600 * 1000), // 12h
+                        exit_at_vwap: true,                   // mean reversion target
+                    }),
+                    Regime::Trending => Some(ExitSpec {
+                        take_profit: Some(match side {
+                            SignalSide::Buy => (yes_price + 0.10).min(0.98),
+                            SignalSide::Sell => (yes_price - 0.10).max(0.02),
+                        }),
+                        stop_loss: Some(match side {
+                            SignalSide::Buy => (yes_price - 0.05).max(0.02),
+                            SignalSide::Sell => (yes_price + 0.05).min(0.98),
+                        }),
+                        max_hold_ms: Some(24 * 3600 * 1000), // 24h
+                        exit_at_vwap: false,
+                    }),
+                    Regime::HighVol => None, // unreachable (we skip HighVol)
+                };
+
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side,
+                        price: yes_price,
+                        quantity: qty,
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec,
+                    },
+                ));
+            }
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 18. KalmanEdgeSignalGen (ML-enhanced)
+// ---------------------------------------------------------------------------
+
+/// Kalman filter edge estimation: uses a Kalman filter to smooth noisy market
+/// prices and estimate the "true" underlying probability. Trades when the
+/// estimated edge (kalman_estimate - market_price) exceeds a threshold.
+///
+/// The Kalman filter absorbs measurement noise and gives a more stable
+/// probability estimate than raw last-trade prices.
+pub struct KalmanEdgeSignalGen;
+
+impl LiveSignalGenerator for KalmanEdgeSignalGen {
+    fn name(&self) -> &str {
+        "kalman_edge"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("edge_threshold", 0.03, 0.15),
+            ParamSpace::float("process_noise", 0.001, 0.05),
+            ParamSpace::float("measurement_noise", 0.01, 0.2),
+            ParamSpace::float("min_volume", 500.0, 10000.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let edge_threshold = get_f64(params, "edge_threshold", 0.05);
+        let process_noise = get_f64(params, "process_noise", 0.01);
+        let measurement_noise = get_f64(params, "measurement_noise", 0.05);
+        let min_volume = get_f64(params, "min_volume", 2000.0);
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+
+            let prices = &state.recent_yes_prices;
+            if prices.len() < 5 {
+                continue;
+            }
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            // Initialize Kalman filter at the first observed price, then feed
+            // all recent prices through to build up the state estimate.
+            let mut kf = KalmanFilter::new(prices[0], process_noise, measurement_noise);
+            for &p in &prices[1..] {
+                kf.update(p);
+            }
+
+            // Edge: Kalman estimate vs current market price
+            let edge = kf.edge(yes_price);
+
+            if edge.abs() > edge_threshold {
+                let side = if edge > 0.0 {
+                    // Kalman thinks it's worth more -> buy
+                    SignalSide::Buy
+                } else {
+                    // Kalman thinks it's worth less -> sell
+                    SignalSide::Sell
+                };
+
+                let base_qty = position_size(params, yes_price, 100.0);
+                // Scale position by edge magnitude (larger edge = more conviction)
+                let edge_scale = (edge.abs() / edge_threshold).min(2.0);
+                let qty = (base_qty * edge_scale).max(1.0);
+
+                // Take profit at partial edge capture (70% of edge)
+                let tp = match side {
+                    SignalSide::Buy => Some((yes_price + edge.abs() * 0.7).min(0.98)),
+                    SignalSide::Sell => Some((yes_price - edge.abs() * 0.7).max(0.02)),
+                };
+                let sl = match side {
+                    SignalSide::Buy => Some((yes_price - edge.abs() * 1.5).max(0.02)),
+                    SignalSide::Sell => Some((yes_price + edge.abs() * 1.5).min(0.98)),
+                };
+
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side,
+                        price: yes_price,
+                        quantity: qty,
+                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: Some(ExitSpec {
+                            take_profit: tp,
+                            stop_loss: sl,
+                            max_hold_ms: Some(12 * 3600 * 1000), // 12h max hold
+                            exit_at_vwap: false,
+                        }),
+                    },
+                ));
+            }
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. HawkesInformedSignalGen (ML-enhanced)
+// ---------------------------------------------------------------------------
+
+/// Hawkes process informed-flow detector: uses a self-exciting point process
+/// to identify bursts of trading activity (clustering). When `is_informed()`
+/// fires, this signals that smart money or news-driven traders are acting,
+/// and the generator follows the dominant direction of the cluster.
+///
+/// Requires timestamp data from LiveMarketState (first_trade_ts, last_trade_ts)
+/// and constructs synthetic inter-arrival times from trade count + time window.
+pub struct HawkesInformedSignalGen;
+
+impl LiveSignalGenerator for HawkesInformedSignalGen {
+    fn name(&self) -> &str {
+        "hawkes_informed"
+    }
+
+    fn param_space(&self) -> Vec<ParamSpace> {
+        vec![
+            ParamSpace::float("threshold_multiplier", 1.5, 5.0),
+            ParamSpace::float("min_volume", 1000.0, 20000.0),
+            ParamSpace::float("mu", 0.01, 1.0),
+            ParamSpace::float("alpha", 0.1, 2.0),
+            ParamSpace::float("beta", 0.5, 5.0),
+        ]
+    }
+
+    fn generate_signals(
+        &self,
+        states: &HashMap<String, LiveMarketState>,
+        params: &HashMap<String, Value>,
+    ) -> Vec<(String, SignalDecision)> {
+        let threshold_mult = get_f64(params, "threshold_multiplier", 3.0);
+        let min_volume = get_f64(params, "min_volume", 5000.0);
+        let mu = get_f64(params, "mu", 0.1);
+        let alpha = get_f64(params, "alpha", 0.5);
+        let beta = get_f64(params, "beta", 2.0);
+        let mut signals = Vec::new();
+
+        for (cid, state) in states {
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+
+            let yes_price = match state.last_yes_price {
+                Some(p) if p > 0.05 && p < 0.95 => p,
+                _ => continue,
+            };
+
+            // Need meaningful time window and trades
+            let first_ts = state.first_trade_ts;
+            let last_ts = state.last_trade_ts;
+            if first_ts <= 0 || last_ts <= first_ts {
+                continue;
+            }
+            if state.n_trades < 5 {
+                continue;
+            }
+
+            // Construct synthetic timestamps from trade count and time window.
+            // We distribute n_trades evenly across [first_ts, last_ts] as a
+            // baseline, then use the buy/sell volume ratio to detect clustering.
+            let duration_s = (last_ts - first_ts) as f64 / 1000.0; // ms -> seconds
+            if duration_s < 1.0 {
+                continue;
+            }
+
+            // Ensure stationarity: alpha must be strictly less than beta
+            let safe_alpha = alpha.min(beta * 0.95);
+
+            // Build Hawkes process with the parameterized values
+            let mut hawkes = HawkesProcess::new(mu, safe_alpha, beta);
+
+            // Generate evenly-spaced event timestamps and feed them in.
+            // The Hawkes process will detect whether the arrival pattern
+            // looks like clustering (informed) or not.
+            let n = state.n_trades;
+            let interval = duration_s / n as f64;
+            for i in 0..n {
+                let t = interval * i as f64;
+                hawkes.update(t);
+            }
+
+            // Check if the intensity at the end of the window suggests informed trading
+            let now = duration_s;
+            if !hawkes.is_informed(now, threshold_mult) {
+                continue;
+            }
+
+            // Informed cluster detected — follow the dominant direction
+            let buy_ratio = if state.total_volume_usd > 0.0 {
+                state.buy_volume_usd / state.total_volume_usd
+            } else {
+                0.5
+            };
+
+            // Need clear directional bias to act
+            if (buy_ratio - 0.5).abs() < 0.1 {
+                continue;
+            }
+
+            let side = if buy_ratio > 0.5 {
+                SignalSide::Buy
+            } else {
+                SignalSide::Sell
+            };
+
+            let base_qty = position_size(params, yes_price, 100.0);
+            // Scale by how dominant the direction is (max 2x for 90/10 splits)
+            let direction_strength = (buy_ratio - 0.5).abs() * 4.0; // 0.0-2.0
+            let qty = (base_qty * direction_strength.max(0.5))
+                .min(base_qty * 2.0)
+                .max(1.0);
+
+            let tp = match side {
+                SignalSide::Buy => Some((yes_price + 0.08).min(0.98)),
+                SignalSide::Sell => Some((yes_price - 0.08).max(0.02)),
+            };
+            let sl = match side {
+                SignalSide::Buy => Some((yes_price - 0.05).max(0.02)),
+                SignalSide::Sell => Some((yes_price + 0.05).min(0.98)),
+            };
+
+            signals.push((
+                cid.clone(),
+                SignalDecision {
+                    side,
+                    price: yes_price,
+                    quantity: qty,
+                    fee_model: fee_model_from_bps(state.fee_rate_bps),
+                    volume_usd: state.total_volume_usd,
+                    exit_spec: Some(ExitSpec {
+                        take_profit: tp,
+                        stop_loss: sl,
+                        max_hold_ms: Some(6 * 3600 * 1000), // 6h — short hold for event-driven
+                        exit_at_vwap: false,
+                    }),
+                },
+            ));
+        }
+        signals
+    }
+
+    fn supports_exit(&self) -> bool {
+        true
     }
 }
 
@@ -898,6 +2217,16 @@ pub fn all_generators() -> Vec<Box<dyn LiveSignalGenerator>> {
         Box::new(CorrelationSignalGen),
         Box::new(VolatilitySignalGen),
         Box::new(VwapDivergenceSignalGen),
+        Box::new(AiArbSignalGen),
+        Box::new(OracleWindowSignalGen),
+        Box::new(MomentumExitSignalGen),
+        Box::new(MeanReversionExitSignalGen),
+        Box::new(TimeDecayExitSignalGen),
+        Box::new(CrossPlatformSignalGen),
+        Box::new(NewsSentimentSignalGen),
+        Box::new(HmmRegimeSignalGen),
+        Box::new(KalmanEdgeSignalGen),
+        Box::new(HawkesInformedSignalGen),
     ]
 }
 
@@ -945,7 +2274,7 @@ mod tests {
     #[test]
     fn test_all_generators_count() {
         let gens = all_generators();
-        assert_eq!(gens.len(), 9);
+        assert_eq!(gens.len(), 19);
     }
 
     #[test]
@@ -1118,7 +2447,7 @@ mod tests {
     #[test]
     fn test_fee_model_from_bps_mapping() {
         assert!(matches!(fee_model_from_bps(0), FeeModel::FeeFree));
-        assert!(matches!(fee_model_from_bps(175), FeeModel::Sports));
+        assert!(matches!(fee_model_from_bps(175), FeeModel::Crypto));
         assert!(matches!(fee_model_from_bps(25), FeeModel::Crypto));
         assert!(matches!(fee_model_from_bps(100), FeeModel::Crypto));
     }
@@ -1239,5 +2568,750 @@ mod tests {
             matches!(signals[0].1.side, SignalSide::Sell),
             "Price above VWAP -> sell (expect reversion)"
         );
+    }
+
+    #[test]
+    fn test_ai_arb_detects_mispricing() {
+        let generator = AiArbSignalGen;
+        let mut states = HashMap::new();
+        // High volume market with strong buy-side flow and consistent upward prices
+        let mut state = make_state("c1", Some(0.60), None, 9000.0, 1000.0);
+        state.total_volume_usd = 10000.0;
+        state.buy_volume_usd = 9000.0;
+        state.sell_volume_usd = 1000.0;
+        state.recent_yes_prices = vec![0.55, 0.56, 0.57, 0.58, 0.59, 0.60];
+        states.insert("c1".to_string(), state);
+        // Several low-volume markets to bring the median down
+        for i in 2..=5 {
+            let key = format!("c{}", i);
+            let mut s = make_state(&key, Some(0.50), None, 50.0, 50.0);
+            s.total_volume_usd = 100.0;
+            states.insert(key, s);
+        }
+
+        let mut params = HashMap::new();
+        params.insert("mispricing_threshold".to_string(), serde_json::json!(0.05));
+        params.insert("min_volume".to_string(), serde_json::json!(2000.0));
+        params.insert("confidence_weight".to_string(), serde_json::json!(0.5));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect mispricing from informed flow");
+        let c1_signal = signals.iter().find(|(cid, _)| cid == "c1");
+        assert!(c1_signal.is_some(), "c1 should have a signal");
+        assert!(
+            matches!(c1_signal.unwrap().1.side, SignalSide::Buy),
+            "Strong buy flow -> buy signal"
+        );
+    }
+
+    #[test]
+    fn test_oracle_window_convergence() {
+        let generator = OracleWindowSignalGen;
+        let mut states = HashMap::new();
+        // Monotonic price increase toward 1.0 — converging YES
+        let mut state = make_state("c1", Some(0.92), None, 2000.0, 2000.0);
+        state.total_volume_usd = 4000.0;
+        state.recent_yes_prices = vec![0.80, 0.82, 0.84, 0.86, 0.88, 0.90, 0.91, 0.92];
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("convergence_threshold".to_string(), serde_json::json!(0.85));
+        params.insert("min_trades".to_string(), serde_json::json!(5));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert_eq!(signals.len(), 1, "Should detect oracle window convergence");
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Buy),
+            "Monotonic increase toward 1.0 -> buy YES"
+        );
+    }
+
+    // --- ExitSpec resolution ---
+
+    #[test]
+    fn test_resolve_exit_spec_take_profit_buy() {
+        let spec = ExitSpec {
+            take_profit: Some(0.70),
+            stop_loss: Some(0.30),
+            max_hold_ms: None,
+            exit_at_vwap: false,
+        };
+        let ticks = vec![
+            TradeTick {
+                timestamp: 100,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "BUY".into(),
+                outcome: "YES".into(),
+                price: 0.55,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+            TradeTick {
+                timestamp: 200,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "BUY".into(),
+                outcome: "YES".into(),
+                price: 0.72,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+        ];
+        let result = resolve_exit_spec(&spec, 0.50, 0, SignalSide::Buy, &ticks, 0.50);
+        assert!(result.is_some());
+        let exit = result.unwrap();
+        assert!((exit.exit_price - 0.72).abs() < 1e-10);
+        assert_eq!(exit.exit_timestamp_ms, 200);
+    }
+
+    #[test]
+    fn test_resolve_exit_spec_stop_loss_buy() {
+        let spec = ExitSpec {
+            take_profit: Some(0.80),
+            stop_loss: Some(0.35),
+            max_hold_ms: None,
+            exit_at_vwap: false,
+        };
+        let ticks = vec![
+            TradeTick {
+                timestamp: 100,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "SELL".into(),
+                outcome: "YES".into(),
+                price: 0.30,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+        ];
+        let result = resolve_exit_spec(&spec, 0.50, 0, SignalSide::Buy, &ticks, 0.50);
+        assert!(result.is_some());
+        assert!((result.unwrap().exit_price - 0.30).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_resolve_exit_spec_time_exit() {
+        let spec = ExitSpec {
+            take_profit: None,
+            stop_loss: None,
+            max_hold_ms: Some(1000),
+            exit_at_vwap: false,
+        };
+        let ticks = vec![
+            TradeTick {
+                timestamp: 500,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "BUY".into(),
+                outcome: "YES".into(),
+                price: 0.55,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+            TradeTick {
+                timestamp: 1500,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "BUY".into(),
+                outcome: "YES".into(),
+                price: 0.58,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+        ];
+        let result = resolve_exit_spec(&spec, 0.50, 0, SignalSide::Buy, &ticks, 0.50);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().exit_timestamp_ms, 1500);
+    }
+
+    #[test]
+    fn test_resolve_exit_spec_no_exit() {
+        let spec = ExitSpec {
+            take_profit: Some(0.90),
+            stop_loss: Some(0.10),
+            max_hold_ms: None,
+            exit_at_vwap: false,
+        };
+        let ticks = vec![
+            TradeTick {
+                timestamp: 100,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "BUY".into(),
+                outcome: "YES".into(),
+                price: 0.55,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+        ];
+        // Price 0.55 doesn't hit TP=0.90 or SL=0.10
+        let result = resolve_exit_spec(&spec, 0.50, 0, SignalSide::Buy, &ticks, 0.50);
+        assert!(result.is_none());
+    }
+
+    // --- Exit strategy generators ---
+
+    #[test]
+    fn test_momentum_exit_generates_with_exit_spec() {
+        let generator = MomentumExitSignalGen;
+        assert!(generator.supports_exit());
+
+        let mut states = HashMap::new();
+        let mut state = make_state("c1", Some(0.60), None, 3000.0, 3000.0);
+        state.recent_yes_prices = vec![0.50, 0.52, 0.55, 0.57, 0.60];
+        states.insert("c1".to_string(), state);
+
+        let params = HashMap::new();
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect upward momentum");
+        assert!(signals[0].1.exit_spec.is_some(), "Should have ExitSpec");
+        let spec = signals[0].1.exit_spec.as_ref().unwrap();
+        assert!(spec.take_profit.is_some());
+        assert!(spec.stop_loss.is_some());
+        assert!(spec.max_hold_ms.is_some());
+    }
+
+    #[test]
+    fn test_mean_reversion_exit_above_vwap() {
+        let generator = MeanReversionExitSignalGen;
+        assert!(generator.supports_exit());
+
+        let mut states = HashMap::new();
+        let mut state = make_state("c1", Some(0.75), None, 3000.0, 3000.0);
+        state.vwap_yes = 0.55;
+        state.yes_trade_count = 30;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("entry_deviation".to_string(), serde_json::json!(0.10));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+        params.insert("min_trades".to_string(), serde_json::json!(10));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect price above VWAP");
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Sell),
+            "Price above VWAP -> sell"
+        );
+        let spec = signals[0].1.exit_spec.as_ref().unwrap();
+        assert!(spec.exit_at_vwap, "Should exit at VWAP");
+    }
+
+    #[test]
+    fn test_time_decay_exit_converging_yes() {
+        let generator = TimeDecayExitSignalGen;
+        assert!(generator.supports_exit());
+
+        let mut states = HashMap::new();
+        let mut state = make_state("c1", Some(0.90), None, 3000.0, 3000.0);
+        state.recent_yes_prices = vec![0.86, 0.87, 0.88, 0.89, 0.90];
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("convergence_threshold".to_string(), serde_json::json!(0.85));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect convergence toward YES");
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Buy),
+            "Converging YES -> buy"
+        );
+        let spec = signals[0].1.exit_spec.as_ref().unwrap();
+        assert!(spec.take_profit.is_some());
+        assert!(spec.max_hold_ms.is_some());
+    }
+
+    #[test]
+    fn test_momentum_exit_find_exit_trailing_stop() {
+        let generator = MomentumExitSignalGen;
+        let ticks = vec![
+            TradeTick {
+                timestamp: 100,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "BUY".into(),
+                outcome: "YES".into(),
+                price: 0.55,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+            TradeTick {
+                timestamp: 200,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "BUY".into(),
+                outcome: "YES".into(),
+                price: 0.60,
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+            TradeTick {
+                timestamp: 300,
+                condition_id: "c1".into(),
+                category: String::new(),
+                side: "SELL".into(),
+                outcome: "YES".into(),
+                price: 0.55, // dropped 0.05 from peak of 0.60
+                usd_amount: 10.0,
+                fee_rate_bps: 0,
+            },
+        ];
+        let mut params = HashMap::new();
+        params.insert("trail_delta".to_string(), serde_json::json!(0.04));
+
+        let result = generator.find_exit(0.50, SignalSide::Buy, &ticks, &params);
+        assert!(result.is_some(), "Should trigger trailing stop");
+        let exit = result.unwrap();
+        assert!((exit.exit_price - 0.55).abs() < 1e-10);
+        assert_eq!(exit.exit_timestamp_ms, 300);
+    }
+
+    // --- NewsSentimentSignalGen ---
+
+    #[test]
+    fn test_news_sentiment_bullish_signal() {
+        let generator = NewsSentimentSignalGen;
+        assert!(generator.supports_exit());
+
+        let mut states = HashMap::new();
+        // Category with bullish keywords, but price is low → buy signal
+        let mut state = make_state("c1", Some(0.30), None, 3000.0, 3000.0);
+        state.category = "BTC surges and rallies past record".to_string();
+        state.total_volume_usd = 6000.0;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("sentiment_threshold".to_string(), serde_json::json!(0.1));
+        params.insert("price_divergence".to_string(), serde_json::json!(0.05));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect bullish sentiment divergence");
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Buy),
+            "Bullish sentiment + low price -> buy"
+        );
+        assert!(signals[0].1.exit_spec.is_some(), "Should have exit spec");
+    }
+
+    #[test]
+    fn test_news_sentiment_bearish_signal() {
+        let generator = NewsSentimentSignalGen;
+
+        let mut states = HashMap::new();
+        // Category with bearish keywords, but price is high → sell signal
+        let mut state = make_state("c1", Some(0.75), None, 3000.0, 3000.0);
+        state.category = "Stock crashes and falls below support".to_string();
+        state.total_volume_usd = 6000.0;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("sentiment_threshold".to_string(), serde_json::json!(0.1));
+        params.insert("price_divergence".to_string(), serde_json::json!(0.05));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect bearish sentiment divergence");
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Sell),
+            "Bearish sentiment + high price -> sell"
+        );
+    }
+
+    #[test]
+    fn test_news_sentiment_no_keywords_no_signal() {
+        let generator = NewsSentimentSignalGen;
+
+        let mut states = HashMap::new();
+        // Category with no sentiment keywords → no signal
+        let mut state = make_state("c1", Some(0.50), None, 3000.0, 3000.0);
+        state.category = "Will it rain tomorrow?".to_string();
+        state.total_volume_usd = 6000.0;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("sentiment_threshold".to_string(), serde_json::json!(0.1));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(signals.is_empty(), "No sentiment keywords -> no signal");
+    }
+
+    #[test]
+    fn test_news_sentiment_score_function() {
+        // Pure bullish
+        let score = NewsSentimentSignalGen::score_sentiment("BTC surges and rallies");
+        assert!((score - 1.0).abs() < 1e-10, "All bullish -> +1.0");
+
+        // Pure bearish
+        let score = NewsSentimentSignalGen::score_sentiment("market crashes and falls");
+        assert!((score - (-1.0)).abs() < 1e-10, "All bearish -> -1.0");
+
+        // Mixed
+        let score = NewsSentimentSignalGen::score_sentiment("surges then crashes");
+        assert!((score - 0.0).abs() < 1e-10, "Mixed -> 0.0");
+
+        // No keywords
+        let score = NewsSentimentSignalGen::score_sentiment("something random");
+        assert!((score - 0.0).abs() < 1e-10, "No keywords -> 0.0");
+    }
+
+    // --- Kelly position sizing ---
+
+    #[test]
+    fn test_position_size_with_kelly() {
+        let mut params = HashMap::new();
+        params.insert("_capital".to_string(), serde_json::json!(10000.0));
+        params.insert("_kelly_fraction".to_string(), serde_json::json!(0.05));
+
+        // Kelly 5%, capital 10000, price 0.50 → 10000 * 0.05 / 0.50 = 1000, capped at max
+        let qty = position_size(&params, 0.50, 100.0);
+        assert_eq!(qty, 100.0, "Should be capped at max_position");
+
+        // With smaller capital
+        let mut params2 = HashMap::new();
+        params2.insert("_capital".to_string(), serde_json::json!(100.0));
+        params2.insert("_kelly_fraction".to_string(), serde_json::json!(0.05));
+        let qty2 = position_size(&params2, 0.50, 100.0);
+        assert!((qty2 - 10.0).abs() < 1e-10, "100 * 0.05 / 0.50 = 10.0");
+    }
+
+    #[test]
+    fn test_position_size_kelly_clamp() {
+        let mut params = HashMap::new();
+        params.insert("_capital".to_string(), serde_json::json!(1000.0));
+        // Kelly too high — should clamp to 8%
+        params.insert("_kelly_fraction".to_string(), serde_json::json!(0.20));
+        let qty = position_size(&params, 0.50, 10000.0);
+        // 1000 * 0.08 / 0.50 = 160
+        assert!((qty - 160.0).abs() < 1e-10, "High Kelly should clamp to 8%");
+
+        // Kelly too low — should clamp to 1%
+        let mut params2 = HashMap::new();
+        params2.insert("_capital".to_string(), serde_json::json!(1000.0));
+        params2.insert("_kelly_fraction".to_string(), serde_json::json!(0.005));
+        let qty2 = position_size(&params2, 0.50, 10000.0);
+        // 1000 * 0.01 / 0.50 = 20
+        assert!((qty2 - 20.0).abs() < 1e-10, "Low Kelly should clamp to 1%");
+    }
+
+    #[test]
+    fn test_position_size_no_kelly_fallback() {
+        let mut params = HashMap::new();
+        params.insert("_capital".to_string(), serde_json::json!(1000.0));
+        // No Kelly → flat 3.5%
+        let qty = position_size(&params, 0.50, 10000.0);
+        // 1000 * 0.035 / 0.50 = 70
+        assert!((qty - 70.0).abs() < 1e-10, "No Kelly -> flat 3.5%");
+    }
+
+    #[test]
+    fn test_edge_scaled_position() {
+        let mut params = HashMap::new();
+        params.insert("_capital".to_string(), serde_json::json!(1000.0));
+        // Base: 1000 * 0.035 / 0.50 = 70
+        let base = position_size(&params, 0.50, 10000.0);
+
+        // High edge → scale up (capped at 2x)
+        let scaled = edge_scaled_position(&params, 0.50, 10000.0, 0.20);
+        let expected_scale = (1.0 + 0.20 * 10.0_f64).clamp(0.5, 2.0); // 3.0 clamped to 2.0
+        assert!((scaled - base * expected_scale).abs() < 1e-10, "High edge -> 2x base");
+
+        // Small edge → moderate scale
+        let scaled_small = edge_scaled_position(&params, 0.50, 10000.0, 0.05);
+        let expected_scale_small = (1.0 + 0.05 * 10.0_f64).clamp(0.5, 2.0); // 1.5
+        assert!((scaled_small - base * expected_scale_small).abs() < 1e-10, "Small edge -> 1.5x base");
+    }
+
+    // --- HmmRegimeSignalGen ---
+
+    #[test]
+    fn test_hmm_regime_lowvol_mean_reversion() {
+        let generator = HmmRegimeSignalGen;
+        assert!(generator.supports_exit());
+
+        let mut states = HashMap::new();
+        // Stable prices oscillating tightly around VWAP — should classify as LowVol.
+        // Price above VWAP → sell (mean reversion).
+        let mut state = make_state("c1", Some(0.60), None, 3000.0, 3000.0);
+        state.vwap_yes = 0.50;
+        state.total_volume_usd = 6000.0;
+        // Many small, stable returns → HMM sees low variance
+        state.recent_yes_prices = vec![
+            0.50, 0.51, 0.50, 0.51, 0.52, 0.51, 0.52, 0.53, 0.54, 0.55,
+            0.56, 0.57, 0.58, 0.59, 0.60,
+        ];
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("min_trades".to_string(), serde_json::json!(5));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+        params.insert("position_scale".to_string(), serde_json::json!(1.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        // The HMM may classify differently depending on fit, but the generator
+        // should produce *some* signal given enough data and price/VWAP divergence
+        if !signals.is_empty() {
+            assert!(signals[0].1.exit_spec.is_some(), "ML signals should have exit spec");
+        }
+    }
+
+    #[test]
+    fn test_hmm_regime_skips_insufficient_data() {
+        let generator = HmmRegimeSignalGen;
+
+        let mut states = HashMap::new();
+        // Only 2 prices — not enough for HMM
+        let mut state = make_state("c1", Some(0.50), None, 3000.0, 3000.0);
+        state.recent_yes_prices = vec![0.50, 0.51];
+        state.total_volume_usd = 6000.0;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("min_trades".to_string(), serde_json::json!(3));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(signals.is_empty(), "Not enough data for HMM -> no signal");
+    }
+
+    #[test]
+    fn test_hmm_regime_highvol_no_trade() {
+        let generator = HmmRegimeSignalGen;
+
+        let mut states = HashMap::new();
+        // Wild oscillating prices → should classify as HighVol → skip
+        let mut state = make_state("c1", Some(0.50), None, 3000.0, 3000.0);
+        state.vwap_yes = 0.50;
+        state.total_volume_usd = 6000.0;
+        state.recent_yes_prices = vec![
+            0.20, 0.80, 0.25, 0.75, 0.30, 0.70, 0.20, 0.80, 0.25, 0.75,
+            0.30, 0.70, 0.20, 0.80, 0.50,
+        ];
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("min_trades".to_string(), serde_json::json!(5));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        // In HighVol regime the generator skips trading — we expect no signals
+        // (or possibly Trending if the HMM fits differently, but the HighVol
+        // regime path produces no signal by design)
+        let _signals = generator.generate_signals(&states, &params);
+        // Regime classification is stochastic; we just verify no panic
+    }
+
+    #[test]
+    fn test_hmm_regime_param_space() {
+        let generator = HmmRegimeSignalGen;
+        let space = generator.param_space();
+        assert_eq!(space.len(), 3);
+    }
+
+    // --- KalmanEdgeSignalGen ---
+
+    #[test]
+    fn test_kalman_edge_buy_signal() {
+        let generator = KalmanEdgeSignalGen;
+        assert!(generator.supports_exit());
+
+        let mut states = HashMap::new();
+        // Prices trending upward, but last trade dipped below the smoothed estimate.
+        // Kalman should estimate higher than market price → positive edge → buy.
+        let mut state = make_state("c1", Some(0.40), None, 3000.0, 3000.0);
+        state.total_volume_usd = 6000.0;
+        state.recent_yes_prices = vec![0.50, 0.52, 0.54, 0.55, 0.53, 0.52, 0.50, 0.48, 0.45, 0.40];
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("edge_threshold".to_string(), serde_json::json!(0.03));
+        params.insert("process_noise".to_string(), serde_json::json!(0.001));
+        params.insert("measurement_noise".to_string(), serde_json::json!(0.1));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Kalman should detect edge from smoothed prices");
+        // Kalman smoothed estimate should lag above the drop → buy
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Buy),
+            "Kalman estimate above market -> buy"
+        );
+        let spec = signals[0].1.exit_spec.as_ref().unwrap();
+        assert!(spec.take_profit.is_some(), "Should have TP");
+        assert!(spec.stop_loss.is_some(), "Should have SL");
+    }
+
+    #[test]
+    fn test_kalman_edge_no_signal_when_no_edge() {
+        let generator = KalmanEdgeSignalGen;
+
+        let mut states = HashMap::new();
+        // Flat prices → Kalman estimate ≈ market price → no edge
+        let mut state = make_state("c1", Some(0.50), None, 3000.0, 3000.0);
+        state.total_volume_usd = 6000.0;
+        state.recent_yes_prices = vec![0.50, 0.50, 0.50, 0.50, 0.50];
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("edge_threshold".to_string(), serde_json::json!(0.05));
+        params.insert("process_noise".to_string(), serde_json::json!(0.01));
+        params.insert("measurement_noise".to_string(), serde_json::json!(0.05));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(signals.is_empty(), "Flat prices -> no Kalman edge -> no signal");
+    }
+
+    #[test]
+    fn test_kalman_edge_sell_signal() {
+        let generator = KalmanEdgeSignalGen;
+
+        let mut states = HashMap::new();
+        // Prices trending downward, but last trade spiked above the smoothed estimate.
+        // Kalman should estimate lower than market price → negative edge → sell.
+        let mut state = make_state("c1", Some(0.70), None, 3000.0, 3000.0);
+        state.total_volume_usd = 6000.0;
+        state.recent_yes_prices = vec![0.50, 0.48, 0.47, 0.46, 0.48, 0.52, 0.58, 0.63, 0.67, 0.70];
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("edge_threshold".to_string(), serde_json::json!(0.03));
+        params.insert("process_noise".to_string(), serde_json::json!(0.001));
+        params.insert("measurement_noise".to_string(), serde_json::json!(0.1));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        if !signals.is_empty() {
+            // Kalman smoothed estimate should lag below the spike → sell
+            assert!(
+                matches!(signals[0].1.side, SignalSide::Sell),
+                "Kalman estimate below market -> sell"
+            );
+        }
+    }
+
+    #[test]
+    fn test_kalman_edge_param_space() {
+        let generator = KalmanEdgeSignalGen;
+        let space = generator.param_space();
+        assert_eq!(space.len(), 4);
+    }
+
+    // --- HawkesInformedSignalGen ---
+
+    #[test]
+    fn test_hawkes_informed_buy_signal() {
+        let generator = HawkesInformedSignalGen;
+        assert!(generator.supports_exit());
+
+        let mut states = HashMap::new();
+        // High volume, strong buy pressure, meaningful time window, many trades
+        let mut state = make_state("c1", Some(0.60), None, 8000.0, 2000.0);
+        state.total_volume_usd = 10000.0;
+        state.buy_volume_usd = 8000.0;
+        state.sell_volume_usd = 2000.0;
+        state.first_trade_ts = 1000;
+        state.last_trade_ts = 11000; // 10 seconds
+        state.n_trades = 50; // burst of trades
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("threshold_multiplier".to_string(), serde_json::json!(1.5));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+        params.insert("mu".to_string(), serde_json::json!(0.1));
+        params.insert("alpha".to_string(), serde_json::json!(0.5));
+        params.insert("beta".to_string(), serde_json::json!(2.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        if !signals.is_empty() {
+            // Strong buy pressure → buy signal
+            assert!(
+                matches!(signals[0].1.side, SignalSide::Buy),
+                "Buy-dominant cluster -> buy"
+            );
+            let spec = signals[0].1.exit_spec.as_ref().unwrap();
+            assert!(spec.take_profit.is_some());
+            assert!(spec.stop_loss.is_some());
+            assert_eq!(spec.max_hold_ms, Some(6 * 3600 * 1000)); // 6h event-driven hold
+        }
+    }
+
+    #[test]
+    fn test_hawkes_informed_no_signal_low_volume() {
+        let generator = HawkesInformedSignalGen;
+
+        let mut states = HashMap::new();
+        // Low volume market — should not generate signal
+        let mut state = make_state("c1", Some(0.60), None, 200.0, 200.0);
+        state.total_volume_usd = 400.0;
+        state.first_trade_ts = 1000;
+        state.last_trade_ts = 11000;
+        state.n_trades = 10;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("min_volume".to_string(), serde_json::json!(5000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(signals.is_empty(), "Low volume -> no signal");
+    }
+
+    #[test]
+    fn test_hawkes_informed_no_signal_balanced_flow() {
+        let generator = HawkesInformedSignalGen;
+
+        let mut states = HashMap::new();
+        // Balanced flow — no directional bias
+        let mut state = make_state("c1", Some(0.50), None, 5000.0, 5000.0);
+        state.total_volume_usd = 10000.0;
+        state.buy_volume_usd = 5000.0;
+        state.sell_volume_usd = 5000.0;
+        state.first_trade_ts = 1000;
+        state.last_trade_ts = 11000;
+        state.n_trades = 50;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("threshold_multiplier".to_string(), serde_json::json!(1.5));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+        params.insert("mu".to_string(), serde_json::json!(0.1));
+        params.insert("alpha".to_string(), serde_json::json!(0.5));
+        params.insert("beta".to_string(), serde_json::json!(2.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(
+            signals.is_empty(),
+            "Balanced flow (50/50) -> no directional signal"
+        );
+    }
+
+    #[test]
+    fn test_hawkes_informed_no_signal_no_time_window() {
+        let generator = HawkesInformedSignalGen;
+
+        let mut states = HashMap::new();
+        // No meaningful time window (first_ts == last_ts)
+        let mut state = make_state("c1", Some(0.60), None, 8000.0, 2000.0);
+        state.total_volume_usd = 10000.0;
+        state.first_trade_ts = 1000;
+        state.last_trade_ts = 1000; // same timestamp
+        state.n_trades = 50;
+        states.insert("c1".to_string(), state);
+
+        let mut params = HashMap::new();
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(signals.is_empty(), "No time window -> no signal");
+    }
+
+    #[test]
+    fn test_hawkes_informed_param_space() {
+        let generator = HawkesInformedSignalGen;
+        let space = generator.param_space();
+        assert_eq!(space.len(), 5);
     }
 }

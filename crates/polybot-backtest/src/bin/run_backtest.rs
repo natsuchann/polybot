@@ -25,9 +25,13 @@ use polars::prelude::*;
 use serde::Serialize;
 use tracing::{info, warn};
 
+use polybot_strategy::optimization::kelly::dynamic_kelly;
+
 use polybot_backtest::config_writer::write_optimized_config;
 use polybot_backtest::drift_monitor::DriftMonitor;
-use polybot_backtest::engine::{BacktestConfig, BacktestEngine, BacktestRunResult, BacktestSignal};
+use polybot_backtest::engine::{
+    BacktestConfig, BacktestEngine, BacktestRunResult, BacktestSignal, TradeMode,
+};
 use polybot_backtest::fees::FeeModel;
 use polybot_backtest::market_replay::{
     MarketResolution, TradeTick, build_live_market_states, build_live_market_states_yes_normalized,
@@ -35,7 +39,7 @@ use polybot_backtest::market_replay::{
 };
 use polybot_backtest::monte_carlo::{MCResult, MonteCarloSimulator};
 use polybot_backtest::optimizer::{BestParams, Direction, RandomSearchOptimizer};
-use polybot_backtest::signal_generator::{SignalDecision, all_generators};
+use polybot_backtest::signal_generator::{ExitResult, SignalDecision, all_generators, resolve_exit_spec};
 use polybot_backtest::walk_forward::{WalkForwardOptimizer, WalkForwardSummary};
 
 // ---------------------------------------------------------------------------
@@ -108,6 +112,15 @@ struct Cli {
     /// Path to legacy resolutions parquet file.
     #[arg(long, default_value = "data/backtest/resolutions.parquet")]
     resolutions_parquet: PathBuf,
+
+    /// Maximum number of trade ticks to load (0 = all). Use to limit memory on large datasets.
+    #[arg(long, default_value_t = 0)]
+    max_ticks: usize,
+
+    /// Enable pre-resolution exit mode. Strategies with ExitSpec will have their
+    /// exits resolved against future tick data instead of holding to resolution.
+    #[arg(long)]
+    exit_mode: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +185,7 @@ type ResolutionTuple = (String, f64, i64, String, String);
 fn load_hf_trade_ticks(
     trades_path: &std::path::Path,
     markets_path: &std::path::Path,
+    max_rows: usize,
 ) -> Result<Vec<TradeTick>> {
     info!(path = %trades_path.display(), "loading HF quant.parquet trades (YES-normalized)");
 
@@ -197,15 +211,28 @@ fn load_hf_trade_ticks(
         "category map built from markets.parquet"
     );
 
-    // Load trades
-    let df = LazyFrame::scan_parquet(trades_path, Default::default())
-        .context("failed to scan HF trades parquet")?
-        .collect()
-        .context("failed to collect HF trades")?;
+    // Load trades (with optional row limit to prevent OOM on 418M rows)
+    let lf = LazyFrame::scan_parquet(trades_path, Default::default())
+        .context("failed to scan HF trades parquet")?;
+    let lf = if max_rows > 0 {
+        info!(max_rows, "limiting trade rows to prevent OOM");
+        lf.slice(0, max_rows as u32)
+    } else {
+        lf
+    };
+    let df = lf.collect().context("failed to collect HF trades")?;
 
     info!(total_rows = df.height(), "HF trades parquet loaded");
 
-    let timestamps = df.column("timestamp")?.i64()?;
+    // HF timestamps may be u64 or i64 — handle both
+    let ts_col = df.column("timestamp")?;
+    let timestamps_vec: Vec<i64> = if let Ok(u) = ts_col.u64() {
+        u.into_iter().map(|v| v.unwrap_or(0) as i64).collect()
+    } else if let Ok(i) = ts_col.i64() {
+        i.into_iter().map(|v| v.unwrap_or(0)).collect()
+    } else {
+        anyhow::bail!("timestamp column type unsupported: {:?}", ts_col.dtype());
+    };
     let condition_ids = df.column("condition_id")?.str()?;
     let prices = df.column("price")?.f64()?;
     let usd_amounts = df.column("usd_amount")?.f64()?;
@@ -246,7 +273,7 @@ fn load_hf_trade_ticks(
         let category = category_map.get(cid).cloned().unwrap_or_default();
 
         ticks.push(TradeTick {
-            timestamp: timestamps.get(i).unwrap_or(0),
+            timestamp: timestamps_vec[i],
             condition_id: cid.to_string(),
             category,
             side: side.to_string(),
@@ -491,38 +518,24 @@ fn load_resolutions(path: &std::path::Path) -> Result<Vec<ResolutionTuple>> {
 fn load_hf_resolutions(path: &std::path::Path) -> Result<Vec<ResolutionTuple>> {
     info!(path = %path.display(), "loading HuggingFace markets parquet (real resolutions)");
 
-    // First load ALL markets for validation stats
-    let all_df = LazyFrame::scan_parquet(path, Default::default())?
-        .collect()
-        .context("failed to load HF markets")?;
-
-    let total_markets = all_df.height();
-    // closed column may be bool, i64, u8, or string depending on HF schema version
-    let closed_raw = all_df.column("closed")?;
-    let n_closed = if let Ok(b) = closed_raw.bool() {
-        b.into_iter().filter(|v| v.unwrap_or(false)).count()
-    } else if let Ok(i) = closed_raw.cast(&polars::prelude::DataType::Int64) {
-        let i = i.i64()?;
-        (0..all_df.height())
-            .filter(|&idx| i.get(idx) == Some(1))
-            .count()
-    } else {
-        0
-    };
-    let n_open = total_markets - n_closed;
+    // Polars 0.46 can't handle UInt8 columns in HF parquet via lazy scan.
+    // Use ParquetReader with column projection to avoid the UInt8 schema issue.
+    let file = std::fs::File::open(path).context("failed to open HF markets parquet")?;
+    let columns = vec![
+        "condition_id".to_string(),
+        "question".to_string(),
+        "outcome_prices".to_string(),
+        "event_title".to_string(),
+    ];
+    let df = ParquetReader::new(file)
+        .with_columns(Some(columns))
+        .finish()
+        .context("failed to read HF markets parquet")?;
 
     info!(
-        total_markets = total_markets,
-        n_resolved = n_closed,
-        n_open = n_open,
-        "HF markets overview"
+        n_markets = df.height(),
+        "HF markets parquet loaded (filtering by outcome_prices)"
     );
-
-    // Now filter to resolved only (cast closed to i64 first for type safety)
-    let df = LazyFrame::scan_parquet(path, Default::default())?
-        .filter(col("closed").cast(DataType::Int64).eq(lit(1i64)))
-        .collect()
-        .context("failed to filter HF markets")?;
 
     let cids = df.column("condition_id")?.str()?;
     let questions = df.column("question")?.str()?;
@@ -628,7 +641,14 @@ fn parse_outcome_price(raw: &str) -> f64 {
 // Volume-adjusted slippage
 // ---------------------------------------------------------------------------
 
-/// Compute slippage in basis points based on market volume tier.
+/// Estimate slippage based on market volume.
+///
+/// Thresholds are approximations based on Polymarket orderbook depth analysis:
+/// - High volume (>$100K): tight spreads, ~5bps slippage
+/// - Medium volume ($10K-$100K): moderate spreads, ~15bps
+/// - Low volume (<$10K): wide spreads, ~30bps
+///
+/// TODO: validate against actual Polymarket orderbook snapshots from pmxt.dev data.
 fn volume_adjusted_slippage_bps(volume_usd: f64) -> u32 {
     if volume_usd > 100_000.0 {
         5 // liquid markets
@@ -637,6 +657,112 @@ fn volume_adjusted_slippage_bps(volume_usd: f64) -> u32 {
     } else {
         30 // illiquid markets
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-market tick map (for exit scanning)
+// ---------------------------------------------------------------------------
+
+/// Build per-market tick sequences sorted by timestamp.
+/// Used by exit mode to scan future ticks when resolving ExitSpec.
+fn build_market_ticks(ticks: &[TradeTick]) -> HashMap<String, Vec<TradeTick>> {
+    let mut market_ticks: HashMap<String, Vec<TradeTick>> = HashMap::new();
+    for tick in ticks {
+        market_ticks
+            .entry(tick.condition_id.clone())
+            .or_default()
+            .push(tick.clone());
+    }
+    // Sort each market's ticks by timestamp
+    for ticks in market_ticks.values_mut() {
+        ticks.sort_by_key(|t| t.timestamp);
+    }
+    market_ticks
+}
+
+// ---------------------------------------------------------------------------
+// Signal → BacktestSignal conversion (with exit resolution)
+// ---------------------------------------------------------------------------
+
+/// Convert decisions to signals with pre-resolution exit support.
+///
+/// For decisions with an ExitSpec, scans forward through future ticks
+/// to find the exit point (TP/SL/time). For generators that implement
+/// `find_exit()`, calls that method instead.
+fn decisions_to_signals_with_exits(
+    decisions: &[(String, SignalDecision)],
+    resolutions: &HashMap<String, MarketResolution>,
+    market_ticks: &HashMap<String, Vec<TradeTick>>,
+    generator: &dyn polybot_backtest::signal_generator::LiveSignalGenerator,
+    params: &HashMap<String, serde_json::Value>,
+) -> Vec<BacktestSignal> {
+    decisions
+        .iter()
+        .filter_map(|(market_id, decision)| {
+            let resolution = resolutions.get(market_id)?;
+            if resolution.resolved_price < 0.0 {
+                return None;
+            }
+
+            let slip_bps = volume_adjusted_slippage_bps(decision.volume_usd);
+            let slip_frac = slip_bps as f64 / 10_000.0;
+            let adjusted_price = match decision.side {
+                polybot_backtest::engine::SignalSide::Buy => {
+                    (decision.price * (1.0 + slip_frac)).min(0.99)
+                }
+                polybot_backtest::engine::SignalSide::Sell => {
+                    (decision.price * (1.0 - slip_frac)).max(0.01)
+                }
+            };
+
+            // Try to resolve exit
+            let ticks = market_ticks.get(market_id);
+            let exit_result: Option<ExitResult> = if let Some(spec) = &decision.exit_spec {
+                // Static ExitSpec resolution
+                ticks.and_then(|t| {
+                    // Find entry point in tick stream (first tick after entry)
+                    let entry_ts = t.first().map(|tt| tt.timestamp).unwrap_or(0);
+                    let vwap = t.iter().map(|tt| tt.price).sum::<f64>()
+                        / t.len().max(1) as f64;
+                    resolve_exit_spec(spec, adjusted_price, entry_ts, decision.side, t, vwap)
+                })
+            } else if generator.supports_exit() {
+                // Dynamic exit via generator
+                ticks.and_then(|t| generator.find_exit(adjusted_price, decision.side, t, params))
+            } else {
+                None
+            };
+
+            if let Some(exit) = exit_result {
+                Some(BacktestSignal {
+                    market_id: market_id.clone(),
+                    side: decision.side,
+                    price: adjusted_price,
+                    quantity: decision.quantity,
+                    resolution: resolution.resolved_price,
+                    fee_model_override: Some(decision.fee_model),
+                    trade_mode: TradeMode::PreResolutionExit,
+                    exit_price: Some(exit.exit_price),
+                    entry_timestamp_ms: None,
+                    exit_timestamp_ms: Some(exit.exit_timestamp_ms),
+                })
+            } else {
+                // Fallback: hold to resolution
+                Some(BacktestSignal {
+                    market_id: market_id.clone(),
+                    side: decision.side,
+                    price: adjusted_price,
+                    quantity: decision.quantity,
+                    resolution: resolution.resolved_price,
+                    fee_model_override: Some(decision.fee_model),
+                    trade_mode: TradeMode::HoldToResolution,
+                    exit_price: None,
+                    entry_timestamp_ms: None,
+                    exit_timestamp_ms: None,
+                })
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -683,6 +809,10 @@ fn decisions_to_signals(
                 quantity: decision.quantity,
                 resolution: resolution.resolved_price,
                 fee_model_override: Some(decision.fee_model),
+                trade_mode: TradeMode::HoldToResolution,
+                exit_price: None,
+                entry_timestamp_ms: None,
+                exit_timestamp_ms: None,
             })
         })
         .collect()
@@ -719,13 +849,14 @@ fn main() -> Result<()> {
                         .as_deref()
                         .unwrap_or(std::path::Path::new("data/hf_polymarket/quant.parquet")),
                     &cli.hf_markets,
+                    cli.max_ticks,
                 )?
             }
         }
     } else if let Some(ref hf_path) = cli.hf_trades {
         if hf_path.exists() {
             yes_normalized = true;
-            load_hf_trade_ticks(hf_path, &cli.hf_markets)?
+            load_hf_trade_ticks(hf_path, &cli.hf_markets, cli.max_ticks)?
         } else {
             warn!(path = %hf_path.display(), "HF quant trades not found");
             if let Some(ref legacy) = cli.legacy_trades {
@@ -744,7 +875,7 @@ fn main() -> Result<()> {
         let default_legacy = PathBuf::from("data/backtest/trades.parquet");
         if default_hf.exists() {
             yes_normalized = true;
-            load_hf_trade_ticks(&default_hf, &cli.hf_markets)?
+            load_hf_trade_ticks(&default_hf, &cli.hf_markets, cli.max_ticks)?
         } else if default_legacy.exists() {
             warn!("HF quant.parquet not found, falling back to legacy trades");
             load_legacy_trade_ticks(&default_legacy)?
@@ -755,7 +886,19 @@ fn main() -> Result<()> {
         }
     };
 
-    // 1b. Temporal split: use first 70% of ticks for state building
+    // 1b. Limit ticks if --max-ticks specified (memory management for large datasets)
+    let ticks = if cli.max_ticks > 0 && ticks.len() > cli.max_ticks {
+        info!(
+            original = ticks.len(),
+            limit = cli.max_ticks,
+            "truncating ticks to --max-ticks limit"
+        );
+        ticks.into_iter().take(cli.max_ticks).collect()
+    } else {
+        ticks
+    };
+
+    // 1c. Temporal split: use first 70% of ticks for state building
     let ticks = if cli.temporal_split {
         let mut sorted = ticks;
         sorted.sort_by_key(|t| t.timestamp);
@@ -800,6 +943,14 @@ fn main() -> Result<()> {
         build_live_market_states_yes_normalized(&ticks)
     } else {
         build_live_market_states(&ticks)
+    };
+
+    // 3b. Build per-market tick map for exit mode
+    let market_ticks = if cli.exit_mode {
+        info!("exit mode enabled — building per-market tick sequences");
+        build_market_ticks(&ticks)
+    } else {
+        HashMap::new()
     };
 
     let resolved_count = market_states
@@ -872,7 +1023,18 @@ fn main() -> Result<()> {
 
         // b. Convert to BacktestSignals by attaching resolution (for P&L only)
         //    Volume-adjusted slippage is applied per-signal here
-        let signals = decisions_to_signals(&decisions, &resolution_map);
+        //    In exit mode, also resolves ExitSpec against future ticks
+        let signals = if cli.exit_mode {
+            decisions_to_signals_with_exits(
+                &decisions,
+                &resolution_map,
+                &market_ticks,
+                generator.as_ref(),
+                &base_params,
+            )
+        } else {
+            decisions_to_signals(&decisions, &resolution_map)
+        };
 
         if signals.is_empty() {
             warn!(
@@ -946,6 +1108,18 @@ fn main() -> Result<()> {
                     };
                     run_result = BacktestEngine::new(opt_config).run(&opt_signals);
                 }
+                // Compute Kelly fraction from the optimized run result
+                let kelly_frac = if run_result.n_trades >= 10 {
+                    let pnls: Vec<f64> = run_result.trades.iter().map(|t| t.pnl).collect();
+                    dynamic_kelly(&pnls, 100)
+                } else {
+                    0.0
+                };
+                if kelly_frac > 0.001 {
+                    info!(strategy = %name, kelly = format!("{:.4}", kelly_frac), "injecting Kelly fraction");
+                    full_best.insert("_kelly_fraction".to_string(), serde_json::Value::from(kelly_frac));
+                }
+
                 opt_params = Some(best.params.clone());
                 optimized_configs.push((name.clone(), best.params, best.score));
             }

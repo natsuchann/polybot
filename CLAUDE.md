@@ -99,7 +99,7 @@ Optional: CEREBRAS_API_KEY, FRED_API_KEY, DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKE
 - `config/paper.toml` — paper trading overrides
 - `config/production.toml` — live trading overrides
 - `crates/polybot-bot/` — main orchestrator (signals -> risk -> execution -> P&L)
-- `crates/polybot-strategy/` — 10 strategies, ML pipeline, risk, optimization, market selection
+- `crates/polybot-strategy/` — 14 strategies (11 hold-to-resolution + 3 pre-resolution exit), ML pipeline, risk, optimization, market selection
 - `crates/polybot-backtest/` — vectorized backtesting, Monte Carlo, walk-forward
 - `crates/polybot-data/` — API clients, feature eng, collectors, loader, storage
 - `crates/polybot-execution/src/engine.rs` — order execution (paper + live)
@@ -109,8 +109,19 @@ Optional: CEREBRAS_API_KEY, FRED_API_KEY, DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKE
 
 ## VPN / Split Routing
 - NordVPN always ON for Polymarket access (UK geoblocked)
-- Groq API blocks VPN IPs — LLM ensemble falls back to Ollama (local)
-- See `.env` for `POLYMARKET_PROXY` and `VPN_ENABLED` config
+- Groq/Cerebras APIs block VPN IPs — need split routing
+
+**NordVPN Split Tunneling Setup (recommended):**
+1. Open NordVPN → Settings → Networking → Split Tunneling → Enable
+2. Add `api.groq.com` and `api.cerebras.ai` to **bypass VPN** list
+3. All other traffic (including Polymarket) goes through VPN
+4. Result: Groq/Cerebras work at full speed, Polymarket stays behind VPN
+
+**Code-Level Proxy (fallback when split tunneling unavailable):**
+- `llm_ensemble.rs` has `ProxyConfig` per-provider: `Direct` (bypass VPN), `Proxy(url)`, `SystemDefault`
+- Groq and Cerebras default to `ProxyConfig::Direct` (no_proxy)
+- Ollama defaults to `ProxyConfig::SystemDefault` (localhost, no VPN needed)
+- See `.env` for `POLYMARKET_PROXY` and `LLM_BYPASS_VPN` config
 
 ## Safety Features
 - Kill switch: `POST /kill` or Ctrl+C -> cancels all orders, logs positions, SHUTDOWN

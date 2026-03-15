@@ -20,6 +20,8 @@ use crate::bridge::RedisBridge;
 use crate::config::BotConfig;
 use crate::tournament::{PaperTrade, Tournament, TournamentConfig};
 
+use polybot_data::clients::GammaClient;
+
 // Strategy re-exports from polybot-strategy
 use polybot_strategy::ml::adwin::AdwinDetector;
 use polybot_strategy::ml::mab::ThompsonSampler;
@@ -757,11 +759,52 @@ impl Bot {
                 continue;
             }
 
+            // --- Fetch market data ---
+            let markets = {
+                let gamma = GammaClient::default_url();
+                match gamma.get_markets(true, false, 100, 0, "volume").await {
+                    Ok(gamma_markets) => {
+                        // Convert GammaMarket → strategy Market
+                        gamma_markets
+                            .into_iter()
+                            .map(|gm| Market {
+                                market_id: gm.market_id,
+                                question: gm.question,
+                                yes_price: gm.yes_price,
+                                no_price: gm.no_price,
+                                volume: gm.volume,
+                                liquidity: gm.liquidity,
+                                expiry: None,
+                                category: gm.category,
+                                platform: gm.platform,
+                                fee_category: if gm.fee_rate_bps == 0 {
+                                    polybot_core::types::FeeCategory::FeeFree
+                                } else {
+                                    polybot_core::types::FeeCategory::Crypto
+                                },
+                                metadata: std::collections::HashMap::new(),
+                            })
+                            .collect::<Vec<_>>()
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "bot.market_fetch_failed, skipping iteration");
+                        tokio::time::sleep(interval).await;
+                        continue;
+                    }
+                }
+            };
+
+            if markets.is_empty() {
+                debug!("bot.no_markets_available");
+                tokio::time::sleep(interval).await;
+                continue;
+            }
+
             // --- Strategy signal generation ---
             let signals = {
                 let mut runner = self.strategy_runner.write().await;
                 if let Some(ref mut runner) = *runner {
-                    let signals = runner.generate_signals();
+                    let signals = runner.process_market_update(&markets);
 
                     // Merge signals through combiner if multiple
                     if signals.len() > 1

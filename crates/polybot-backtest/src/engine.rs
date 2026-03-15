@@ -39,7 +39,7 @@ impl Default for BacktestConfig {
             fee_model: FeeModel::Crypto,
             slippage_bps: 0,
             strategy_name: "backtest".to_string(),
-            max_position_per_market: 100.0,
+            max_position_per_market: 200.0,
         }
     }
 }
@@ -67,6 +67,22 @@ pub struct BacktestSignal {
     /// backtests where crypto and fee-free markets coexist.
     #[serde(default)]
     pub fee_model_override: Option<FeeModel>,
+    /// How this trade exits (default: hold to resolution).
+    #[serde(default = "default_trade_mode")]
+    pub trade_mode: TradeMode,
+    /// Exit price for pre-resolution exits (used only when trade_mode = PreResolutionExit).
+    #[serde(default)]
+    pub exit_price: Option<f64>,
+    /// Entry timestamp in milliseconds (for tracking hold duration).
+    #[serde(default)]
+    pub entry_timestamp_ms: Option<i64>,
+    /// Exit timestamp in milliseconds (for tracking hold duration).
+    #[serde(default)]
+    pub exit_timestamp_ms: Option<i64>,
+}
+
+fn default_trade_mode() -> TradeMode {
+    TradeMode::HoldToResolution
 }
 
 /// Side of a backtest signal.
@@ -75,6 +91,16 @@ pub struct BacktestSignal {
 pub enum SignalSide {
     Buy,
     Sell,
+}
+
+/// How a trade exits: hold until market resolves, or exit at an intermediate price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TradeMode {
+    /// Existing behavior: P&L = resolution - entry (hold until 0 or 1).
+    HoldToResolution,
+    /// New: P&L = exit_price - entry (sell position before resolution).
+    PreResolutionExit,
 }
 
 /// Historical price point for equity curve construction.
@@ -148,15 +174,32 @@ impl PortfolioTracker {
         let fee = compute_fee(effective_model, exec_price, signal.quantity);
         let slippage_cost = (exec_price - signal.price).abs() * signal.quantity;
 
-        // Calculate P&L
-        // Buy: pnl = resolution * quantity - price * quantity - fee
-        // Sell: pnl = price * quantity - resolution * quantity - fee
-        let pnl = match signal.side {
-            SignalSide::Buy => {
-                signal.resolution * signal.quantity - exec_price * signal.quantity - fee
+        // Calculate P&L based on trade mode
+        let pnl = match signal.trade_mode {
+            TradeMode::HoldToResolution => {
+                // Buy: pnl = resolution * quantity - price * quantity - fee
+                // Sell: pnl = price * quantity - resolution * quantity - fee
+                match signal.side {
+                    SignalSide::Buy => {
+                        signal.resolution * signal.quantity - exec_price * signal.quantity - fee
+                    }
+                    SignalSide::Sell => {
+                        exec_price * signal.quantity - signal.resolution * signal.quantity - fee
+                    }
+                }
             }
-            SignalSide::Sell => {
-                exec_price * signal.quantity - signal.resolution * signal.quantity - fee
+            TradeMode::PreResolutionExit => {
+                // Exit at market price before resolution
+                let exit_p = signal.exit_price.unwrap_or(signal.resolution);
+                let exit_fee = compute_fee(effective_model, exit_p, signal.quantity);
+                match signal.side {
+                    SignalSide::Buy => {
+                        exit_p * signal.quantity - exec_price * signal.quantity - fee - exit_fee
+                    }
+                    SignalSide::Sell => {
+                        exec_price * signal.quantity - exit_p * signal.quantity - fee - exit_fee
+                    }
+                }
             }
         };
 
@@ -397,6 +440,10 @@ mod tests {
             quantity: qty,
             resolution,
             fee_model_override: None,
+            trade_mode: TradeMode::HoldToResolution,
+            exit_price: None,
+            entry_timestamp_ms: None,
+            exit_timestamp_ms: None,
         }
     }
 
@@ -408,6 +455,10 @@ mod tests {
             quantity: qty,
             resolution,
             fee_model_override: None,
+            trade_mode: TradeMode::HoldToResolution,
+            exit_price: None,
+            entry_timestamp_ms: None,
+            exit_timestamp_ms: None,
         }
     }
 
@@ -587,6 +638,10 @@ mod tests {
                 quantity: 100.0,
                 resolution: 1.0,
                 fee_model_override: Some(FeeModel::FeeFree),
+                trade_mode: TradeMode::HoldToResolution,
+                exit_price: None,
+                entry_timestamp_ms: None,
+                exit_timestamp_ms: None,
             },
         ];
         let result = engine.run(&signals);
@@ -626,6 +681,114 @@ mod tests {
 
         let result = engine.run_with_prices(&signals, &prices);
         assert_eq!(result.n_trades, 1); // m2 filtered out
+    }
+
+    // --- PreResolutionExit ---
+
+    #[test]
+    fn test_pre_resolution_exit_buy_profit() {
+        let mut tracker = PortfolioTracker::new(10_000.0);
+        let signal = BacktestSignal {
+            market_id: "m1".to_string(),
+            side: SignalSide::Buy,
+            price: 0.40,
+            quantity: 10.0,
+            resolution: 0.0, // doesn't matter — we exit early
+            fee_model_override: None,
+            trade_mode: TradeMode::PreResolutionExit,
+            exit_price: Some(0.60),
+            entry_timestamp_ms: None,
+            exit_timestamp_ms: None,
+        };
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 0);
+        // pnl = (0.60 - 0.40) * 10 - 0 - 0 = 2.0
+        assert!((trade.pnl - 2.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_pre_resolution_exit_buy_loss() {
+        let mut tracker = PortfolioTracker::new(10_000.0);
+        let signal = BacktestSignal {
+            market_id: "m1".to_string(),
+            side: SignalSide::Buy,
+            price: 0.50,
+            quantity: 10.0,
+            resolution: 1.0,
+            fee_model_override: None,
+            trade_mode: TradeMode::PreResolutionExit,
+            exit_price: Some(0.30),
+            entry_timestamp_ms: None,
+            exit_timestamp_ms: None,
+        };
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 0);
+        // pnl = (0.30 - 0.50) * 10 = -2.0
+        assert!((trade.pnl - (-2.0)).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_pre_resolution_exit_sell_profit() {
+        let mut tracker = PortfolioTracker::new(10_000.0);
+        let signal = BacktestSignal {
+            market_id: "m1".to_string(),
+            side: SignalSide::Sell,
+            price: 0.60,
+            quantity: 10.0,
+            resolution: 1.0,
+            fee_model_override: None,
+            trade_mode: TradeMode::PreResolutionExit,
+            exit_price: Some(0.40),
+            entry_timestamp_ms: None,
+            exit_timestamp_ms: None,
+        };
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 0);
+        // pnl = (0.60 - 0.40) * 10 = 2.0
+        assert!((trade.pnl - 2.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_pre_resolution_exit_with_fees() {
+        let mut tracker = PortfolioTracker::new(10_000.0);
+        let signal = BacktestSignal {
+            market_id: "m1".to_string(),
+            side: SignalSide::Buy,
+            price: 0.40,
+            quantity: 100.0,
+            resolution: 0.0,
+            fee_model_override: None,
+            trade_mode: TradeMode::PreResolutionExit,
+            exit_price: Some(0.60),
+            entry_timestamp_ms: None,
+            exit_timestamp_ms: None,
+        };
+        let trade = tracker.process_trade(&signal, &FeeModel::Crypto, 0);
+        // Gross PnL = (0.60 - 0.40) * 100 = 20.0
+        // Entry fee = 100 * 0.25 * (0.4 * 0.6)^2 = 100 * 0.25 * 0.0576 = 1.44
+        // Exit fee = 100 * 0.25 * (0.6 * 0.4)^2 = 100 * 0.25 * 0.0576 = 1.44
+        // Net PnL = 20.0 - 1.44 - 1.44 = 17.12
+        assert!(trade.pnl > 0.0);
+        assert!(trade.pnl < 20.0); // fees reduce it
+        assert!((trade.pnl - 17.12).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_pre_resolution_exit_fallback_to_resolution() {
+        // When exit_price is None, falls back to resolution value
+        let mut tracker = PortfolioTracker::new(10_000.0);
+        let signal = BacktestSignal {
+            market_id: "m1".to_string(),
+            side: SignalSide::Buy,
+            price: 0.40,
+            quantity: 10.0,
+            resolution: 1.0,
+            fee_model_override: None,
+            trade_mode: TradeMode::PreResolutionExit,
+            exit_price: None, // falls back to resolution=1.0
+            entry_timestamp_ms: None,
+            exit_timestamp_ms: None,
+        };
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 0);
+        // With FeeFree: exit_fee = 0, so pnl = (1.0 - 0.4) * 10 - 0 - 0 = 6.0
+        assert!((trade.pnl - 6.0).abs() < 1e-10);
     }
 
     // --- equity_to_returns ---

@@ -40,6 +40,20 @@ Instructions:
 // Provider config
 // ---------------------------------------------------------------------------
 
+/// Per-provider proxy configuration for VPN split routing.
+/// Groq/Cerebras APIs block VPN IPs, so route them direct while
+/// keeping Polymarket traffic through VPN.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyConfig {
+    /// Bypass VPN/system proxy — route directly to the internet.
+    Direct,
+    /// Route through a specific SOCKS5/HTTP proxy.
+    Proxy(String),
+    /// Use whatever the OS/system configures (default).
+    SystemDefault,
+}
+
 /// Configuration for a single LLM provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -48,6 +62,7 @@ pub struct ProviderConfig {
     pub model: String,
     pub api_key: String,
     pub weight: f64,
+    pub proxy: ProxyConfig,
 }
 
 impl ProviderConfig {
@@ -64,7 +79,14 @@ impl ProviderConfig {
             model: model.into(),
             api_key: api_key.into(),
             weight,
+            proxy: ProxyConfig::SystemDefault,
         }
+    }
+
+    /// Set the proxy configuration (builder pattern).
+    pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
+        self.proxy = proxy;
+        self
     }
 }
 
@@ -81,7 +103,8 @@ pub fn default_providers(groq_api_key: &str, cerebras_api_key: &str) -> Vec<Prov
                 groq_api_key
             },
             0.35,
-        ),
+        )
+        .with_proxy(ProxyConfig::Direct),
         ProviderConfig::new(
             "ollama",
             "http://localhost:11434/v1",
@@ -99,7 +122,8 @@ pub fn default_providers(groq_api_key: &str, cerebras_api_key: &str) -> Vec<Prov
                 cerebras_api_key
             },
             0.15,
-        ),
+        )
+        .with_proxy(ProxyConfig::Direct),
     ]
 }
 
@@ -160,10 +184,18 @@ struct ChatResponseMessage {
 impl LLMProvider {
     /// Create a new LLM provider.
     pub fn new(config: ProviderConfig) -> Self {
-        Self {
-            config,
-            client: reqwest::Client::new(),
-        }
+        let client = match &config.proxy {
+            ProxyConfig::Direct => reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            ProxyConfig::Proxy(url) => reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(url).expect("invalid proxy URL"))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            ProxyConfig::SystemDefault => reqwest::Client::new(),
+        };
+        Self { config, client }
     }
 
     /// Query the provider for a probability estimate.

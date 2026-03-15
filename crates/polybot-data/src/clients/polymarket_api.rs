@@ -68,6 +68,34 @@ pub struct ClobTrade {
     pub size: Decimal,
 }
 
+/// A historical price point from the CLOB prices-history endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriceHistoryPoint {
+    pub timestamp: i64,
+    pub price: f64,
+}
+
+/// A trade from the Polymarket Data API (richer than CLOB trades).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataTrade {
+    pub condition_id: String,
+    pub side: String,
+    pub price: f64,
+    pub size: f64,
+    pub timestamp: String,
+    pub title: String,
+    pub outcome: String,
+}
+
+/// A market holder from the Data API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarketHolder {
+    pub address: String,
+    pub name: String,
+    pub amount: f64,
+    pub outcome_index: u8,
+}
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -312,6 +340,234 @@ impl PolymarketClient {
             return Ok(best_bid);
         }
         Ok((best_bid + best_ask) / two)
+    }
+
+    // ------------------------------------------------------------------
+    // Bulk pricing (single HTTP call for multiple tokens)
+    // ------------------------------------------------------------------
+
+    /// Fetch prices for multiple tokens in a single call.
+    /// Uses the CLOB `/prices` endpoint.
+    pub async fn get_bulk_prices(
+        &self,
+        token_ids: &[String],
+    ) -> Result<HashMap<String, f64>> {
+        if token_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let params: Vec<serde_json::Value> = token_ids
+            .iter()
+            .map(|tid| serde_json::json!({"token_id": tid, "side": "buy"}))
+            .collect();
+
+        let resp = self
+            .http
+            .post(format!("{}/prices", self.host))
+            .json(&params)
+            .send()
+            .await
+            .context("polymarket get_bulk_prices failed")?;
+
+        resp.error_for_status_ref()
+            .context("polymarket get_bulk_prices error status")?;
+
+        let raw: serde_json::Value = resp.json().await?;
+        let mut prices = HashMap::new();
+
+        if let Some(obj) = raw.as_object() {
+            for (tid, val) in obj {
+                if let Some(p) = val.as_str().and_then(|s| s.parse::<f64>().ok()) {
+                    prices.insert(tid.clone(), p);
+                } else if let Some(p) = val.as_f64() {
+                    prices.insert(tid.clone(), p);
+                }
+            }
+        }
+
+        Ok(prices)
+    }
+
+    // ------------------------------------------------------------------
+    // Midpoint & Spread
+    // ------------------------------------------------------------------
+
+    /// Get the midpoint price for a token.
+    pub async fn get_midpoint(&self, token_id: &str) -> Result<f64> {
+        let resp = self
+            .http
+            .get(format!("{}/midpoint", self.host))
+            .query(&[("token_id", token_id)])
+            .send()
+            .await
+            .context("polymarket get_midpoint failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: serde_json::Value = resp.json().await?;
+        let mid = raw
+            .get("mid")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or(v.as_f64()))
+            .unwrap_or(0.5);
+        Ok(mid)
+    }
+
+    /// Get the bid-ask spread for a token.
+    pub async fn get_spread(&self, token_id: &str) -> Result<f64> {
+        let resp = self
+            .http
+            .get(format!("{}/spread", self.host))
+            .query(&[("token_id", token_id)])
+            .send()
+            .await
+            .context("polymarket get_spread failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: serde_json::Value = resp.json().await?;
+        let spread = raw
+            .get("spread")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or(v.as_f64()))
+            .unwrap_or(0.0);
+        Ok(spread)
+    }
+
+    // ------------------------------------------------------------------
+    // Price History
+    // ------------------------------------------------------------------
+
+    /// Fetch historical prices for a token.
+    pub async fn get_price_history(
+        &self,
+        token_id: &str,
+        interval: &str,
+        fidelity: u32,
+    ) -> Result<Vec<PriceHistoryPoint>> {
+        let resp = self
+            .http
+            .get(format!("{}/prices-history", self.host))
+            .query(&[
+                ("market", token_id),
+                ("interval", interval),
+                ("fidelity", &fidelity.to_string()),
+            ])
+            .send()
+            .await
+            .context("polymarket get_price_history failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: serde_json::Value = resp.json().await?;
+        let history = raw
+            .get("history")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let points: Vec<PriceHistoryPoint> = history
+            .iter()
+            .filter_map(|item| {
+                let t = item.get("t")?.as_i64()?;
+                let p = item
+                    .get("p")
+                    .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))?;
+                Some(PriceHistoryPoint {
+                    timestamp: t,
+                    price: p,
+                })
+            })
+            .collect();
+
+        Ok(points)
+    }
+
+    // ------------------------------------------------------------------
+    // Data API (positions, trades, open interest)
+    // ------------------------------------------------------------------
+
+    /// Fetch recent trades from the Data API (all markets).
+    pub async fn get_data_trades(
+        &self,
+        limit: u32,
+        market: Option<&str>,
+    ) -> Result<Vec<DataTrade>> {
+        let data_host = "https://data-api.polymarket.com";
+        let mut url = format!("{}/trades?limit={}", data_host, limit);
+        if let Some(m) = market {
+            url.push_str(&format!("&market={}", m));
+        }
+
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("data api get_trades failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+
+        let trades: Vec<DataTrade> = raw
+            .iter()
+            .filter_map(|t| {
+                Some(DataTrade {
+                    condition_id: t.get("conditionId")?.as_str()?.to_string(),
+                    side: t.get("side")?.as_str()?.to_string(),
+                    price: t
+                        .get("price")
+                        .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    size: t
+                        .get("size")
+                        .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    timestamp: t.get("timestamp")?.as_str()?.to_string(),
+                    title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    outcome: t.get("outcome").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                })
+            })
+            .collect();
+
+        info!(count = trades.len(), "data_api.trades");
+        Ok(trades)
+    }
+
+    /// Fetch top holders for a market from the Data API.
+    pub async fn get_holders(
+        &self,
+        condition_id: &str,
+        limit: u32,
+    ) -> Result<Vec<MarketHolder>> {
+        let data_host = "https://data-api.polymarket.com";
+        let resp = self
+            .http
+            .get(format!("{}/holders?market={}&limit={}", data_host, condition_id, limit))
+            .send()
+            .await
+            .context("data api get_holders failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: serde_json::Value = resp.json().await?;
+
+        let mut holders = Vec::new();
+        // Response has nested token -> holders structure
+        if let Some(arr) = raw.as_array() {
+            for token_group in arr {
+                if let Some(h_arr) = token_group.get("holders").and_then(|v| v.as_array()) {
+                    for h in h_arr {
+                        holders.push(MarketHolder {
+                            address: h.get("proxyWallet").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            name: h.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            amount: h
+                                .get("amount")
+                                .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))
+                                .unwrap_or(0.0),
+                            outcome_index: h.get("outcomeIndex").and_then(|v| v.as_i64()).unwrap_or(0) as u8,
+                        });
+                    }
+                }
+            }
+        }
+
+        info!(count = holders.len(), "data_api.holders");
+        Ok(holders)
     }
 }
 
