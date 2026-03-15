@@ -605,6 +605,9 @@ fn load_hf_resolutions(path: &std::path::Path) -> Result<Vec<ResolutionTuple>> {
 /// Format: '["0.99","0.01"]' means token1 (YES) won at 0.99.
 /// Returns 1.0 if token1 > 0.5, 0.0 if token2 > 0.5, -1.0 if ambiguous/unparseable.
 fn parse_outcome_price(raw: &str) -> f64 {
+    // HF uses Python single quotes: ['1','0']. Convert to JSON double quotes.
+    let json_str = raw.replace('\'', "\"");
+    let raw = json_str.as_str();
     // Try parsing as JSON array of strings
     if let Ok(prices) = serde_json::from_str::<Vec<String>>(raw)
         && prices.len() >= 2
