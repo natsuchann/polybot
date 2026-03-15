@@ -9,3 +9,4 @@ pub mod parquet_store;
 pub mod prepare;
 pub mod redis_bridge;
 pub mod storage;
+pub mod event_index;

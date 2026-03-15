@@ -25,6 +25,7 @@ use polars::prelude::*;
 use serde::Serialize;
 use tracing::{info, warn};
 
+use polybot_strategy::ml::signal_combiner::{BayesianStacker, SignalSource};
 use polybot_strategy::optimization::kelly::dynamic_kelly;
 
 use polybot_backtest::config_writer::write_optimized_config;
@@ -123,6 +124,16 @@ struct Cli {
     /// exits resolved against future tick data instead of holding to resolution.
     #[arg(long)]
     exit_mode: bool,
+
+    /// Path to HuggingFace users.parquet for smart money wallet consensus data.
+    /// Pre-computes per-market wallet consensus and injects into SmartMoney strategy.
+    #[arg(long)]
+    hf_users: Option<PathBuf>,
+
+    /// Path to pre-computed LLM probability cache (from precompute_llm binary).
+    /// Injects LLM probabilities into the AI Arb strategy.
+    #[arg(long)]
+    llm_cache: Option<PathBuf>,
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +253,7 @@ fn load_hf_trade_ticks(
 
     let mut ticks = Vec::with_capacity(df.height());
     let mut skipped = 0_usize;
-    for i in 0..df.height() {
+    for (i, &ts) in timestamps_vec.iter().enumerate() {
         let cid = match condition_ids.get(i) {
             Some(c) if !c.is_empty() => c,
             _ => {
@@ -275,7 +286,7 @@ fn load_hf_trade_ticks(
         let category = category_map.get(cid).cloned().unwrap_or_default();
 
         ticks.push(TradeTick {
-            timestamp: timestamps_vec[i],
+            timestamp: ts,
             condition_id: cid.to_string(),
             category,
             side: side.to_string(),
@@ -643,6 +654,88 @@ fn parse_outcome_price(raw: &str) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
+// Smart money wallet consensus loading
+// ---------------------------------------------------------------------------
+
+/// Load pre-computed smart money wallet consensus from users.parquet.
+/// Returns a map of condition_id -> consensus probability (0.0 to 1.0).
+fn load_wallet_consensus(path: &std::path::Path) -> Result<HashMap<String, f64>> {
+    info!(path = %path.display(), "loading wallet consensus from users.parquet");
+
+    let file = std::fs::File::open(path).context("failed to open users.parquet")?;
+    let df = ParquetReader::new(file)
+        .with_columns(Some(vec![
+            "condition_id".to_string(),
+            "pnl".to_string(),
+            "position".to_string(),
+        ]))
+        .finish()
+        .context("failed to read users.parquet")?;
+
+    let cids = df.column("condition_id")?.str()?;
+    let pnls = df.column("pnl")?.f64()?;
+    let positions = df.column("position")?.f64()?;
+
+    // Aggregate: for each market, compute average position of profitable wallets
+    let mut market_yes_weight: HashMap<String, (f64, f64)> = HashMap::new(); // (total_yes_pnl, total_pnl)
+    for i in 0..df.height() {
+        let cid = match cids.get(i) {
+            Some(c) if !c.is_empty() => c,
+            _ => continue,
+        };
+        let pnl = pnls.get(i).unwrap_or(0.0);
+        let position = positions.get(i).unwrap_or(0.0);
+
+        // Only consider profitable wallets (smart money)
+        if pnl > 0.0 {
+            let entry = market_yes_weight
+                .entry(cid.to_string())
+                .or_insert((0.0, 0.0));
+            // Position > 0 = long YES, < 0 = long NO
+            let yes_weight = if position > 0.0 { pnl } else { 0.0 };
+            entry.0 += yes_weight;
+            entry.1 += pnl;
+        }
+    }
+
+    let consensus: HashMap<String, f64> = market_yes_weight
+        .into_iter()
+        .filter(|(_, (_, total))| *total > 0.0)
+        .map(|(cid, (yes_pnl, total_pnl))| (cid, (yes_pnl / total_pnl).clamp(0.05, 0.95)))
+        .collect();
+
+    info!(
+        n_markets = consensus.len(),
+        "wallet consensus computed from profitable wallets"
+    );
+    Ok(consensus)
+}
+
+/// Load pre-computed LLM probabilities from a cache parquet file.
+fn load_llm_cache(path: &std::path::Path) -> Result<HashMap<String, f64>> {
+    info!(path = %path.display(), "loading LLM probability cache");
+
+    let df = LazyFrame::scan_parquet(path, Default::default())
+        .context("failed to scan LLM cache parquet")?
+        .collect()
+        .context("failed to collect LLM cache")?;
+
+    let cids = df.column("condition_id")?.str()?;
+    let probs = df.column("llm_probability")?.f64()?;
+
+    let mut cache = HashMap::new();
+    for i in 0..df.height() {
+        if let (Some(cid), Some(prob)) = (cids.get(i), probs.get(i))
+            && !cid.is_empty() && (0.0..=1.0).contains(&prob) {
+                cache.insert(cid.to_string(), prob);
+            }
+    }
+
+    info!(n_markets = cache.len(), "LLM probability cache loaded");
+    Ok(cache)
+}
+
+// ---------------------------------------------------------------------------
 // Volume-adjusted slippage
 // ---------------------------------------------------------------------------
 
@@ -949,6 +1042,14 @@ fn main() -> Result<()> {
         build_live_market_states(&ticks)
     };
 
+    // 3a. Populate question field from resolution map
+    let mut market_states = market_states;
+    for (cid, state) in market_states.iter_mut() {
+        if let Some(resolution) = resolution_map.get(cid) {
+            state.question = resolution.question.clone();
+        }
+    }
+
     // 3b. Build per-market tick map for exit mode
     let market_ticks = if cli.exit_mode {
         info!("exit mode enabled — building per-market tick sequences");
@@ -1013,6 +1114,48 @@ fn main() -> Result<()> {
     // Inject capital into params so strategies can use capital-fraction sizing
     let mut base_params: HashMap<String, serde_json::Value> = HashMap::new();
     base_params.insert("_capital".to_string(), serde_json::Value::from(cli.capital));
+
+    // Load and inject smart money wallet consensus if --hf-users provided
+    if let Some(ref users_path) = cli.hf_users {
+        if users_path.exists() {
+            match load_wallet_consensus(users_path) {
+                Ok(consensus) => {
+                    info!(
+                        n_markets = consensus.len(),
+                        "injecting wallet consensus into SmartMoney strategy"
+                    );
+                    base_params.insert(
+                        "_smart_money_consensus".to_string(),
+                        serde_json::to_value(&consensus).unwrap_or_default(),
+                    );
+                }
+                Err(e) => warn!("failed to load wallet consensus: {}", e),
+            }
+        } else {
+            warn!(path = %users_path.display(), "users.parquet not found, SmartMoney uses volume proxy");
+        }
+    }
+
+    // Load and inject LLM probability cache if --llm-cache provided
+    if let Some(ref llm_path) = cli.llm_cache {
+        if llm_path.exists() {
+            match load_llm_cache(llm_path) {
+                Ok(probs) => {
+                    info!(
+                        n_markets = probs.len(),
+                        "injecting LLM probabilities into AI Arb strategy"
+                    );
+                    base_params.insert(
+                        "_llm_probabilities".to_string(),
+                        serde_json::to_value(&probs).unwrap_or_default(),
+                    );
+                }
+                Err(e) => warn!("failed to load LLM cache: {}", e),
+            }
+        } else {
+            warn!(path = %llm_path.display(), "LLM cache not found, AI Arb uses heuristic");
+        }
+    }
 
     // 5. Run each generator through the pipeline
     let mut results: Vec<StrategyResult> = Vec::new();
@@ -1157,7 +1300,7 @@ fn main() -> Result<()> {
             mc_result = Some(mc_res);
         }
 
-        // g. PSI drift detection
+        // g. PSI drift detection + ADWIN concept drift monitoring
         let mut psi_drift: Option<f64> = None;
         if run_result.returns.len() >= 20 {
             let mid = run_result.returns.len() / 2;
@@ -1166,6 +1309,32 @@ fn main() -> Result<()> {
                 drift.calculate_psi(&run_result.returns[..mid], &run_result.returns[mid..]);
             info!(strategy = %name, psi = format!("{:.4}", psi), ?level, "drift check complete");
             psi_drift = Some(psi);
+
+            // ADWIN: monitor per-strategy Sharpe over rolling windows for concept drift
+            let mut adwin =
+                polybot_backtest::drift_monitor::AdwinDetector::default();
+            let window_size = 20.min(run_result.returns.len());
+            for chunk_start in (0..run_result.returns.len()).step_by(window_size) {
+                let chunk_end = (chunk_start + window_size).min(run_result.returns.len());
+                let chunk = &run_result.returns[chunk_start..chunk_end];
+                if chunk.is_empty() {
+                    continue;
+                }
+                let mean_ret = chunk.iter().sum::<f64>() / chunk.len() as f64;
+                let std_ret = (chunk.iter().map(|r| (r - mean_ret).powi(2)).sum::<f64>()
+                    / chunk.len() as f64)
+                    .sqrt()
+                    .max(1e-10);
+                let chunk_sharpe = mean_ret / std_ret * (252.0_f64).sqrt();
+                if adwin.update(chunk_sharpe) {
+                    info!(
+                        strategy = %name,
+                        chunk_start,
+                        chunk_sharpe = format!("{:.4}", chunk_sharpe),
+                        "ADWIN concept drift detected — strategy performance shift"
+                    );
+                }
+            }
         }
 
         results.push(StrategyResult {
@@ -1192,7 +1361,7 @@ fn main() -> Result<()> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Combined portfolio: merge signals from profitable strategies
+    // Combined portfolio: merge signals from profitable strategies using BayesianStacker
     {
         let profitable_names: Vec<&str> = results
             .iter()
@@ -1203,15 +1372,29 @@ fn main() -> Result<()> {
         if profitable_names.len() >= 2 {
             info!(
                 strategies = ?profitable_names,
-                "running combined portfolio backtest"
+                "running combined portfolio backtest with BayesianStacker"
             );
 
-            let mut combined_signals: Vec<BacktestSignal> = Vec::new();
+            // Initialize BayesianStacker with strategy weights based on Sharpe
+            let mut stacker = BayesianStacker::new();
+            for result in &results {
+                if result.sharpe > 0.0 {
+                    // Use Sharpe as initial weight (higher Sharpe = more weight)
+                    stacker
+                        .weights
+                        .insert(result.strategy.clone(), result.sharpe.max(0.01));
+                }
+            }
+
+            // Collect per-strategy signals with strategy attribution
+            let mut per_market_signals: HashMap<
+                String,
+                Vec<(String, BacktestSignal)>,
+            > = HashMap::new();
             for generator in &generators {
                 if !profitable_names.contains(&generator.name()) {
                     continue;
                 }
-                // Use optimized params if available, otherwise base params with capital
                 let mut params = optimized_configs
                     .iter()
                     .find(|(name, _, _)| name == generator.name())
@@ -1221,7 +1404,58 @@ fn main() -> Result<()> {
 
                 let decisions = generator.generate_signals(&market_states, &params);
                 let signals = decisions_to_signals(&decisions, &resolution_map);
-                combined_signals.extend(signals);
+                for signal in signals {
+                    per_market_signals
+                        .entry(signal.market_id.clone())
+                        .or_default()
+                        .push((generator.name().to_string(), signal));
+                }
+            }
+
+            // For markets with overlapping signals, use BayesianStacker to combine
+            let mut combined_signals: Vec<BacktestSignal> = Vec::new();
+            for (market_id, strategy_signals) in &per_market_signals {
+                if strategy_signals.len() == 1 {
+                    // Single strategy -> use directly
+                    combined_signals.push(strategy_signals[0].1.clone());
+                } else {
+                    // Multiple strategies overlap -> Bayesian weighted combination
+                    let sources: Vec<SignalSource> = strategy_signals
+                        .iter()
+                        .map(|(name, sig)| {
+                            let weight = stacker.weights.get(name).copied().unwrap_or(1.0);
+                            // Map signal side to probability: Buy=higher, Sell=lower
+                            let prob = match sig.side {
+                                polybot_backtest::engine::SignalSide::Buy => {
+                                    sig.price.clamp(0.01, 0.99)
+                                }
+                                polybot_backtest::engine::SignalSide::Sell => {
+                                    (1.0 - sig.price).clamp(0.01, 0.99)
+                                }
+                            };
+                            SignalSource::new(name.clone(), weight, prob, 0.5)
+                        })
+                        .collect();
+
+                    let combined = stacker.combine(&sources);
+
+                    // Use the first signal as template, adjust based on combined result
+                    let mut base_signal = strategy_signals[0].1.clone();
+                    // Average the quantities
+                    let avg_qty = strategy_signals
+                        .iter()
+                        .map(|(_, s)| s.quantity)
+                        .sum::<f64>()
+                        / strategy_signals.len() as f64;
+                    base_signal.quantity = avg_qty * combined.confidence.max(0.3);
+                    combined_signals.push(base_signal);
+
+                    // Update stacker weights with resolution outcome
+                    let resolution = resolution_map.get(market_id);
+                    if let Some(res) = resolution {
+                        stacker.update_weights(&sources, res.resolved_price);
+                    }
+                }
             }
 
             if !combined_signals.is_empty() {

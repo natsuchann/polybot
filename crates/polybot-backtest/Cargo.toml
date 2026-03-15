@@ -8,6 +8,10 @@ license.workspace = true
 name = "run-backtest"
 path = "src/bin/run_backtest.rs"
 
+[[bin]]
+name = "precompute-llm"
+path = "src/bin/precompute_llm.rs"
+
 [dependencies]
 polybot-core = { path = "../polybot-core" }
 polybot-strategy = { path = "../polybot-strategy" }
@@ -22,7 +26,10 @@ rand = "0.8"
 statrs = "0.18"
 clap = { version = "4", features = ["derive"] }
 polars = { version = "0.46", features = ["parquet", "lazy"] }
+futures = "0.3"
 rayon = "1.10"
+reqwest = { workspace = true }
+tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]

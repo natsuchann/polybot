@@ -1,3 +1,9 @@
+pub mod cache;
+pub mod rate_limiter;
+
+pub use cache::ApiCache;
+pub use rate_limiter::RateLimiter;
+
 pub mod fred_client;
 pub mod gamma_api;
 pub mod kalshi_client;

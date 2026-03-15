@@ -93,6 +93,12 @@ pub struct LiveMarketState {
 
     // Recent price history for momentum detection (last 20 YES trades)
     pub recent_yes_prices: Vec<f64>,
+
+    // Recent trade timestamps in seconds for Hawkes process (capped at 100)
+    pub recent_trade_timestamps: Vec<f64>,
+
+    // Market question text for sentiment analysis
+    pub question: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -125,6 +131,7 @@ fn build_live_market_states_inner(
 ) -> HashMap<String, LiveMarketState> {
     let mut states: HashMap<String, LiveMarketState> = HashMap::new();
     const MAX_RECENT: usize = 20;
+    const MAX_RECENT_TS: usize = 100;
 
     let yes_only = yes_normalized;
 
@@ -150,11 +157,21 @@ fn build_live_market_states_inner(
                 first_trade_ts: tick.timestamp,
                 last_trade_ts: tick.timestamp,
                 recent_yes_prices: Vec::new(),
+                recent_trade_timestamps: Vec::new(),
+                question: String::new(),
             });
 
         state.n_trades += 1;
         state.total_volume_usd += tick.usd_amount;
         state.last_trade_ts = tick.timestamp;
+
+        // Recent trade timestamps ring buffer (capped at 100) for Hawkes process
+        if state.recent_trade_timestamps.len() >= MAX_RECENT_TS {
+            state.recent_trade_timestamps.remove(0);
+        }
+        state
+            .recent_trade_timestamps
+            .push(tick.timestamp as f64 / 1000.0);
 
         if tick.side == "BUY" {
             state.buy_volume_usd += tick.usd_amount;
@@ -354,5 +371,63 @@ mod tests {
         let resolutions: Vec<(String, f64, i64, String, String)> = vec![];
         let map = build_resolution_map(&resolutions);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn test_recent_trade_timestamps_populated() {
+        let ticks = vec![
+            tick(1000, "c1", "BUY", "YES", 0.60, 100.0),
+            tick(2000, "c1", "BUY", "YES", 0.65, 100.0),
+            tick(3000, "c1", "SELL", "NO", 0.35, 50.0),
+        ];
+        let states = build_live_market_states(&ticks);
+        let s = &states["c1"];
+        assert_eq!(s.recent_trade_timestamps.len(), 3);
+        assert!((s.recent_trade_timestamps[0] - 1.0).abs() < 1e-10); // 1000ms -> 1.0s
+        assert!((s.recent_trade_timestamps[1] - 2.0).abs() < 1e-10);
+        assert!((s.recent_trade_timestamps[2] - 3.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_recent_trade_timestamps_capped_at_100() {
+        let ticks: Vec<TradeTick> = (0..150)
+            .map(|i| tick(i as i64 * 1000, "c1", "BUY", "YES", 0.5, 10.0))
+            .collect();
+        let states = build_live_market_states(&ticks);
+        let s = &states["c1"];
+        assert_eq!(s.recent_trade_timestamps.len(), 100);
+        // Last timestamp should be the most recent (149s)
+        assert!((s.recent_trade_timestamps[99] - 149.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_question_defaults_empty() {
+        let ticks = vec![tick(100, "c1", "BUY", "YES", 0.60, 100.0)];
+        let states = build_live_market_states(&ticks);
+        assert!(states["c1"].question.is_empty());
+    }
+
+    #[test]
+    fn test_clustered_vs_uniform_timestamps() {
+        // Clustered: many trades in short burst
+        let clustered_ticks: Vec<TradeTick> = (0..20)
+            .map(|i| tick(1000 + i * 10, "c1", "BUY", "YES", 0.5, 10.0)) // 10ms apart
+            .collect();
+        let states = build_live_market_states(&clustered_ticks);
+        let clustered = &states["c1"];
+
+        // Uniform: trades spread evenly over 20 seconds
+        let uniform_ticks: Vec<TradeTick> = (0..20)
+            .map(|i| tick(i as i64 * 1000, "c2", "BUY", "YES", 0.5, 10.0)) // 1s apart
+            .collect();
+        let states2 = build_live_market_states(&uniform_ticks);
+        let uniform = &states2["c2"];
+
+        // Clustered timestamps should have smaller spread than uniform
+        let clustered_range = clustered.recent_trade_timestamps.last().unwrap()
+            - clustered.recent_trade_timestamps.first().unwrap();
+        let uniform_range = uniform.recent_trade_timestamps.last().unwrap()
+            - uniform.recent_trade_timestamps.first().unwrap();
+        assert!(clustered_range < uniform_range);
     }
 }

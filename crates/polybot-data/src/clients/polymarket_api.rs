@@ -96,6 +96,71 @@ pub struct MarketHolder {
     pub outcome_index: u8,
 }
 
+/// NegRisk market group information.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NegRiskMarketInfo {
+    pub neg_risk_market_id: String,
+    pub condition_ids: Vec<String>,
+    pub questions: Vec<String>,
+}
+
+/// An event from the Polymarket Data API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataEvent {
+    pub event_id: String,
+    pub title: String,
+    pub slug: String,
+    pub markets: Vec<DataEventMarket>,
+}
+
+/// A market within a Data API event.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataEventMarket {
+    pub condition_id: String,
+    pub question: String,
+    pub neg_risk: bool,
+    pub neg_risk_market_id: Option<String>,
+}
+
+/// Tick size information for a market.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TickSize {
+    pub token_id: String,
+    pub min_tick_size: f64,
+}
+
+/// Rich market metadata from the Data API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataMarket {
+    pub condition_id: String,
+    pub question: String,
+    pub event_id: String,
+    pub neg_risk: bool,
+    pub neg_risk_market_id: Option<String>,
+    pub volume: f64,
+    pub liquidity: f64,
+    pub active: bool,
+}
+
+/// Reward/incentive information for a market.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewardInfo {
+    pub market_id: String,
+    pub reward_rate: f64,
+    pub reward_type: String,
+    pub min_size: f64,
+}
+
+/// Activity record from the Data API (volume/price changes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityRecord {
+    pub condition_id: String,
+    pub volume_24h: f64,
+    pub price_change_24h: f64,
+    pub last_price: f64,
+    pub timestamp: String,
+}
+
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
@@ -541,6 +606,367 @@ impl PolymarketClient {
         info!(count = trades.len(), "data_api.trades");
         Ok(trades)
     }
+
+    // ------------------------------------------------------------------
+    // NegRisk markets
+    // ------------------------------------------------------------------
+
+    /// Fetch NegRisk market groups from the CLOB API.
+    pub async fn get_neg_risk_markets(&self) -> Result<Vec<NegRiskMarketInfo>> {
+        let resp = self
+            .http
+            .get(format!("{}/neg-risk", self.host))
+            .send()
+            .await
+            .context("polymarket get_neg_risk request failed")?;
+
+        resp.error_for_status_ref()
+            .context("polymarket get_neg_risk returned error status")?;
+
+        let raw: serde_json::Value = resp.json().await?;
+        let arr = raw.as_array().cloned().unwrap_or_default();
+
+        let mut results = Vec::new();
+        for item in &arr {
+            let neg_risk_id = item
+                .get("neg_risk_market_id")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let condition_ids: Vec<String> = item
+                .get("condition_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let questions: Vec<String> = item
+                .get("questions")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if !neg_risk_id.is_empty() {
+                results.push(NegRiskMarketInfo {
+                    neg_risk_market_id: neg_risk_id,
+                    condition_ids,
+                    questions,
+                });
+            }
+        }
+
+        info!(count = results.len(), "polymarket.get_neg_risk_markets");
+        Ok(results)
+    }
+
+    // ------------------------------------------------------------------
+    // Tick sizes
+    // ------------------------------------------------------------------
+
+    /// Fetch minimum tick sizes for tokens.
+    pub async fn get_tick_sizes(&self, token_ids: &[String]) -> Result<Vec<TickSize>> {
+        if token_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let resp = self
+            .http
+            .get(format!("{}/tick-sizes", self.host))
+            .query(&[("token_ids", token_ids.join(","))])
+            .send()
+            .await
+            .context("polymarket get_tick_sizes request failed")?;
+
+        resp.error_for_status_ref()
+            .context("polymarket get_tick_sizes returned error status")?;
+
+        let raw: serde_json::Value = resp.json().await?;
+        let mut results = Vec::new();
+
+        if let Some(obj) = raw.as_object() {
+            for (tid, val) in obj {
+                let min_tick = val
+                    .as_f64()
+                    .or_else(|| val.as_str().and_then(|s| s.parse().ok()))
+                    .unwrap_or(0.01);
+                results.push(TickSize {
+                    token_id: tid.clone(),
+                    min_tick_size: min_tick,
+                });
+            }
+        } else if let Some(arr) = raw.as_array() {
+            for item in arr {
+                let tid = item
+                    .get("token_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let min_tick = item
+                    .get("min_tick_size")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or(0.01);
+                results.push(TickSize {
+                    token_id: tid,
+                    min_tick_size: min_tick,
+                });
+            }
+        }
+
+        info!(count = results.len(), "polymarket.get_tick_sizes");
+        Ok(results)
+    }
+
+    // ------------------------------------------------------------------
+    // Data API — Events
+    // ------------------------------------------------------------------
+
+    /// Fetch events from the Data API with optional pagination.
+    pub async fn get_data_events(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<DataEvent>> {
+        let data_host = "https://data-api.polymarket.com";
+        let resp = self
+            .http
+            .get(format!(
+                "{}/events?limit={}&offset={}",
+                data_host, limit, offset
+            ))
+            .send()
+            .await
+            .context("data api get_events failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+
+        let events: Vec<DataEvent> = raw
+            .iter()
+            .filter_map(|e| {
+                let event_id = e.get("id")?.as_str()?.to_string();
+                let title = e
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let slug = e
+                    .get("slug")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let markets: Vec<DataEventMarket> = e
+                    .get("markets")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|m| {
+                                Some(DataEventMarket {
+                                    condition_id: m.get("conditionId")?.as_str()?.to_string(),
+                                    question: m
+                                        .get("question")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    neg_risk: m
+                                        .get("negRisk")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false),
+                                    neg_risk_market_id: m
+                                        .get("negRiskMarketID")
+                                        .and_then(|v| v.as_str())
+                                        .map(String::from),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                Some(DataEvent {
+                    event_id,
+                    title,
+                    slug,
+                    markets,
+                })
+            })
+            .collect();
+
+        info!(count = events.len(), "data_api.events");
+        Ok(events)
+    }
+
+    // ------------------------------------------------------------------
+    // Data API — Rich market metadata
+    // ------------------------------------------------------------------
+
+    /// Fetch rich market metadata from the Data API.
+    pub async fn get_data_markets(
+        &self,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<DataMarket>> {
+        let data_host = "https://data-api.polymarket.com";
+        let resp = self
+            .http
+            .get(format!(
+                "{}/markets?limit={}&offset={}",
+                data_host, limit, offset
+            ))
+            .send()
+            .await
+            .context("data api get_markets failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+
+        let markets: Vec<DataMarket> = raw
+            .iter()
+            .filter_map(|m| {
+                Some(DataMarket {
+                    condition_id: m.get("conditionId")?.as_str()?.to_string(),
+                    question: m
+                        .get("question")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    event_id: m
+                        .get("eventId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    neg_risk: m
+                        .get("negRisk")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    neg_risk_market_id: m
+                        .get("negRiskMarketID")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    volume: m
+                        .get("volume")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    liquidity: m
+                        .get("liquidity")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    active: m
+                        .get("active")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                })
+            })
+            .collect();
+
+        info!(count = markets.len(), "data_api.markets");
+        Ok(markets)
+    }
+
+    // ------------------------------------------------------------------
+    // Data API — Rewards
+    // ------------------------------------------------------------------
+
+    /// Fetch liquidity reward programs from the CLOB API.
+    pub async fn get_rewards(&self) -> Result<Vec<RewardInfo>> {
+        let resp = self
+            .http
+            .get(format!("{}/rewards", self.host))
+            .send()
+            .await
+            .context("polymarket get_rewards failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: serde_json::Value = resp.json().await?;
+        let arr = raw.as_array().cloned().unwrap_or_default();
+
+        let rewards: Vec<RewardInfo> = arr
+            .iter()
+            .filter_map(|r| {
+                Some(RewardInfo {
+                    market_id: r.get("market_id")?.as_str()?.to_string(),
+                    reward_rate: r
+                        .get("reward_rate")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    reward_type: r
+                        .get("reward_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("liquidity")
+                        .to_string(),
+                    min_size: r
+                        .get("min_size")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                })
+            })
+            .collect();
+
+        info!(count = rewards.len(), "polymarket.get_rewards");
+        Ok(rewards)
+    }
+
+    // ------------------------------------------------------------------
+    // Data API — Activity
+    // ------------------------------------------------------------------
+
+    /// Fetch recent activity (volume/price changes) from the Data API.
+    pub async fn get_data_activity(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ActivityRecord>> {
+        let data_host = "https://data-api.polymarket.com";
+        let resp = self
+            .http
+            .get(format!("{}/activity?limit={}", data_host, limit))
+            .send()
+            .await
+            .context("data api get_activity failed")?;
+
+        resp.error_for_status_ref()?;
+        let raw: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+
+        let records: Vec<ActivityRecord> = raw
+            .iter()
+            .filter_map(|a| {
+                Some(ActivityRecord {
+                    condition_id: a.get("conditionId")?.as_str()?.to_string(),
+                    volume_24h: a
+                        .get("volume24h")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    price_change_24h: a
+                        .get("priceChange24h")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    last_price: a
+                        .get("lastPrice")
+                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .unwrap_or(0.0),
+                    timestamp: a
+                        .get("timestamp")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                })
+            })
+            .collect();
+
+        info!(count = records.len(), "data_api.activity");
+        Ok(records)
+    }
+
+    // ------------------------------------------------------------------
+    // Data API — Holders
+    // ------------------------------------------------------------------
 
     /// Fetch top holders for a market from the Data API.
     pub async fn get_holders(&self, condition_id: &str, limit: u32) -> Result<Vec<MarketHolder>> {
@@ -1103,5 +1529,85 @@ mod tests {
         });
         let m = parse_clob_market(&raw).unwrap();
         assert_eq!(m.end_date, "2025-12-31");
+    }
+
+    #[test]
+    fn test_neg_risk_market_info_struct() {
+        let info = NegRiskMarketInfo {
+            neg_risk_market_id: "nr_1".to_string(),
+            condition_ids: vec!["c1".to_string(), "c2".to_string()],
+            questions: vec!["Q1?".to_string(), "Q2?".to_string()],
+        };
+        assert_eq!(info.condition_ids.len(), 2);
+        let json_str = serde_json::to_string(&info).unwrap();
+        let _: NegRiskMarketInfo = serde_json::from_str(&json_str).unwrap();
+    }
+
+    #[test]
+    fn test_data_event_struct() {
+        let event = DataEvent {
+            event_id: "e1".to_string(),
+            title: "Test Event".to_string(),
+            slug: "test-event".to_string(),
+            markets: vec![DataEventMarket {
+                condition_id: "c1".to_string(),
+                question: "Will it rain?".to_string(),
+                neg_risk: false,
+                neg_risk_market_id: None,
+            }],
+        };
+        assert_eq!(event.markets.len(), 1);
+        assert!(!event.markets[0].neg_risk);
+    }
+
+    #[test]
+    fn test_tick_size_struct() {
+        let ts = TickSize {
+            token_id: "t1".to_string(),
+            min_tick_size: 0.01,
+        };
+        let json_str = serde_json::to_string(&ts).unwrap();
+        let deserialized: TickSize = serde_json::from_str(&json_str).unwrap();
+        assert!((deserialized.min_tick_size - 0.01).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_data_market_struct() {
+        let dm = DataMarket {
+            condition_id: "c1".to_string(),
+            question: "Test?".to_string(),
+            event_id: "e1".to_string(),
+            neg_risk: true,
+            neg_risk_market_id: Some("nr_1".to_string()),
+            volume: 50000.0,
+            liquidity: 10000.0,
+            active: true,
+        };
+        assert!(dm.neg_risk);
+        assert_eq!(dm.neg_risk_market_id, Some("nr_1".to_string()));
+    }
+
+    #[test]
+    fn test_reward_info_struct() {
+        let r = RewardInfo {
+            market_id: "m1".to_string(),
+            reward_rate: 0.05,
+            reward_type: "liquidity".to_string(),
+            min_size: 100.0,
+        };
+        let json_str = serde_json::to_string(&r).unwrap();
+        let _: RewardInfo = serde_json::from_str(&json_str).unwrap();
+    }
+
+    #[test]
+    fn test_activity_record_struct() {
+        let a = ActivityRecord {
+            condition_id: "c1".to_string(),
+            volume_24h: 25000.0,
+            price_change_24h: 0.05,
+            last_price: 0.65,
+            timestamp: "2025-01-01T00:00:00Z".to_string(),
+        };
+        assert!((a.volume_24h - 25000.0).abs() < 1e-10);
     }
 }
