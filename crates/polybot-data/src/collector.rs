@@ -912,10 +912,16 @@ fn parse_market_info(raw: &serde_json::Value) -> Option<MarketInfo> {
         }
     };
 
-    // Parse token IDs
+    // Parse token IDs — Gamma API returns clobTokenIds as either:
+    // - A JSON array: ["tok1", "tok2"]
+    // - A string containing a JSON array: "[\"tok1\", \"tok2\"]"
     let clob_ids: Vec<String> = obj
         .get("clobTokenIds")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .and_then(|v| match v {
+            serde_json::Value::Array(_) => serde_json::from_value(v.clone()).ok(),
+            serde_json::Value::String(s) => serde_json::from_str(s).ok(),
+            _ => None,
+        })
         .unwrap_or_default();
     let yes_token = clob_ids.first().cloned().unwrap_or_default();
     let no_token = clob_ids.get(1).cloned().unwrap_or_default();

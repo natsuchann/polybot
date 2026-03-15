@@ -4,6 +4,16 @@ max_exposure_usd = 100
 max_positions = 15
 max_position_pct = 5.0
 
+# ---------------------------------------------------------------------------
+# Fee configuration — per-market-category fee models
+# ---------------------------------------------------------------------------
+[fees]
+# Categories that get sports fees (fee_rate=0.0175, exponent=1, rebate=25%)
+sports_categories = ["Sports", "NBA", "NFL", "Soccer", "Football", "Baseball", "Hockey", "MMA", "Tennis", "Golf"]
+# Categories that get crypto fees (fee_rate=0.25, exponent=2, rebate=20%)
+crypto_categories = ["Crypto", "Bitcoin", "Ethereum"]
+# All other categories are fee-free (Politics, Economics, Pop Culture, etc.)
+
 [redis]
 url = "redis://localhost:6379"
 

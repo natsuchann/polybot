@@ -311,6 +311,7 @@ mod tests {
             expiry: None,
             category: "crypto".to_string(),
             platform: "polymarket".to_string(),
+            fee_category: polybot_core::types::FeeCategory::default(),
             metadata: HashMap::new(),
         }
     }

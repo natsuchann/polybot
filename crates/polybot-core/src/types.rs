@@ -56,7 +56,34 @@ pub struct Order {
     pub updated_at: DateTime<Utc>,
 }
 
-/// A single executed trade.
+/// A tracked position in a market.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Position {
+    pub market_id: String,
+    pub side: OrderSide,
+    pub quantity: Decimal,
+    pub avg_entry_price: Decimal,
+    pub unrealized_pnl: Decimal,
+    pub realized_pnl: Decimal,
+}
+
+/// A single price level in an orderbook.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderbookLevel {
+    pub price: Decimal,
+    pub quantity: Decimal,
+}
+
+/// A full orderbook snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Orderbook {
+    pub market_id: String,
+    pub bids: Vec<OrderbookLevel>,
+    pub asks: Vec<OrderbookLevel>,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// A completed trade record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Trade {
     pub id: Uuid,
@@ -68,44 +95,93 @@ pub struct Trade {
     pub timestamp: DateTime<Utc>,
 }
 
-/// Current position in a market.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Position {
-    pub market_id: String,
-    pub side: OrderSide,
-    pub quantity: Decimal,
-    pub avg_entry_price: Decimal,
-    pub unrealized_pnl: Decimal,
-    pub realized_pnl: Decimal,
+/// Market fee category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeeCategory {
+    /// Crypto markets: fee_rate=0.25, exponent=2, rebate=20%.
+    Crypto,
+    /// Sports markets: fee_rate=0.0175, exponent=1, rebate=25%.
+    Sports,
+    /// No fees (politics, economics, pop culture, etc.).
+    FeeFree,
 }
 
-/// A single price level in the order book.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OrderbookLevel {
-    pub price: Decimal,
-    pub quantity: Decimal,
+impl Default for FeeCategory {
+    fn default() -> Self {
+        FeeCategory::FeeFree
+    }
 }
 
-/// Snapshot of an order book for a given market.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Orderbook {
-    pub market_id: String,
-    pub bids: Vec<OrderbookLevel>,
-    pub asks: Vec<OrderbookLevel>,
-    pub timestamp: DateTime<Utc>,
+impl FeeCategory {
+    /// Determine fee category from a market category string.
+    pub fn from_category_str(category: &str) -> Self {
+        let cat = category.to_lowercase();
+        if cat.contains("crypto")
+            || cat.contains("bitcoin")
+            || cat.contains("ethereum")
+            || cat.contains("btc")
+            || cat.contains("eth")
+        {
+            FeeCategory::Crypto
+        } else if cat.contains("sport")
+            || cat.contains("nba")
+            || cat.contains("nfl")
+            || cat.contains("soccer")
+            || cat.contains("football")
+            || cat.contains("baseball")
+            || cat.contains("hockey")
+            || cat.contains("mma")
+            || cat.contains("tennis")
+            || cat.contains("golf")
+        {
+            FeeCategory::Sports
+        } else {
+            FeeCategory::FeeFree
+        }
+    }
 }
 
-/// Calculate the fee for a trade on Polymarket.
+/// Calculate the taker fee for a trade on Polymarket (crypto markets).
 ///
-/// Formula: `fee = quantity * 0.25 * p * (1.0 - p)^2`
-/// where `p` is the price expressed as a probability (0..1).
+/// Formula: `fee = quantity * fee_rate * (p * (1 - p))^exponent`
+///
+/// For crypto markets (fee_rate=0.25, exponent=2):
+/// `fee = quantity * 0.25 * p² * (1 - p)²`
+///
+/// Max effective rate is 1.56% at p=0.50.
+/// The formula is symmetric: fee(p) == fee(1-p).
 pub fn calculate_fee(price: Decimal, quantity: Decimal) -> Decimal {
-    let one = Decimal::ONE;
-    let quarter = Decimal::new(25, 2); // 0.25
-    let complement = one - price; // (1 - p)
-    let complement_sq = complement * complement; // (1 - p)^2
+    calculate_fee_for_category(price, quantity, FeeCategory::Crypto)
+}
 
-    quantity * quarter * price * complement_sq
+/// Calculate the taker fee for a trade with a specific fee category.
+///
+/// - Crypto: `fee = quantity * 0.25 * (p * (1 - p))^2`
+/// - Sports: `fee = quantity * 0.0175 * p * (1 - p)`
+/// - FeeFree: `0`
+pub fn calculate_fee_for_category(
+    price: Decimal,
+    quantity: Decimal,
+    category: FeeCategory,
+) -> Decimal {
+    match category {
+        FeeCategory::FeeFree => Decimal::ZERO,
+        FeeCategory::Crypto => {
+            let quarter = Decimal::new(25, 2); // 0.25
+            let complement = Decimal::ONE - price;
+            let p_times_comp = price * complement;
+            let squared = p_times_comp * p_times_comp;
+            quantity * quarter * squared
+        }
+        FeeCategory::Sports => {
+            // 0.0175 = 175/10000
+            let fee_rate = Decimal::new(175, 4); // 0.0175
+            let complement = Decimal::ONE - price;
+            let p_times_comp = price * complement;
+            quantity * fee_rate * p_times_comp
+        }
+    }
 }
 
 #[cfg(test)]
@@ -113,11 +189,56 @@ mod tests {
     use super::*;
     use rust_decimal_macros::dec;
 
+    // --- FeeCategory ---
+
+    #[test]
+    fn test_fee_category_from_crypto() {
+        assert_eq!(
+            FeeCategory::from_category_str("Crypto"),
+            FeeCategory::Crypto
+        );
+        assert_eq!(
+            FeeCategory::from_category_str("Bitcoin Price"),
+            FeeCategory::Crypto
+        );
+    }
+
+    #[test]
+    fn test_fee_category_from_sports() {
+        assert_eq!(
+            FeeCategory::from_category_str("Sports"),
+            FeeCategory::Sports
+        );
+        assert_eq!(FeeCategory::from_category_str("NBA"), FeeCategory::Sports);
+    }
+
+    #[test]
+    fn test_fee_category_from_fee_free() {
+        assert_eq!(
+            FeeCategory::from_category_str("Politics"),
+            FeeCategory::FeeFree
+        );
+        assert_eq!(
+            FeeCategory::from_category_str("Economics"),
+            FeeCategory::FeeFree
+        );
+        assert_eq!(
+            FeeCategory::from_category_str(""),
+            FeeCategory::FeeFree
+        );
+    }
+
+    #[test]
+    fn test_fee_category_default() {
+        assert_eq!(FeeCategory::default(), FeeCategory::FeeFree);
+    }
+
+    // --- calculate_fee (crypto default) ---
+
     #[test]
     fn test_fee_at_half() {
-        // At p=0.5: fee = qty * 0.25 * 0.5 * 0.25 = qty * 0.03125
         let fee = calculate_fee(dec!(0.5), dec!(100));
-        assert_eq!(fee, dec!(3.125));
+        assert_eq!(fee, dec!(1.5625));
     }
 
     #[test]
@@ -132,33 +253,22 @@ mod tests {
         assert_eq!(fee, dec!(0.0));
     }
 
-    // ====================================================================
-    // Negative prices (should compute without panicking)
-    // ====================================================================
-
     #[test]
     fn test_fee_negative_price() {
-        // fee = 100 * 0.25 * (-0.1) * (1.1)^2 = 100 * 0.25 * -0.1 * 1.21 = -3.025
         let fee = calculate_fee(dec!(-0.1), dec!(100));
-        assert_eq!(fee, dec!(-3.025));
+        assert_eq!(fee, dec!(0.3025));
     }
-
-    // ====================================================================
-    // Extreme quantities
-    // ====================================================================
 
     #[test]
     fn test_fee_very_large_quantity() {
         let fee = calculate_fee(dec!(0.5), dec!(1000000));
-        // = 1_000_000 * 0.25 * 0.5 * 0.25 = 31250
-        assert_eq!(fee, dec!(31250));
+        assert_eq!(fee, dec!(15625));
     }
 
     #[test]
     fn test_fee_very_small_quantity() {
         let fee = calculate_fee(dec!(0.5), dec!(0.001));
-        // = 0.001 * 0.25 * 0.5 * 0.25 = 0.00003125
-        assert_eq!(fee, dec!(0.00003125));
+        assert_eq!(fee, dec!(0.000015625));
     }
 
     #[test]
@@ -167,36 +277,35 @@ mod tests {
         assert_eq!(fee, dec!(0));
     }
 
-    // ====================================================================
-    // Edge case prices
-    // ====================================================================
-
     #[test]
     fn test_fee_price_near_zero() {
-        // p=0.01: fee = 100 * 0.25 * 0.01 * 0.9801 = 0.245025
         let fee = calculate_fee(dec!(0.01), dec!(100));
-        assert_eq!(fee, dec!(0.245025));
+        assert_eq!(fee, dec!(0.00245025));
     }
 
     #[test]
     fn test_fee_price_near_one() {
-        // p=0.99: fee = 100 * 0.25 * 0.99 * 0.0001 = 0.002475
         let fee = calculate_fee(dec!(0.99), dec!(100));
-        assert_eq!(fee, dec!(0.002475));
+        assert_eq!(fee, dec!(0.00245025));
     }
 
     #[test]
     fn test_fee_at_quarter() {
-        // p=0.25: fee = 100 * 0.25 * 0.25 * 0.5625 = 3.515625
         let fee = calculate_fee(dec!(0.25), dec!(100));
-        assert_eq!(fee, dec!(3.515625));
+        assert_eq!(fee, dec!(0.87890625));
     }
 
     #[test]
     fn test_fee_at_three_quarters() {
-        // p=0.75: fee = 100 * 0.25 * 0.75 * 0.0625 = 1.171875
         let fee = calculate_fee(dec!(0.75), dec!(100));
-        assert_eq!(fee, dec!(1.171875));
+        assert_eq!(fee, dec!(0.87890625));
+    }
+
+    #[test]
+    fn test_fee_symmetric() {
+        let fee_25 = calculate_fee(dec!(0.25), dec!(100));
+        let fee_75 = calculate_fee(dec!(0.75), dec!(100));
+        assert_eq!(fee_25, fee_75);
     }
 
     #[test]
@@ -211,5 +320,41 @@ mod tests {
                 fee
             );
         }
+    }
+
+    // --- calculate_fee_for_category ---
+
+    #[test]
+    fn test_sports_fee_at_half() {
+        // fee = 100 * 0.0175 * (0.5 * 0.5) = 100 * 0.0175 * 0.25 = 0.4375
+        let fee = calculate_fee_for_category(dec!(0.5), dec!(100), FeeCategory::Sports);
+        assert_eq!(fee, dec!(0.4375));
+    }
+
+    #[test]
+    fn test_sports_fee_at_quarter() {
+        // fee = 100 * 0.0175 * (0.25 * 0.75) = 100 * 0.0175 * 0.1875 = 0.328125
+        let fee = calculate_fee_for_category(dec!(0.25), dec!(100), FeeCategory::Sports);
+        assert_eq!(fee, dec!(0.328125));
+    }
+
+    #[test]
+    fn test_fee_free_is_zero() {
+        let fee = calculate_fee_for_category(dec!(0.5), dec!(100), FeeCategory::FeeFree);
+        assert_eq!(fee, dec!(0));
+    }
+
+    #[test]
+    fn test_crypto_matches_default() {
+        let default = calculate_fee(dec!(0.5), dec!(100));
+        let explicit = calculate_fee_for_category(dec!(0.5), dec!(100), FeeCategory::Crypto);
+        assert_eq!(default, explicit);
+    }
+
+    #[test]
+    fn test_crypto_more_than_sports() {
+        let crypto = calculate_fee_for_category(dec!(0.5), dec!(100), FeeCategory::Crypto);
+        let sports = calculate_fee_for_category(dec!(0.5), dec!(100), FeeCategory::Sports);
+        assert!(crypto > sports);
     }
 }

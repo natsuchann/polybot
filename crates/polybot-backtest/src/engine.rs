@@ -36,7 +36,7 @@ impl Default for BacktestConfig {
     fn default() -> Self {
         Self {
             initial_capital: 10_000.0,
-            fee_model: FeeModel::Polymarket,
+            fee_model: FeeModel::Crypto,
             slippage_bps: 0,
             strategy_name: "backtest".to_string(),
             max_position_per_market: 100.0,
@@ -62,6 +62,11 @@ pub struct BacktestSignal {
     /// Resolution outcome (1.0 = YES won, 0.0 = NO won).
     /// Only needed for final P&L calculation.
     pub resolution: f64,
+    /// Per-signal fee model override. If `Some`, uses this instead of the
+    /// engine-level `BacktestConfig::fee_model`. This allows mixed-market
+    /// backtests where crypto and fee-free markets coexist.
+    #[serde(default)]
+    pub fee_model_override: Option<FeeModel>,
 }
 
 /// Side of a backtest signal.
@@ -138,8 +143,9 @@ impl PortfolioTracker {
             SignalSide::Sell => signal.price * (1.0 - slippage_frac),
         };
 
-        // Calculate fee
-        let fee = compute_fee(fee_model, exec_price, signal.quantity);
+        // Use per-signal fee override if present, else engine-level model
+        let effective_model = signal.fee_model_override.as_ref().unwrap_or(fee_model);
+        let fee = compute_fee(effective_model, exec_price, signal.quantity);
         let slippage_cost = (exec_price - signal.price).abs() * signal.quantity;
 
         // Calculate P&L
@@ -390,6 +396,7 @@ mod tests {
             price,
             quantity: qty,
             resolution,
+            fee_model_override: None,
         }
     }
 
@@ -400,6 +407,7 @@ mod tests {
             price,
             quantity: qty,
             resolution,
+            fee_model_override: None,
         }
     }
 
@@ -409,7 +417,7 @@ mod tests {
     fn test_config_default() {
         let cfg = BacktestConfig::default();
         assert_eq!(cfg.initial_capital, 10_000.0);
-        assert_eq!(cfg.fee_model, FeeModel::Polymarket);
+        assert_eq!(cfg.fee_model, FeeModel::Crypto);
         assert_eq!(cfg.slippage_bps, 0);
     }
 
@@ -428,7 +436,7 @@ mod tests {
     fn test_tracker_single_winning_buy() {
         let mut tracker = PortfolioTracker::new(10_000.0);
         let signal = buy_signal("m1", 0.4, 10.0, 1.0);
-        let trade = tracker.process_trade(&signal, &FeeModel::Zero, 0);
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 0);
 
         // pnl = 1.0 * 10 - 0.4 * 10 - 0 = 6.0
         assert!((trade.pnl - 6.0).abs() < 1e-10);
@@ -439,7 +447,7 @@ mod tests {
     fn test_tracker_single_losing_buy() {
         let mut tracker = PortfolioTracker::new(10_000.0);
         let signal = buy_signal("m1", 0.7, 10.0, 0.0);
-        let trade = tracker.process_trade(&signal, &FeeModel::Zero, 0);
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 0);
 
         // pnl = 0 * 10 - 0.7 * 10 - 0 = -7.0
         assert!((trade.pnl - (-7.0)).abs() < 1e-10);
@@ -449,7 +457,7 @@ mod tests {
     fn test_tracker_sell_trade() {
         let mut tracker = PortfolioTracker::new(10_000.0);
         let signal = sell_signal("m1", 0.6, 10.0, 0.0);
-        let trade = tracker.process_trade(&signal, &FeeModel::Zero, 0);
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 0);
 
         // pnl = 0.6 * 10 - 0.0 * 10 - 0 = 6.0
         assert!((trade.pnl - 6.0).abs() < 1e-10);
@@ -459,12 +467,12 @@ mod tests {
     fn test_tracker_with_polymarket_fees() {
         let mut tracker = PortfolioTracker::new(10_000.0);
         let signal = buy_signal("m1", 0.5, 100.0, 1.0);
-        let trade = tracker.process_trade(&signal, &FeeModel::Polymarket, 0);
+        let trade = tracker.process_trade(&signal, &FeeModel::Crypto, 0);
 
-        // fee = 100 * 0.25 * 0.5 * 0.25 = 3.125
-        assert!((trade.fee - 3.125).abs() < 1e-10);
-        // pnl = 100 * 1.0 - 100 * 0.5 - 3.125 = 46.875
-        assert!((trade.pnl - 46.875).abs() < 1e-10);
+        // fee = 100 * 0.25 * (0.5 * 0.5)^2 = 100 * 0.25 * 0.0625 = 1.5625
+        assert!((trade.fee - 1.5625).abs() < 1e-10);
+        // pnl = 100 * 1.0 - 100 * 0.5 - 1.5625 = 48.4375
+        assert!((trade.pnl - 48.4375).abs() < 1e-10);
     }
 
     #[test]
@@ -472,7 +480,7 @@ mod tests {
         let mut tracker = PortfolioTracker::new(10_000.0);
         let signal = buy_signal("m1", 0.5, 100.0, 1.0);
         // 100 bps = 1% slippage
-        let trade = tracker.process_trade(&signal, &FeeModel::Zero, 100);
+        let trade = tracker.process_trade(&signal, &FeeModel::FeeFree, 100);
 
         // exec_price = 0.5 * 1.01 = 0.505
         assert!((trade.price - 0.505).abs() < 1e-10);
@@ -495,7 +503,7 @@ mod tests {
     fn test_engine_multiple_trades() {
         let config = BacktestConfig {
             initial_capital: 10_000.0,
-            fee_model: FeeModel::Zero,
+            fee_model: FeeModel::FeeFree,
             slippage_bps: 0,
             strategy_name: "test".to_string(),
             max_position_per_market: 100.0,
@@ -517,7 +525,7 @@ mod tests {
     #[test]
     fn test_engine_with_fees() {
         let config = BacktestConfig {
-            fee_model: FeeModel::Polymarket,
+            fee_model: FeeModel::Crypto,
             ..BacktestConfig::default()
         };
         let engine = BacktestEngine::new(config);
@@ -542,7 +550,7 @@ mod tests {
     #[test]
     fn test_engine_metrics_computed() {
         let config = BacktestConfig {
-            fee_model: FeeModel::Zero,
+            fee_model: FeeModel::FeeFree,
             ..BacktestConfig::default()
         };
         let engine = BacktestEngine::new(config);
@@ -561,9 +569,42 @@ mod tests {
     }
 
     #[test]
+    fn test_engine_per_signal_fee_override() {
+        let config = BacktestConfig {
+            fee_model: FeeModel::Crypto, // default: crypto fees
+            ..BacktestConfig::default()
+        };
+        let engine = BacktestEngine::new(config);
+
+        let signals = vec![
+            // This signal uses the engine default (Crypto fees)
+            buy_signal("crypto-m1", 0.5, 100.0, 1.0),
+            // This signal overrides to FeeFree
+            BacktestSignal {
+                market_id: "politics-m2".to_string(),
+                side: SignalSide::Buy,
+                price: 0.5,
+                quantity: 100.0,
+                resolution: 1.0,
+                fee_model_override: Some(FeeModel::FeeFree),
+            },
+        ];
+        let result = engine.run(&signals);
+
+        assert_eq!(result.n_trades, 2);
+        // Crypto trade pays fees, politics doesn't
+        let crypto_trade = &result.trades[0];
+        let politics_trade = &result.trades[1];
+        assert!(crypto_trade.fee > 0.0);
+        assert_eq!(politics_trade.fee, 0.0);
+        // Politics PnL should be higher (no fee drag)
+        assert!(politics_trade.pnl > crypto_trade.pnl);
+    }
+
+    #[test]
     fn test_engine_run_with_prices() {
         let config = BacktestConfig {
-            fee_model: FeeModel::Zero,
+            fee_model: FeeModel::FeeFree,
             ..BacktestConfig::default()
         };
         let engine = BacktestEngine::new(config);

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::str::FromStr;
 use uuid::Uuid;
 
-use polybot_core::types::{OrderSide, Trade};
+use polybot_core::types::{FeeCategory, OrderSide, Trade};
 
 /// Normalize a raw Polymarket WebSocket trade message into a [`Trade`].
 ///
@@ -49,6 +49,64 @@ pub fn normalize_polymarket_trade(raw: &Value) -> Result<Trade> {
     } else {
         Utc::now()
     };
+
+    Ok(Trade {
+        id: Uuid::new_v4(),
+        market_id,
+        side,
+        price,
+        quantity,
+        fee,
+        timestamp,
+    })
+}
+
+/// Normalize a raw Polymarket WebSocket trade with a specific fee category.
+///
+/// Same as [`normalize_polymarket_trade`] but uses the provided fee category
+/// to compute the correct fee (crypto, sports, or fee-free).
+pub fn normalize_polymarket_trade_with_category(
+    raw: &Value,
+    fee_category: FeeCategory,
+) -> Result<Trade> {
+    let market_id = raw
+        .get("market")
+        .or_else(|| raw.get("asset_id"))
+        .and_then(|v| v.as_str())
+        .context("missing 'market' or 'asset_id' field")?
+        .to_string();
+
+    let side_str = raw
+        .get("side")
+        .and_then(|v| v.as_str())
+        .context("missing 'side' field")?;
+
+    let side = match side_str.to_uppercase().as_str() {
+        "BUY" => OrderSide::Buy,
+        "SELL" => OrderSide::Sell,
+        other => anyhow::bail!("unknown side: {}", other),
+    };
+
+    let price_str = raw
+        .get("price")
+        .and_then(|v| v.as_str())
+        .context("missing 'price' field")?;
+    let price = Decimal::from_str(price_str).context("invalid price decimal")?;
+
+    let size_str = raw
+        .get("size")
+        .and_then(|v| v.as_str())
+        .context("missing 'size' field")?;
+    let quantity = Decimal::from_str(size_str).context("invalid size decimal")?;
+
+    let fee = polybot_core::types::calculate_fee_for_category(price, quantity, fee_category);
+
+    let timestamp: DateTime<Utc> =
+        if let Some(ts) = raw.get("timestamp").and_then(|v| v.as_u64()) {
+            DateTime::from_timestamp_millis(ts as i64).unwrap_or_else(Utc::now)
+        } else {
+            Utc::now()
+        };
 
     Ok(Trade {
         id: Uuid::new_v4(),
@@ -123,8 +181,8 @@ mod tests {
         assert_eq!(trade.side, OrderSide::Buy);
         assert_eq!(trade.price, dec!(0.65));
         assert_eq!(trade.quantity, dec!(50));
-        // fee = 50 * 0.25 * 0.65 * (0.35)^2 = 50 * 0.25 * 0.65 * 0.1225 = 0.99531250
-        assert_eq!(trade.fee, dec!(0.99531250));
+        // fee = 50 * 0.25 * (0.65 * 0.35)^2 = 50 * 0.25 * 0.05175625 = 0.646953125
+        assert_eq!(trade.fee, dec!(0.646953125));
     }
 
     #[test]

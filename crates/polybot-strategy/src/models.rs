@@ -172,6 +172,9 @@ pub struct Market {
     pub category: String,
     #[serde(default = "default_platform")]
     pub platform: String,
+    /// Fee model for this market, derived from category.
+    #[serde(default)]
+    pub fee_category: polybot_core::types::FeeCategory,
     #[serde(default)]
     pub metadata: HashMap<String, serde_json::Value>,
 }
@@ -445,6 +448,7 @@ impl From<polybot_core::types::Market> for Market {
             liquidity: 0.0,
             expiry: None,
             category: String::new(),
+            fee_category: polybot_core::types::FeeCategory::default(),
             platform: "polymarket".to_string(),
             metadata: HashMap::new(),
         }
@@ -727,6 +731,7 @@ mod tests {
             liquidity: 0.0,
             expiry: None,
             category: String::new(),
+            fee_category: polybot_core::types::FeeCategory::default(),
             platform: "polymarket".to_string(),
             metadata: HashMap::new(),
         };
@@ -739,6 +744,7 @@ mod tests {
             liquidity: 0.0,
             expiry: None,
             category: String::new(),
+            fee_category: polybot_core::types::FeeCategory::default(),
             platform: "kalshi".to_string(),
             metadata: HashMap::new(),
         };
@@ -790,6 +796,7 @@ mod tests {
             liquidity: 10_000.0,
             expiry: None,
             category: "weather".to_string(),
+            fee_category: polybot_core::types::FeeCategory::default(),
             platform: "polymarket".to_string(),
             metadata: HashMap::new(),
         };

@@ -110,6 +110,7 @@ impl KalshiClient {
                         .unwrap_or("")
                         .to_string(),
                     platform: "kalshi".to_string(),
+                    fee_category: polybot_core::types::FeeCategory::default(),
                     metadata: HashMap::new(),
                 });
             }
@@ -159,6 +160,7 @@ impl KalshiClient {
                 .unwrap_or("")
                 .to_string(),
             platform: "kalshi".to_string(),
+            fee_category: polybot_core::types::FeeCategory::default(),
             metadata: HashMap::new(),
         }))
     }
@@ -458,6 +460,7 @@ mod tests {
             expiry: None,
             category: String::new(),
             platform: platform.to_string(),
+            fee_category: polybot_core::types::FeeCategory::default(),
             metadata: HashMap::new(),
         }
     }

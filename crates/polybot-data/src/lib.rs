@@ -6,5 +6,6 @@ pub mod feature_eng;
 pub mod loader;
 pub mod normalize;
 pub mod parquet_store;
+pub mod prepare;
 pub mod redis_bridge;
 pub mod storage;
