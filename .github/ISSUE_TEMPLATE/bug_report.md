@@ -27,7 +27,6 @@ What actually happened.
 ## Environment
 
 - OS:
-- Python version:
 - Rust version:
 - Trading mode (paper/live/backtest):
 

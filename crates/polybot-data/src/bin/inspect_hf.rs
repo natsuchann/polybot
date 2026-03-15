@@ -9,37 +9,35 @@ fn read_parquet_robust(path: &str) -> anyhow::Result<DataFrame> {
         Ok(df) => return Ok(df),
         Err(e) => {
             eprintln!(
-                "Direct parquet read failed ({}), trying with schema override...",
+                "Direct parquet read failed ({}), reading only safe columns...",
                 e
             );
         }
     }
 
-    // Get the arrow schema to find UInt8/UInt16 columns
+    // Get the arrow schema to find UInt8/UInt16 columns and skip them
     let file2 = File::open(path)?;
     let arrow_schema = ParquetReader::new(file2).schema()?;
 
-    // Build select expressions that cast UInt8/UInt16 columns to Int32
-    let mut select_exprs: Vec<Expr> = Vec::new();
-    let mut has_uint = false;
+    let mut safe_cols: Vec<String> = Vec::new();
+    let mut uint_cols: Vec<String> = Vec::new();
     for (name, field) in arrow_schema.iter() {
         let dt_str = format!("{:?}", field.dtype());
-        let c = col(PlSmallStr::from_str(name.as_str()));
         if dt_str.contains("UInt8") || dt_str.contains("UInt16") {
-            select_exprs.push(c.cast(DataType::Int32));
-            has_uint = true;
+            uint_cols.push(name.to_string());
         } else {
-            select_exprs.push(c);
+            safe_cols.push(name.to_string());
         }
     }
 
-    if !has_uint {
-        anyhow::bail!("No UInt columns found but read still failed");
-    }
+    eprintln!("Skipping UInt8/UInt16 columns: {:?}", uint_cols);
 
-    let df = LazyFrame::scan_parquet(path, Default::default())?
-        .select(select_exprs)
-        .collect()?;
+    // Read only the safe columns
+    let file3 = File::open(path)?;
+    let df = ParquetReader::new(file3)
+        .with_columns(Some(safe_cols))
+        .finish()?;
+
     Ok(df)
 }
 
@@ -171,8 +169,12 @@ fn main() -> anyhow::Result<()> {
             let mut parse_fail = 0usize;
             for val in s.into_iter().flatten() {
                 {
+                    // Handle Python-style single quotes: ['1', '0'] -> ["1", "0"]
+                    let fixed = val.replace('\'', "\"");
+                    let json_val = if fixed != val { &fixed } else { val };
+
                     // Try as JSON array of strings first
-                    if let Ok(prices) = serde_json::from_str::<Vec<String>>(val)
+                    if let Ok(prices) = serde_json::from_str::<Vec<String>>(json_val)
                         && prices.len() >= 2
                     {
                         let p1: f64 = prices[0].parse().unwrap_or(0.5);
@@ -187,7 +189,7 @@ fn main() -> anyhow::Result<()> {
                         continue;
                     }
                     // Try as array of numbers
-                    if let Ok(prices) = serde_json::from_str::<Vec<f64>>(val)
+                    if let Ok(prices) = serde_json::from_str::<Vec<f64>>(json_val)
                         && prices.len() >= 2
                     {
                         if prices[0] > 0.9 {

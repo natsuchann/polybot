@@ -856,18 +856,18 @@ mod tests {
 
         // [trading]
         assert_eq!(config.trading.mode, "paper");
-        assert_eq!(config.trading.max_exposure_usd, 100.0);
-        assert_eq!(config.trading.max_positions, 15);
-        assert_eq!(config.trading.max_position_pct, 5.0);
+        assert_eq!(config.trading.max_exposure_usd, 500.0);
+        assert_eq!(config.trading.max_positions, 20);
+        assert_eq!(config.trading.max_position_pct, 10.0);
 
         // [risk]
-        assert_eq!(config.risk.circuit_breaker_consecutive_losses, 3);
-        assert_eq!(config.risk.circuit_breaker_daily_loss_pct, 15.0);
-        assert_eq!(config.risk.circuit_breaker_weekly_loss_pct, 25.0);
+        assert_eq!(config.risk.circuit_breaker_consecutive_losses, 5);
+        assert_eq!(config.risk.circuit_breaker_daily_loss_pct, 20.0);
+        assert_eq!(config.risk.circuit_breaker_weekly_loss_pct, 35.0);
         assert_eq!(config.risk.half_kelly_window, 100);
-        assert_eq!(config.risk.inventory_limit_pct, 30.0);
-        assert_eq!(config.risk.inventory_warn_pct, 25.0);
-        assert_eq!(config.risk.inventory_force_reduce_pct, 40.0);
+        assert_eq!(config.risk.inventory_limit_pct, 40.0);
+        assert_eq!(config.risk.inventory_warn_pct, 30.0);
+        assert_eq!(config.risk.inventory_force_reduce_pct, 50.0);
 
         // [redis]
         assert_eq!(config.redis.url, "redis://localhost:6379");

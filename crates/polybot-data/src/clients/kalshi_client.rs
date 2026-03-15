@@ -264,9 +264,7 @@ pub fn match_markets(
 
         for (cid, question) in polymarket_questions {
             let sim = title_similarity(kalshi_title, question);
-            if sim >= min_similarity
-                && (best_match.is_none() || sim > best_match.unwrap().1)
-            {
+            if sim >= min_similarity && (best_match.is_none() || sim > best_match.unwrap().1) {
                 best_match = Some((cid.as_str(), sim));
             }
         }
@@ -291,7 +289,10 @@ mod tests {
 
     #[test]
     fn test_title_similarity_exact() {
-        assert!((title_similarity("Will Bitcoin hit 100k?", "Will Bitcoin hit 100k?") - 1.0).abs() < 1e-10);
+        assert!(
+            (title_similarity("Will Bitcoin hit 100k?", "Will Bitcoin hit 100k?") - 1.0).abs()
+                < 1e-10
+        );
     }
 
     #[test]
@@ -338,10 +339,7 @@ mod tests {
             "0xabc123".to_string(),
             "Bitcoin price above 100000 end of December 2025".to_string(),
         );
-        poly.insert(
-            "0xdef456".to_string(),
-            "Super Bowl 2025 winner".to_string(),
-        );
+        poly.insert("0xdef456".to_string(), "Super Bowl 2025 winner".to_string());
 
         let matches = match_markets(&kalshi, &poly, 0.2);
         assert_eq!(matches.len(), 1);

@@ -39,7 +39,9 @@ use polybot_backtest::market_replay::{
 };
 use polybot_backtest::monte_carlo::{MCResult, MonteCarloSimulator};
 use polybot_backtest::optimizer::{BestParams, Direction, RandomSearchOptimizer};
-use polybot_backtest::signal_generator::{ExitResult, SignalDecision, all_generators, resolve_exit_spec};
+use polybot_backtest::signal_generator::{
+    ExitResult, SignalDecision, all_generators, resolve_exit_spec,
+};
 use polybot_backtest::walk_forward::{WalkForwardOptimizer, WalkForwardSummary};
 
 // ---------------------------------------------------------------------------
@@ -725,8 +727,7 @@ fn decisions_to_signals_with_exits(
                 ticks.and_then(|t| {
                     // Find entry point in tick stream (first tick after entry)
                     let entry_ts = t.first().map(|tt| tt.timestamp).unwrap_or(0);
-                    let vwap = t.iter().map(|tt| tt.price).sum::<f64>()
-                        / t.len().max(1) as f64;
+                    let vwap = t.iter().map(|tt| tt.price).sum::<f64>() / t.len().max(1) as f64;
                     resolve_exit_spec(spec, adjusted_price, entry_ts, decision.side, t, vwap)
                 })
             } else if generator.supports_exit() {
@@ -1120,7 +1121,10 @@ fn main() -> Result<()> {
                 };
                 if kelly_frac > 0.001 {
                     info!(strategy = %name, kelly = format!("{:.4}", kelly_frac), "injecting Kelly fraction");
-                    full_best.insert("_kelly_fraction".to_string(), serde_json::Value::from(kelly_frac));
+                    full_best.insert(
+                        "_kelly_fraction".to_string(),
+                        serde_json::Value::from(kelly_frac),
+                    );
                 }
 
                 opt_params = Some(best.params.clone());

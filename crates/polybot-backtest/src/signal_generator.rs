@@ -113,7 +113,10 @@ pub fn resolve_exit_spec(
         let price = tick.price;
 
         // Time-based exit
-        if spec.max_hold_ms.is_some_and(|max| tick.timestamp - entry_ts >= max) {
+        if spec
+            .max_hold_ms
+            .is_some_and(|max| tick.timestamp - entry_ts >= max)
+        {
             return Some(make_exit(tick));
         }
 
@@ -194,7 +197,12 @@ fn position_size(params: &HashMap<String, Value>, price: f64, max_position: f64)
 
 /// Compute position size scaled by estimated edge.
 /// Higher edge = larger position (up to 2x base). No edge info = base size.
-fn edge_scaled_position(params: &HashMap<String, Value>, price: f64, max_position: f64, edge: f64) -> f64 {
+fn edge_scaled_position(
+    params: &HashMap<String, Value>,
+    price: f64,
+    max_position: f64,
+    edge: f64,
+) -> f64 {
     let base = position_size(params, price, max_position);
     let scale = (1.0 + edge.abs() * 10.0).clamp(0.5, 2.0);
     (base * scale).min(max_position).max(1.0)
@@ -1088,8 +1096,7 @@ impl LiveSignalGenerator for AiArbSignalGen {
             let noise_penalty = 1.0 - variance.sqrt().min(0.3) / 0.3; // 1.0 if low noise, 0.0 if high
 
             // Combined mispricing score
-            let score = (volume_score * confidence_weight
-                + flow_score * (1.0 - confidence_weight))
+            let score = (volume_score * confidence_weight + flow_score * (1.0 - confidence_weight))
                 * noise_penalty
                 * (1.0 + momentum);
 
@@ -1186,9 +1193,8 @@ impl LiveSignalGenerator for OracleWindowSignalGen {
             // Strong convergence: price is near extreme AND moves are monotonic
             let is_converging_yes =
                 last_price > convergence && monotonicity > 0.7 && up_count > down_count;
-            let is_converging_no = last_price < (1.0 - convergence)
-                && monotonicity > 0.7
-                && down_count > up_count;
+            let is_converging_no =
+                last_price < (1.0 - convergence) && monotonicity > 0.7 && down_count > up_count;
 
             if is_converging_yes {
                 // Price converging to 1.0 — buy YES
@@ -1662,12 +1668,20 @@ pub struct NewsSentimentSignalGen;
 
 impl NewsSentimentSignalGen {
     const BULLISH_KEYWORDS: &'static [&'static str] = &[
-        "surges", "rallies", "wins", "passes", "gains", "exceeds", "above",
-        "soars", "record", "approval", "victory",
+        "surges", "rallies", "wins", "passes", "gains", "exceeds", "above", "soars", "record",
+        "approval", "victory",
     ];
     const BEARISH_KEYWORDS: &'static [&'static str] = &[
-        "crashes", "falls", "drops", "loses", "below", "declines", "fails",
-        "rejects", "defeat", "collapses",
+        "crashes",
+        "falls",
+        "drops",
+        "loses",
+        "below",
+        "declines",
+        "fails",
+        "rejects",
+        "defeat",
+        "collapses",
     ];
 
     /// Score category text for net sentiment.
@@ -1758,20 +1772,16 @@ impl LiveSignalGenerator for NewsSentimentSignalGen {
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
                         exit_spec: Some(ExitSpec {
-                            take_profit: Some(
-                                if divergence > 0.0 {
-                                    (yes_price + edge * 0.5).min(0.98)
-                                } else {
-                                    (yes_price - edge * 0.5).max(0.02)
-                                },
-                            ),
-                            stop_loss: Some(
-                                if divergence > 0.0 {
-                                    (yes_price - price_divergence).max(0.02)
-                                } else {
-                                    (yes_price + price_divergence).min(0.98)
-                                },
-                            ),
+                            take_profit: Some(if divergence > 0.0 {
+                                (yes_price + edge * 0.5).min(0.98)
+                            } else {
+                                (yes_price - edge * 0.5).max(0.02)
+                            }),
+                            stop_loss: Some(if divergence > 0.0 {
+                                (yes_price - price_divergence).max(0.02)
+                            } else {
+                                (yes_price + price_divergence).min(0.98)
+                            }),
                             max_hold_ms: Some(24 * 3600 * 1000), // 24h max hold
                             exit_at_vwap: false,
                         }),
@@ -1902,7 +1912,7 @@ impl LiveSignalGenerator for HmmRegimeSignalGen {
                             SignalSide::Sell => (yes_price + 0.08).min(0.98),
                         }),
                         max_hold_ms: Some(12 * 3600 * 1000), // 12h
-                        exit_at_vwap: true,                   // mean reversion target
+                        exit_at_vwap: true,                  // mean reversion target
                     }),
                     Regime::Trending => Some(ExitSpec {
                         take_profit: Some(match side {
@@ -2595,7 +2605,10 @@ mod tests {
         params.insert("confidence_weight".to_string(), serde_json::json!(0.5));
 
         let signals = generator.generate_signals(&states, &params);
-        assert!(!signals.is_empty(), "Should detect mispricing from informed flow");
+        assert!(
+            !signals.is_empty(),
+            "Should detect mispricing from informed flow"
+        );
         let c1_signal = signals.iter().find(|(cid, _)| cid == "c1");
         assert!(c1_signal.is_some(), "c1 should have a signal");
         assert!(
@@ -2674,18 +2687,16 @@ mod tests {
             max_hold_ms: None,
             exit_at_vwap: false,
         };
-        let ticks = vec![
-            TradeTick {
-                timestamp: 100,
-                condition_id: "c1".into(),
-                category: String::new(),
-                side: "SELL".into(),
-                outcome: "YES".into(),
-                price: 0.30,
-                usd_amount: 10.0,
-                fee_rate_bps: 0,
-            },
-        ];
+        let ticks = vec![TradeTick {
+            timestamp: 100,
+            condition_id: "c1".into(),
+            category: String::new(),
+            side: "SELL".into(),
+            outcome: "YES".into(),
+            price: 0.30,
+            usd_amount: 10.0,
+            fee_rate_bps: 0,
+        }];
         let result = resolve_exit_spec(&spec, 0.50, 0, SignalSide::Buy, &ticks, 0.50);
         assert!(result.is_some());
         assert!((result.unwrap().exit_price - 0.30).abs() < 1e-10);
@@ -2734,18 +2745,16 @@ mod tests {
             max_hold_ms: None,
             exit_at_vwap: false,
         };
-        let ticks = vec![
-            TradeTick {
-                timestamp: 100,
-                condition_id: "c1".into(),
-                category: String::new(),
-                side: "BUY".into(),
-                outcome: "YES".into(),
-                price: 0.55,
-                usd_amount: 10.0,
-                fee_rate_bps: 0,
-            },
-        ];
+        let ticks = vec![TradeTick {
+            timestamp: 100,
+            condition_id: "c1".into(),
+            category: String::new(),
+            side: "BUY".into(),
+            outcome: "YES".into(),
+            price: 0.55,
+            usd_amount: 10.0,
+            fee_rate_bps: 0,
+        }];
         // Price 0.55 doesn't hit TP=0.90 or SL=0.10
         let result = resolve_exit_spec(&spec, 0.50, 0, SignalSide::Buy, &ticks, 0.50);
         assert!(result.is_none());
@@ -2889,7 +2898,10 @@ mod tests {
         params.insert("min_volume".to_string(), serde_json::json!(1000.0));
 
         let signals = generator.generate_signals(&states, &params);
-        assert!(!signals.is_empty(), "Should detect bullish sentiment divergence");
+        assert!(
+            !signals.is_empty(),
+            "Should detect bullish sentiment divergence"
+        );
         assert!(
             matches!(signals[0].1.side, SignalSide::Buy),
             "Bullish sentiment + low price -> buy"
@@ -2914,7 +2926,10 @@ mod tests {
         params.insert("min_volume".to_string(), serde_json::json!(1000.0));
 
         let signals = generator.generate_signals(&states, &params);
-        assert!(!signals.is_empty(), "Should detect bearish sentiment divergence");
+        assert!(
+            !signals.is_empty(),
+            "Should detect bearish sentiment divergence"
+        );
         assert!(
             matches!(signals[0].1.side, SignalSide::Sell),
             "Bearish sentiment + high price -> sell"
@@ -3018,12 +3033,18 @@ mod tests {
         // High edge → scale up (capped at 2x)
         let scaled = edge_scaled_position(&params, 0.50, 10000.0, 0.20);
         let expected_scale = (1.0 + 0.20 * 10.0_f64).clamp(0.5, 2.0); // 3.0 clamped to 2.0
-        assert!((scaled - base * expected_scale).abs() < 1e-10, "High edge -> 2x base");
+        assert!(
+            (scaled - base * expected_scale).abs() < 1e-10,
+            "High edge -> 2x base"
+        );
 
         // Small edge → moderate scale
         let scaled_small = edge_scaled_position(&params, 0.50, 10000.0, 0.05);
         let expected_scale_small = (1.0 + 0.05 * 10.0_f64).clamp(0.5, 2.0); // 1.5
-        assert!((scaled_small - base * expected_scale_small).abs() < 1e-10, "Small edge -> 1.5x base");
+        assert!(
+            (scaled_small - base * expected_scale_small).abs() < 1e-10,
+            "Small edge -> 1.5x base"
+        );
     }
 
     // --- HmmRegimeSignalGen ---
@@ -3041,8 +3062,8 @@ mod tests {
         state.total_volume_usd = 6000.0;
         // Many small, stable returns → HMM sees low variance
         state.recent_yes_prices = vec![
-            0.50, 0.51, 0.50, 0.51, 0.52, 0.51, 0.52, 0.53, 0.54, 0.55,
-            0.56, 0.57, 0.58, 0.59, 0.60,
+            0.50, 0.51, 0.50, 0.51, 0.52, 0.51, 0.52, 0.53, 0.54, 0.55, 0.56, 0.57, 0.58, 0.59,
+            0.60,
         ];
         states.insert("c1".to_string(), state);
 
@@ -3055,7 +3076,10 @@ mod tests {
         // The HMM may classify differently depending on fit, but the generator
         // should produce *some* signal given enough data and price/VWAP divergence
         if !signals.is_empty() {
-            assert!(signals[0].1.exit_spec.is_some(), "ML signals should have exit spec");
+            assert!(
+                signals[0].1.exit_spec.is_some(),
+                "ML signals should have exit spec"
+            );
         }
     }
 
@@ -3088,8 +3112,8 @@ mod tests {
         state.vwap_yes = 0.50;
         state.total_volume_usd = 6000.0;
         state.recent_yes_prices = vec![
-            0.20, 0.80, 0.25, 0.75, 0.30, 0.70, 0.20, 0.80, 0.25, 0.75,
-            0.30, 0.70, 0.20, 0.80, 0.50,
+            0.20, 0.80, 0.25, 0.75, 0.30, 0.70, 0.20, 0.80, 0.25, 0.75, 0.30, 0.70, 0.20, 0.80,
+            0.50,
         ];
         states.insert("c1".to_string(), state);
 
@@ -3133,7 +3157,10 @@ mod tests {
         params.insert("min_volume".to_string(), serde_json::json!(1000.0));
 
         let signals = generator.generate_signals(&states, &params);
-        assert!(!signals.is_empty(), "Kalman should detect edge from smoothed prices");
+        assert!(
+            !signals.is_empty(),
+            "Kalman should detect edge from smoothed prices"
+        );
         // Kalman smoothed estimate should lag above the drop → buy
         assert!(
             matches!(signals[0].1.side, SignalSide::Buy),
@@ -3162,7 +3189,10 @@ mod tests {
         params.insert("min_volume".to_string(), serde_json::json!(1000.0));
 
         let signals = generator.generate_signals(&states, &params);
-        assert!(signals.is_empty(), "Flat prices -> no Kalman edge -> no signal");
+        assert!(
+            signals.is_empty(),
+            "Flat prices -> no Kalman edge -> no signal"
+        );
     }
 
     #[test]

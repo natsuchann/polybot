@@ -348,10 +348,7 @@ impl PolymarketClient {
 
     /// Fetch prices for multiple tokens in a single call.
     /// Uses the CLOB `/prices` endpoint.
-    pub async fn get_bulk_prices(
-        &self,
-        token_ids: &[String],
-    ) -> Result<HashMap<String, f64>> {
+    pub async fn get_bulk_prices(&self, token_ids: &[String]) -> Result<HashMap<String, f64>> {
         if token_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -406,7 +403,11 @@ impl PolymarketClient {
         let raw: serde_json::Value = resp.json().await?;
         let mid = raw
             .get("mid")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or(v.as_f64()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or(v.as_f64())
+            })
             .unwrap_or(0.5);
         Ok(mid)
     }
@@ -425,7 +426,11 @@ impl PolymarketClient {
         let raw: serde_json::Value = resp.json().await?;
         let spread = raw
             .get("spread")
-            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or(v.as_f64()))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or(v.as_f64())
+            })
             .unwrap_or(0.0);
         Ok(spread)
     }
@@ -519,8 +524,16 @@ impl PolymarketClient {
                         .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))
                         .unwrap_or(0.0),
                     timestamp: t.get("timestamp")?.as_str()?.to_string(),
-                    title: t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                    outcome: t.get("outcome").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    title: t
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    outcome: t
+                        .get("outcome")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 })
             })
             .collect();
@@ -530,15 +543,14 @@ impl PolymarketClient {
     }
 
     /// Fetch top holders for a market from the Data API.
-    pub async fn get_holders(
-        &self,
-        condition_id: &str,
-        limit: u32,
-    ) -> Result<Vec<MarketHolder>> {
+    pub async fn get_holders(&self, condition_id: &str, limit: u32) -> Result<Vec<MarketHolder>> {
         let data_host = "https://data-api.polymarket.com";
         let resp = self
             .http
-            .get(format!("{}/holders?market={}&limit={}", data_host, condition_id, limit))
+            .get(format!(
+                "{}/holders?market={}&limit={}",
+                data_host, condition_id, limit
+            ))
             .send()
             .await
             .context("data api get_holders failed")?;
@@ -553,13 +565,26 @@ impl PolymarketClient {
                 if let Some(h_arr) = token_group.get("holders").and_then(|v| v.as_array()) {
                     for h in h_arr {
                         holders.push(MarketHolder {
-                            address: h.get("proxyWallet").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            name: h.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            address: h
+                                .get("proxyWallet")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            name: h
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                             amount: h
                                 .get("amount")
-                                .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))
+                                .and_then(|v| {
+                                    v.as_f64().or(v.as_str().and_then(|s| s.parse().ok()))
+                                })
                                 .unwrap_or(0.0),
-                            outcome_index: h.get("outcomeIndex").and_then(|v| v.as_i64()).unwrap_or(0) as u8,
+                            outcome_index: h
+                                .get("outcomeIndex")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as u8,
                         });
                     }
                 }
