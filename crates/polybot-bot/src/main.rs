@@ -60,6 +60,24 @@ async fn main() -> Result<()> {
         "polybot starting"
     );
 
+    // Pre-flight checks
+    if config.trading.mode == "live" {
+        if std::env::var("POLYMARKET_PRIVATE_KEY").is_err() {
+            anyhow::bail!("POLYMARKET_PRIVATE_KEY not set — required for live trading");
+        }
+        info!("pre-flight: POLYMARKET_PRIVATE_KEY set");
+    }
+    if config.trading.enabled_strategies.is_empty() {
+        anyhow::bail!("no strategies enabled — check config [strategies.*.enabled]");
+    }
+    if config.trading.max_exposure_usd <= 0.0 {
+        anyhow::bail!("max_exposure_usd must be > 0");
+    }
+    info!(
+        n_enabled = config.trading.enabled_strategies.len(),
+        "pre-flight checks passed"
+    );
+
     // Create the bot
     let bot = Arc::new(Bot::new(config.clone()));
 

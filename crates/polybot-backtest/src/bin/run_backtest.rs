@@ -1120,6 +1120,23 @@ fn print_tick_sim_results(sim_result: &polybot_backtest::tick_simulator::SimResu
             );
         }
     }
+
+    // Recommendations
+    if !sim_result.strategies.is_empty() {
+        println!("\n=== Recommendations ===");
+        for s in &sim_result.strategies {
+            let status = if s.sharpe > 3.0 && s.n_trades >= 10 {
+                "ENABLE  (strong)"
+            } else if s.sharpe > 1.0 && s.n_trades >= 5 {
+                "ENABLE  (moderate)"
+            } else if s.sharpe > 0.0 {
+                "MONITOR (weak edge)"
+            } else {
+                "DISABLE (negative)"
+            };
+            println!("  {} {:<25} Sharpe {:.2}", status, s.strategy, s.sharpe);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
