@@ -802,8 +802,21 @@ impl Bot {
                 break;
             }
 
-            // Check circuit breaker
+            // Check circuit breaker — alert on first halt
             if self.check_circuit_breaker().await {
+                // Fire alert once when halted (check if cb just transitioned)
+                let cb = self.circuit_breaker.read().await;
+                if cb.halted
+                    && let Some(ref alerter) = self.alerter {
+                        let msg = format!(
+                            "CIRCUIT BREAKER HALTED\nDaily P&L: ${:.2}\nWeekly P&L: ${:.2}\nConsecutive losses: {}",
+                            cb.daily_pnl, cb.weekly_pnl, cb.consecutive_losses
+                        );
+                        drop(cb);
+                        let _ = alerter
+                            .send(crate::alerting::AlertType::Error, &msg)
+                            .await;
+                    }
                 warn!("bot.circuit_breaker_halted, skipping iteration");
                 tokio::time::sleep(interval).await;
                 continue;
@@ -1402,6 +1415,18 @@ impl Bot {
             return;
         }
         error!("bot.kill_switch_activated");
+
+        // Alert on kill
+        if let Some(ref alerter) = self.alerter {
+            let n_positions = self.positions.len();
+            let msg = format!(
+                "KILL SWITCH ACTIVATED\nPositions: {}\nCancelling all orders and shutting down.",
+                n_positions
+            );
+            let _ = alerter
+                .send(crate::alerting::AlertType::Error, &msg)
+                .await;
+        }
 
         // Publish cancel_all via bridge if available
         if let Some(ref bridge_lock) = self.bridge {
