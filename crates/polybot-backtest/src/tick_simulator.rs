@@ -462,14 +462,19 @@ fn sweep_stale_positions(
             continue;
         }
 
-        // Time limit
+        // Time limit (per-position override if exit_spec has max_hold_ms)
         let hold_time = current_ts - pos.entry_ts;
-        if hold_time >= config.max_hold_ms {
+        let max_hold = pos
+            .exit_spec
+            .as_ref()
+            .and_then(|s| s.max_hold_ms)
+            .unwrap_or(config.max_hold_ms);
+        if hold_time >= max_hold {
             // Check if market resolved within hold window
             if let Some(res) = resolution_map.get(&pos.market_id)
                 && (res.resolved_price == 0.0 || res.resolved_price == 1.0)
                 && let Some(&last_ts) = last_tick_per_market.get(&pos.market_id)
-                && last_ts <= pos.entry_ts + config.max_hold_ms
+                && last_ts <= pos.entry_ts + max_hold
             {
                 close_position(
                     pos,
