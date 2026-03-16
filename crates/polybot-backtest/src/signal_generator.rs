@@ -309,7 +309,21 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
     ) -> Vec<(String, SignalDecision)> {
         let max_price = get_f64(params, "max_no_price", 0.85);
         let min_volume = get_f64(params, "min_volume", 1000.0);
-        let min_spread = get_f64(params, "min_bias_bps", 100.0) / 10_000.0;
+        let base_spread = get_f64(params, "min_bias_bps", 100.0) / 10_000.0;
+
+        // Adaptive threshold: widen when recent win rate is low (regime detection).
+        // _rolling_win_rate is injected by the bot from last 100 trades.
+        // At 60%+ WR: use base threshold. At 30% WR: require 2x the spread.
+        let rolling_wr = get_f64(params, "_rolling_win_rate", 0.6);
+        let regime_scale = if rolling_wr >= 0.55 {
+            1.0 // Strong regime — use base threshold
+        } else if rolling_wr >= 0.40 {
+            1.5 // Weakening — require 50% more spread
+        } else {
+            2.0 // Degraded — require double the spread
+        };
+        let min_spread = base_spread * regime_scale;
+
         let mut signals = Vec::new();
 
         for (cid, state) in states {

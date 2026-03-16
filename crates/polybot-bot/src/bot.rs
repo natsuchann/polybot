@@ -923,9 +923,22 @@ impl Bot {
             let signals = {
                 let live_states = state_accumulator.update(&gamma_markets);
 
+                // Inject rolling win rate for adaptive regime detection
+                let mut iter_params = base_params.clone();
+                {
+                    let trades = self.trades.read().await;
+                    if trades.len() >= 20 {
+                        let recent: Vec<&BotTrade> = trades.iter().rev().take(100).collect();
+                        let wins = recent.iter().filter(|t| t.pnl > 0.0).count();
+                        let wr = wins as f64 / recent.len() as f64;
+                        iter_params
+                            .insert("_rolling_win_rate".to_string(), serde_json::Value::from(wr));
+                    }
+                }
+
                 let mut raw_signals: Vec<StrategySignal> = Vec::with_capacity(200);
                 for generator in &generators {
-                    let decisions = generator.generate_signals(live_states, &base_params);
+                    let decisions = generator.generate_signals(live_states, &iter_params);
                     if !decisions.is_empty() {
                         debug!(
                             strategy = generator.name(),
@@ -1217,6 +1230,17 @@ impl Bot {
                     positions = n_positions,
                     markets_tracked = n_markets,
                     kelly = format!("{:.4}", kelly_scale),
+                    rolling_win_rate = format!("{:.1}%", {
+                        let trades = self.trades.read().await;
+                        if trades.len() >= 20 {
+                            let recent: Vec<&BotTrade> = trades.iter().rev().take(100).collect();
+                            recent.iter().filter(|t| t.pnl > 0.0).count() as f64
+                                / recent.len() as f64
+                                * 100.0
+                        } else {
+                            0.0
+                        }
+                    }),
                     "bot.periodic_summary"
                 );
             }
