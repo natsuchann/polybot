@@ -1124,4 +1124,339 @@ mod tests {
         assert_eq!(result.total_trades, 0);
         assert_eq!(result.total_ticks_processed, 0);
     }
+
+    // ------------------------------------------------------------------
+    // Mock generator that always signals Buy on every market it sees
+    // ------------------------------------------------------------------
+    struct AlwaysBuyGenerator;
+
+    impl crate::signal_generator::LiveSignalGenerator for AlwaysBuyGenerator {
+        fn name(&self) -> &str {
+            "always_buy"
+        }
+        fn param_space(&self) -> Vec<crate::optimizer::ParamSpace> {
+            vec![]
+        }
+        fn generate_signals(
+            &self,
+            states: &HashMap<String, crate::market_replay::LiveMarketState>,
+            _params: &HashMap<String, serde_json::Value>,
+        ) -> Vec<(String, crate::signal_generator::SignalDecision)> {
+            states
+                .iter()
+                .filter_map(|(id, s)| {
+                    let price = s.last_yes_price?;
+                    Some((
+                        id.clone(),
+                        crate::signal_generator::SignalDecision {
+                            side: SignalSide::Buy,
+                            price,
+                            quantity: 100.0,
+                            fee_model: crate::fees::FeeModel::Crypto,
+                            volume_usd: s.total_volume_usd,
+                            exit_spec: None,
+                        },
+                    ))
+                })
+                .collect()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 1. sweep_stale_positions
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_sweep_stale_positions() {
+        let config = TickSimConfig {
+            max_hold_ms: 5000,
+            ..Default::default()
+        };
+
+        // Three open positions:
+        // pos_resolved: market "m1" resolved at 1.0, last tick at 3000
+        // pos_timelimit: market "m2" unresolved, entered at ts=0, hold > 5000
+        // pos_active: market "m3" still active
+        let mut positions = vec![
+            OpenPosition {
+                market_id: "m1".into(),
+                side: SignalSide::Buy,
+                entry_price: 0.40,
+                entry_ts: 1000,
+                quantity: 100.0,
+                strategy: "test".into(),
+            },
+            OpenPosition {
+                market_id: "m2".into(),
+                side: SignalSide::Buy,
+                entry_price: 0.50,
+                entry_ts: 0,
+                quantity: 100.0,
+                strategy: "test".into(),
+            },
+            OpenPosition {
+                market_id: "m3".into(),
+                side: SignalSide::Buy,
+                entry_price: 0.60,
+                entry_ts: 4000,
+                quantity: 100.0,
+                strategy: "test".into(),
+            },
+        ];
+
+        let mut resolution_map = HashMap::new();
+        resolution_map.insert(
+            "m1".into(),
+            MarketResolution {
+                resolved_price: 1.0,
+                fee_rate_bps: 0,
+                category: "Crypto".into(),
+                question: "?".into(),
+            },
+        );
+        // m2 has no resolution (or a non-binary one)
+        // m3 has resolution but its last tick hasn't passed yet
+        resolution_map.insert(
+            "m3".into(),
+            MarketResolution {
+                resolved_price: 1.0,
+                fee_rate_bps: 0,
+                category: "Crypto".into(),
+                question: "?".into(),
+            },
+        );
+
+        let mut last_tick_per_market = HashMap::new();
+        last_tick_per_market.insert("m1".to_string(), 3000_i64); // resolved, last tick passed
+        last_tick_per_market.insert("m2".to_string(), 20000_i64); // still has future ticks
+        last_tick_per_market.insert("m3".to_string(), 20000_i64); // still has future ticks
+
+        // Build states so sweep can read last_yes_price for time-limit close
+        let mut states = HashMap::new();
+        let t_m2 = tick(5000, "m2", "BUY", "YES", 0.55, 100.0);
+        let mut s_m2 = new_empty_state(&t_m2);
+        s_m2.last_yes_price = Some(0.55);
+        states.insert("m2".to_string(), s_m2);
+
+        let mut completed_trades = Vec::new();
+        let current_ts = 6000; // past m1 last tick, past m2 max_hold (0+5000)
+
+        sweep_stale_positions(
+            &mut positions,
+            &mut completed_trades,
+            current_ts,
+            &config,
+            &resolution_map,
+            &last_tick_per_market,
+            &states,
+        );
+
+        // Two trades closed: m1 (resolution) and m2 (time_limit)
+        assert_eq!(completed_trades.len(), 2);
+
+        let m1_trade = completed_trades.iter().find(|t| t.market_id == "m1").unwrap();
+        assert_eq!(m1_trade.exit_reason, "resolution");
+        assert!((m1_trade.exit_price - 1.0).abs() < 1e-10);
+
+        let m2_trade = completed_trades.iter().find(|t| t.market_id == "m2").unwrap();
+        assert_eq!(m2_trade.exit_reason, "time_limit");
+        assert!((m2_trade.exit_price - 0.55).abs() < 1e-10);
+
+        // Only m3 remains open
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].market_id, "m3");
+    }
+
+    // ------------------------------------------------------------------
+    // 2. check_exit: resolution takes priority over time_limit
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_check_exit_resolution_priority() {
+        let config = TickSimConfig {
+            max_hold_ms: 6000,
+            ..Default::default()
+        };
+
+        let pos = OpenPosition {
+            market_id: "c1".into(),
+            side: SignalSide::Buy,
+            entry_price: 0.40,
+            entry_ts: 1000,
+            quantity: 100.0,
+            strategy: "test".into(),
+        };
+
+        let mut resolution_map = HashMap::new();
+        resolution_map.insert(
+            "c1".into(),
+            MarketResolution {
+                resolved_price: 1.0,
+                fee_rate_bps: 0,
+                category: "Crypto".into(),
+                question: "?".into(),
+            },
+        );
+
+        let mut last_tick = HashMap::new();
+        last_tick.insert("c1".to_string(), 5000_i64);
+
+        // At t=3000: market still active (last tick at 5000), hold=2000 < 6000
+        let result = check_exit(&pos, 0.42, 3000, &config, &resolution_map, &last_tick);
+        assert!(result.is_none());
+
+        // At t=5000: last tick reached -> resolution exit at 1.0
+        let result = check_exit(&pos, 0.42, 5000, &config, &resolution_map, &last_tick);
+        let (reason, price) = result.unwrap();
+        assert_eq!(reason, "resolution");
+        assert!((price - 1.0).abs() < 1e-10);
+
+        // At t=8000: hold=7000 > max_hold=6000, but market resolved within hold window
+        // (last_ts=5000 <= entry_ts+max_hold=7000), so still "resolution", not "time_limit"
+        let result = check_exit(&pos, 0.42, 8000, &config, &resolution_map, &last_tick);
+        let (reason, price) = result.unwrap();
+        assert_eq!(reason, "resolution");
+        assert!((price - 1.0).abs() < 1e-10);
+    }
+
+    // ------------------------------------------------------------------
+    // 3. evaluate_entries skips dead markets
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_evaluate_entries_dead_market() {
+        let config = TickSimConfig {
+            min_ticks_for_signal: 1,
+            max_positions: 10,
+            ..Default::default()
+        };
+
+        // Two markets: "alive" (last tick in future) and "dead" (last tick in past)
+        let mut states = HashMap::new();
+        for cid in &["alive", "dead"] {
+            let t = tick(1000, cid, "BUY", "YES", 0.50, 100.0);
+            let mut s = new_empty_state(&t);
+            s.n_trades = 5;
+            s.last_yes_price = Some(0.50);
+            states.insert(cid.to_string(), s);
+        }
+
+        let mut resolution_map = HashMap::new();
+        for cid in &["alive", "dead"] {
+            resolution_map.insert(
+                cid.to_string(),
+                MarketResolution {
+                    resolved_price: 1.0,
+                    fee_rate_bps: 0,
+                    category: "Crypto".into(),
+                    question: "?".into(),
+                },
+            );
+        }
+
+        let mut last_tick_per_market = HashMap::new();
+        last_tick_per_market.insert("alive".to_string(), 10000_i64);
+        last_tick_per_market.insert("dead".to_string(), 2000_i64);
+
+        let generators: Vec<Box<dyn crate::signal_generator::LiveSignalGenerator>> =
+            vec![Box::new(AlwaysBuyGenerator)];
+        let base_params = HashMap::new();
+        let mut positions = Vec::new();
+        let current_ts = 3000; // past "dead" last tick, before "alive" last tick
+
+        evaluate_entries(
+            &generators,
+            &states,
+            &base_params,
+            &mut positions,
+            &config,
+            &resolution_map,
+            current_ts,
+            &last_tick_per_market,
+        );
+
+        // Only "alive" should have a position opened
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].market_id, "alive");
+    }
+
+    // ------------------------------------------------------------------
+    // 4. StreamingTickSimulator multi-chunk
+    // ------------------------------------------------------------------
+    #[test]
+    fn test_streaming_multi_chunk() {
+        let config = TickSimConfig {
+            eval_interval: 1,
+            min_ticks_for_signal: 1,
+            max_positions: 10,
+            max_hold_ms: 2000,
+            take_profit_pct: 0.50,
+            stop_loss_pct: 0.50,
+            first_eval_enabled: true,
+            ..Default::default()
+        };
+
+        let mut resolution_map = HashMap::new();
+        for cid in &["mA", "mB"] {
+            resolution_map.insert(
+                cid.to_string(),
+                MarketResolution {
+                    resolved_price: 1.0,
+                    fee_rate_bps: 0,
+                    category: "Crypto".into(),
+                    question: "?".into(),
+                },
+            );
+        }
+
+        let mut last_tick_per_market = HashMap::new();
+        last_tick_per_market.insert("mA".to_string(), 6000_i64);
+        last_tick_per_market.insert("mB".to_string(), 6000_i64);
+
+        let generators: Vec<Box<dyn crate::signal_generator::LiveSignalGenerator>> =
+            vec![Box::new(AlwaysBuyGenerator)];
+        let question_map = HashMap::new();
+
+        let mut sim = StreamingTickSimulator::new(
+            &generators,
+            &resolution_map,
+            &config,
+            false,
+            &question_map,
+            &last_tick_per_market,
+        );
+
+        // Chunk 1: initial ticks for both markets
+        let chunk1 = vec![
+            tick(1000, "mA", "BUY", "YES", 0.40, 100.0),
+            tick(1100, "mB", "BUY", "YES", 0.35, 100.0),
+            tick(1200, "mA", "BUY", "YES", 0.42, 100.0),
+        ];
+        sim.process_chunk(&chunk1);
+        assert_eq!(sim.ticks_processed(), 3);
+
+        // Chunk 2: more ticks, time passes
+        let chunk2 = vec![
+            tick(2000, "mB", "BUY", "YES", 0.36, 100.0),
+            tick(3000, "mA", "BUY", "YES", 0.45, 100.0),
+            tick(3500, "mB", "SELL", "YES", 0.38, 100.0),
+        ];
+        sim.process_chunk(&chunk2);
+        assert_eq!(sim.ticks_processed(), 6);
+
+        // Chunk 3: past max_hold for early entries, triggers time-limit / resolution exits
+        let chunk3 = vec![
+            tick(5000, "mA", "BUY", "YES", 0.50, 100.0),
+            tick(5500, "mB", "BUY", "YES", 0.40, 100.0),
+            tick(6000, "mA", "BUY", "YES", 0.55, 100.0),
+        ];
+        sim.process_chunk(&chunk3);
+        assert_eq!(sim.ticks_processed(), 9);
+
+        assert_eq!(sim.market_count(), 2);
+
+        let result = sim.finish();
+        assert_eq!(result.total_ticks_processed, 9);
+        assert!(
+            result.total_trades > 0,
+            "expected trades from multi-chunk streaming sim"
+        );
+    }
 }

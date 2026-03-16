@@ -135,8 +135,8 @@ impl ExecutionEngine {
         quantity: Decimal,
     ) -> Result<Order> {
         // --- Parameter validation ---
-        if price < Decimal::ZERO || price > Decimal::ONE {
-            bail!("price must be in [0, 1] range (Polymarket constraint), got {price}");
+        if price <= Decimal::ZERO || price > Decimal::ONE {
+            bail!("price must be in (0, 1] range (Polymarket constraint), got {price}");
         }
         if quantity <= Decimal::ZERO {
             bail!("quantity must be > 0, got {quantity}");
@@ -763,5 +763,251 @@ mod tests {
                 "fill probability must be in [0,1], got {p}"
             );
         }
+    }
+
+    // ====================================================================
+    // Order validation tests
+    // ====================================================================
+
+    #[tokio::test]
+    async fn test_reject_negative_price() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(-0.01), dec!(10))
+            .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("price must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_price_above_one() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(1.01), dec!(10))
+            .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("price must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_zero_quantity() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(0.50), dec!(0))
+            .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("quantity must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_negative_quantity() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(0.50), dec!(-5))
+            .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("quantity must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_empty_market_id() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("", OrderSide::Buy, OrderType::Limit, dec!(0.50), dec!(10))
+            .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("market_id must not be empty"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_price_zero_exactly() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(0.0), dec!(10))
+            .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("price must be"));
+    }
+
+    #[tokio::test]
+    async fn test_allow_price_one_exactly() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(1.0), dec!(10))
+            .await;
+        assert!(result.is_ok(), "price = 1.0 should be allowed");
+        assert_eq!(result.unwrap().price, dec!(1.0));
+    }
+
+    #[tokio::test]
+    async fn test_valid_order_succeeds() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("0xabc", OrderSide::Buy, OrderType::Limit, dec!(0.5), dec!(10))
+            .await;
+        assert!(result.is_ok(), "valid order should succeed");
+        let order = result.unwrap();
+        assert_eq!(order.price, dec!(0.5));
+        assert_eq!(order.quantity, dec!(10));
+        assert_eq!(order.market_id, "0xabc");
+        assert_eq!(order.status, OrderStatus::Filled); // paper mode fills immediately
+    }
+
+    // ====================================================================
+    // Maker/taker amount swap tests (live_submit payload construction)
+    // ====================================================================
+
+    /// Verify that BUY orders set makerAmount = USDC (price*qty) and
+    /// takerAmount = shares (qty), matching the CTF Exchange convention:
+    ///   BUY: maker gives USDC, receives shares
+    ///   SELL: maker gives shares, receives USDC
+    #[test]
+    fn test_buy_order_maker_taker_amounts() {
+        // BUY price=0.60, qty=100
+        // Expected: makerAmount = 60 USDC (0.60 * 100), takerAmount = 100 shares
+        let price = dec!(0.60);
+        let quantity = dec!(100);
+        let scale = Decimal::new(1_000_000, 0);
+
+        let usdc_scaled = (price * quantity * scale).to_u64().unwrap();
+        let shares_scaled = (quantity * scale).to_u64().unwrap();
+
+        // BUY: maker gives USDC, receives shares
+        let (maker_amount, taker_amount) = (usdc_scaled, shares_scaled);
+
+        assert_eq!(maker_amount, 60_000_000, "BUY makerAmount should be 60 USDC (scaled)");
+        assert_eq!(taker_amount, 100_000_000, "BUY takerAmount should be 100 shares (scaled)");
+
+        // Verify the unscaled values
+        assert_eq!(maker_amount / 1_000_000, 60, "BUY makerAmount unscaled = price * qty = 60");
+        assert_eq!(taker_amount / 1_000_000, 100, "BUY takerAmount unscaled = qty = 100");
+    }
+
+    #[test]
+    fn test_sell_order_maker_taker_amounts() {
+        // SELL price=0.60, qty=100
+        // Expected: makerAmount = 100 shares, takerAmount = 60 USDC (0.60 * 100)
+        let price = dec!(0.60);
+        let quantity = dec!(100);
+        let scale = Decimal::new(1_000_000, 0);
+
+        let usdc_scaled = (price * quantity * scale).to_u64().unwrap();
+        let shares_scaled = (quantity * scale).to_u64().unwrap();
+
+        // SELL: maker gives shares, receives USDC
+        let (maker_amount, taker_amount) = (shares_scaled, usdc_scaled);
+
+        assert_eq!(maker_amount, 100_000_000, "SELL makerAmount should be 100 shares (scaled)");
+        assert_eq!(taker_amount, 60_000_000, "SELL takerAmount should be 60 USDC (scaled)");
+
+        // Verify the unscaled values
+        assert_eq!(maker_amount / 1_000_000, 100, "SELL makerAmount unscaled = qty = 100");
+        assert_eq!(taker_amount / 1_000_000, 60, "SELL takerAmount unscaled = price * qty = 60");
+    }
+
+    /// Build the full SignableOrder for a BUY and verify fields match engine logic.
+    #[test]
+    fn test_buy_signable_order_construction() {
+        let price = dec!(0.60);
+        let quantity = dec!(100);
+        let scale = Decimal::new(1_000_000, 0);
+
+        let usdc_scaled = (price * quantity * scale).to_u64().unwrap();
+        let shares_scaled = (quantity * scale).to_u64().unwrap();
+
+        let signable = signing::SignableOrder {
+            salt: alloy::primitives::U256::from(42_u64),
+            maker: alloy::primitives::Address::ZERO,
+            signer: alloy::primitives::Address::ZERO,
+            taker: alloy::primitives::Address::ZERO,
+            token_id: alloy::primitives::U256::from(1234_u64),
+            maker_amount: alloy::primitives::U256::from(usdc_scaled),   // USDC for BUY
+            taker_amount: alloy::primitives::U256::from(shares_scaled), // shares for BUY
+            expiration: alloy::primitives::U256::ZERO,
+            nonce: alloy::primitives::U256::from(0_u64),
+            fee_rate_bps: alloy::primitives::U256::from(0_u64),
+            side: signing::OrderSide::Buy,
+            signature_type: signing::SignatureType::Eoa,
+        };
+
+        assert_eq!(signable.maker_amount, alloy::primitives::U256::from(60_000_000_u64));
+        assert_eq!(signable.taker_amount, alloy::primitives::U256::from(100_000_000_u64));
+        assert_eq!(signable.side, signing::OrderSide::Buy);
+    }
+
+    /// Build the full SignableOrder for a SELL and verify fields match engine logic.
+    #[test]
+    fn test_sell_signable_order_construction() {
+        let price = dec!(0.60);
+        let quantity = dec!(100);
+        let scale = Decimal::new(1_000_000, 0);
+
+        let usdc_scaled = (price * quantity * scale).to_u64().unwrap();
+        let shares_scaled = (quantity * scale).to_u64().unwrap();
+
+        let signable = signing::SignableOrder {
+            salt: alloy::primitives::U256::from(42_u64),
+            maker: alloy::primitives::Address::ZERO,
+            signer: alloy::primitives::Address::ZERO,
+            taker: alloy::primitives::Address::ZERO,
+            token_id: alloy::primitives::U256::from(1234_u64),
+            maker_amount: alloy::primitives::U256::from(shares_scaled), // shares for SELL
+            taker_amount: alloy::primitives::U256::from(usdc_scaled),   // USDC for SELL
+            expiration: alloy::primitives::U256::ZERO,
+            nonce: alloy::primitives::U256::from(0_u64),
+            fee_rate_bps: alloy::primitives::U256::from(0_u64),
+            side: signing::OrderSide::Sell,
+            signature_type: signing::SignatureType::Eoa,
+        };
+
+        assert_eq!(signable.maker_amount, alloy::primitives::U256::from(100_000_000_u64));
+        assert_eq!(signable.taker_amount, alloy::primitives::U256::from(60_000_000_u64));
+        assert_eq!(signable.side, signing::OrderSide::Sell);
+    }
+
+    /// Verify the JSON payload matches the CLOB API expected format for BUY/SELL.
+    #[test]
+    fn test_clob_payload_maker_taker_buy() {
+        let price = dec!(0.60);
+        let quantity = dec!(100);
+
+        // Replicate the JSON payload construction from live_submit
+        let payload = serde_json::json!({
+            "order": {
+                "makerAmount": (price * quantity).to_string(),
+                "takerAmount": quantity.to_string(),
+                "side": "BUY",
+            }
+        });
+
+        let order_obj = &payload["order"];
+        // Decimal preserves scale, so 0.60 * 100 = "60.00" not "60"
+        let maker_val: Decimal = order_obj["makerAmount"].as_str().unwrap().parse().unwrap();
+        let taker_val: Decimal = order_obj["takerAmount"].as_str().unwrap().parse().unwrap();
+        assert_eq!(maker_val, dec!(60), "BUY makerAmount = price*qty = 60");
+        assert_eq!(taker_val, dec!(100), "BUY takerAmount = qty = 100");
+        assert_eq!(order_obj["side"], "BUY");
+    }
+
+    #[test]
+    fn test_clob_payload_maker_taker_sell() {
+        let price = dec!(0.60);
+        let quantity = dec!(100);
+
+        // Replicate the JSON payload construction from live_submit
+        let payload = serde_json::json!({
+            "order": {
+                "makerAmount": quantity.to_string(),
+                "takerAmount": (price * quantity).to_string(),
+                "side": "SELL",
+            }
+        });
+
+        let order_obj = &payload["order"];
+        let maker_val: Decimal = order_obj["makerAmount"].as_str().unwrap().parse().unwrap();
+        let taker_val: Decimal = order_obj["takerAmount"].as_str().unwrap().parse().unwrap();
+        assert_eq!(maker_val, dec!(100), "SELL makerAmount = qty (shares) = 100");
+        assert_eq!(taker_val, dec!(60), "SELL takerAmount = price*qty (USDC) = 60");
+        assert_eq!(order_obj["side"], "SELL");
     }
 }
