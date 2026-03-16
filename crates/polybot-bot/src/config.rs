@@ -918,25 +918,26 @@ mod tests {
             "hmm_regime should not be in strategies"
         );
 
-        // Enabled in base: market_maker, late_window, correlation, sub_dollar
-        assert!(config.strategies["market_maker"].enabled);
+        // Enabled in base: late_window, correlation, sub_dollar, negrisk_arb, longshot_bias
+        assert!(!config.strategies["market_maker"].enabled); // Disabled: negative Sharpe
         assert!(config.strategies["late_window"].enabled);
         assert!(config.strategies["correlation"].enabled);
         assert!(config.strategies["sub_dollar"].enabled);
+        assert!(config.strategies["negrisk_arb"].enabled);
+        assert!(config.strategies["longshot_bias"].enabled);
 
-        // Disabled in base: the other 6
+        // Disabled in base: the other 5
         assert!(!config.strategies["ai_arb"].enabled);
         assert!(!config.strategies["cross_platform"].enabled);
-        assert!(!config.strategies["negrisk_arb"].enabled);
-        assert!(!config.strategies["longshot_bias"].enabled);
         assert!(!config.strategies["oracle_window"].enabled);
         assert!(!config.strategies["smart_money"].enabled);
 
         // enabled_strategies derived
         let enabled = &config.trading.enabled_strategies;
-        assert_eq!(enabled.len(), 4);
+        assert_eq!(enabled.len(), 5);
         assert!(enabled.contains(&"sub_dollar".to_string()));
-        assert!(enabled.contains(&"market_maker".to_string()));
+        assert!(enabled.contains(&"negrisk_arb".to_string()));
+        assert!(enabled.contains(&"longshot_bias".to_string()));
         assert!(enabled.contains(&"correlation".to_string()));
         assert!(enabled.contains(&"late_window".to_string()));
     }
@@ -1017,7 +1018,7 @@ mod tests {
                 .unwrap(),
             40
         );
-        // market_maker.enabled preserved from base (not overridden)
+        // market_maker.enabled preserved from base (not overridden in this test fixture)
         assert!(
             table["strategies"]["market_maker"]["enabled"]
                 .as_bool()

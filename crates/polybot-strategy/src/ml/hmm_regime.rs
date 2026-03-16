@@ -251,7 +251,7 @@ impl GaussianHmm {
         // t = 0
         for (i, alpha_0i) in alpha[0].iter_mut().enumerate() {
             let emission = gaussian_pdf(observations[0], self.means[i], self.variances[i]);
-            *alpha_0i = self.initial_probs[i].ln() + safe_ln(emission);
+            *alpha_0i = self.initial_probs[i].max(1e-300).ln() + safe_ln(emission);
         }
 
         // t = 1..n-1
@@ -262,7 +262,7 @@ impl GaussianHmm {
 
                 // sum_i alpha[t-1][i] * A[i][j]
                 let log_transition_sum: Vec<f64> = (0..k)
-                    .map(|i| alpha[t - 1][i] + self.transition_matrix[i][j].ln())
+                    .map(|i| alpha[t - 1][i] + self.transition_matrix[i][j].max(1e-300).ln())
                     .collect();
 
                 alpha[t][j] = log_sum_exp(&log_transition_sum) + log_emission;
@@ -292,7 +292,9 @@ impl GaussianHmm {
                     .map(|j| {
                         let emission =
                             gaussian_pdf(observations[t + 1], self.means[j], self.variances[j]);
-                        self.transition_matrix[i][j].ln() + safe_ln(emission) + beta[t + 1][j]
+                        self.transition_matrix[i][j].max(1e-300).ln()
+                            + safe_ln(emission)
+                            + beta[t + 1][j]
                     })
                     .collect();
 
@@ -339,8 +341,10 @@ impl GaussianHmm {
                 for (j, beta_tj) in beta[t + 1].iter().enumerate() {
                     let emission =
                         gaussian_pdf(observations[t + 1], self.means[j], self.variances[j]);
-                    let log_val =
-                        alpha_ti + self.transition_matrix[i][j].ln() + safe_ln(emission) + beta_tj;
+                    let log_val = alpha_ti
+                        + self.transition_matrix[i][j].max(1e-300).ln()
+                        + safe_ln(emission)
+                        + beta_tj;
                     log_vals.push(log_val);
                 }
             }

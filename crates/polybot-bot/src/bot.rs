@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use dashmap::DashMap;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,7 @@ use polybot_strategy::strategy::{
 pub struct CircuitBreakerState {
     pub consecutive_losses: u32,
     pub daily_pnl: f64,
+    pub weekly_pnl: f64,
     pub halted: bool,
     pub last_reset: DateTime<Utc>,
 }
@@ -52,6 +53,7 @@ impl Default for CircuitBreakerState {
         Self {
             consecutive_losses: 0,
             daily_pnl: 0.0,
+            weekly_pnl: 0.0,
             halted: false,
             last_reset: Utc::now(),
         }
@@ -745,6 +747,54 @@ impl Bot {
 
         let interval = tokio::time::Duration::from_millis(self.config.trading.loop_interval_ms);
 
+        // Stateful accumulator builds rolling price/timestamp history across
+        // loop iterations so all 20 generators get sufficient data.
+        let mut state_accumulator = crate::signal_adapter::LiveStateAccumulator::new();
+
+        // Pre-allocate generators once (20 boxed trait objects) instead of per-iteration.
+        let generators = polybot_backtest::signal_generator::all_generators();
+
+        // Inject strategy params from config into base_params so generators use
+        // optimized thresholds (min_volume, divergence_threshold, etc.) from TOML.
+        let base_params = {
+            let mut p = std::collections::HashMap::new();
+            p.insert(
+                "_capital".to_string(),
+                serde_json::Value::from(self.config.trading.max_exposure_usd),
+            );
+            for strat_config in self.config.strategies.values() {
+                // Inject all strategy-specific params (they share a flat namespace;
+                // generators only read keys they recognize via get_f64/get_i64).
+                for (key, val) in &strat_config.params {
+                    if let Some(f) = val.as_float() {
+                        p.insert(key.clone(), serde_json::Value::from(f));
+                    } else if let Some(i) = val.as_integer() {
+                        p.insert(key.clone(), serde_json::Value::from(i));
+                    }
+                }
+            }
+            if !p.is_empty() {
+                info!(n_params = p.len(), "bot.strategy_params_injected");
+            }
+            p
+        };
+
+        info!(
+            n_generators = generators.len(),
+            generator_names = generators
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>()
+                .join(", "),
+            loop_interval_ms = self.config.trading.loop_interval_ms,
+            max_exposure_usd = self.config.trading.max_exposure_usd,
+            max_positions = self.config.trading.max_positions,
+            has_redis = self.bridge.is_some(),
+            has_tournament = self.tournament.is_some(),
+            has_drift_monitor = self.drift_monitor.is_some(),
+            "bot.ready — entering main loop"
+        );
+
         loop {
             // Check kill switch
             if self.kill_switch.load(Ordering::SeqCst) {
@@ -759,30 +809,20 @@ impl Bot {
                 continue;
             }
 
-            // --- Fetch market data ---
-            let markets = {
+            // --- Fetch and filter market data ---
+            let gamma_markets = {
                 let gamma = GammaClient::default_url();
                 match gamma.get_markets(true, false, 100, 0, "volume").await {
-                    Ok(gamma_markets) => {
-                        // Convert GammaMarket → strategy Market
-                        gamma_markets
-                            .into_iter()
-                            .map(|gm| Market {
-                                market_id: gm.market_id,
-                                question: gm.question,
-                                yes_price: gm.yes_price,
-                                no_price: gm.no_price,
-                                volume: gm.volume,
-                                liquidity: gm.liquidity,
-                                expiry: None,
-                                category: gm.category,
-                                platform: gm.platform,
-                                fee_category: if gm.fee_rate_bps == 0 {
-                                    polybot_core::types::FeeCategory::FeeFree
-                                } else {
-                                    polybot_core::types::FeeCategory::Crypto
-                                },
-                                metadata: std::collections::HashMap::new(),
+                    Ok(gms) => {
+                        // Filter out low-quality markets: require minimum volume and
+                        // valid prices (not 0 or 1 extremes which indicate resolved/dead markets)
+                        let min_vol = self.config.trading.max_exposure_usd * 5.0; // 5x exposure as min volume
+                        gms.into_iter()
+                            .filter(|m| {
+                                m.volume >= min_vol
+                                    && m.yes_price > 0.02
+                                    && m.yes_price < 0.98
+                                    && m.liquidity > 500.0
                             })
                             .collect::<Vec<_>>()
                     }
@@ -794,52 +834,176 @@ impl Bot {
                 }
             };
 
-            if markets.is_empty() {
-                debug!("bot.no_markets_available");
+            if gamma_markets.is_empty() {
+                debug!("bot.no_markets_after_filter");
                 tokio::time::sleep(interval).await;
                 continue;
             }
 
-            // --- Strategy signal generation ---
+            // --- Strategy signal generation (unified via LiveSignalGenerators) ---
+            // Uses the same 20 generators as backtesting — zero code duplication.
+            // The accumulator builds rolling price/timestamp history so generators
+            // that need recent_yes_prices (≥5) and recent_trade_timestamps (≥5) work.
+            //
+            // ML gating: signals are grouped by market, conflicting directions are
+            // dropped, and BayesianStacker combined probability must exceed the
+            // minimum threshold before execution. MAB weights boost high-performing
+            // strategy signals.
             let signals = {
+                let live_states = state_accumulator.update(&gamma_markets);
+
+                let mut raw_signals: Vec<StrategySignal> = Vec::with_capacity(200);
+                for generator in &generators {
+                    let decisions = generator.generate_signals(live_states, &base_params);
+                    for (market_id, decision) in &decisions {
+                        let direction = match decision.side {
+                            polybot_backtest::engine::SignalSide::Buy => "long",
+                            polybot_backtest::engine::SignalSide::Sell => "short",
+                        };
+                        raw_signals.push(StrategySignal {
+                            strategy_name: generator.name().to_string(),
+                            direction: direction.to_string(),
+                            strength: 0.5,
+                            market_id: market_id.clone(),
+                            price: decision.price,
+                            quantity: decision.quantity,
+                        });
+                    }
+                }
+
+                info!(
+                    n_generators = generators.len(),
+                    n_raw_signals = raw_signals.len(),
+                    "bot.signal_generation_complete"
+                );
+
+                // --- ML-gated signal selection ---
+                // Group signals by market, resolve conflicts, apply BayesianStacker
+                let mut by_market: std::collections::HashMap<String, Vec<&StrategySignal>> =
+                    std::collections::HashMap::with_capacity(100);
+                for sig in &raw_signals {
+                    by_market
+                        .entry(sig.market_id.clone())
+                        .or_default()
+                        .push(sig);
+                }
+
+                let mut gated_signals: Vec<StrategySignal> = Vec::new();
                 let mut runner = self.strategy_runner.write().await;
-                if let Some(ref mut runner) = *runner {
-                    let signals = runner.process_market_update(&markets);
 
-                    // Merge signals through combiner if multiple
-                    if signals.len() > 1
-                        && let Some(combined) = runner.merge_signals(&signals)
-                    {
-                        info!(
-                            probability = format!("{:.4}", combined.probability).as_str(),
-                            confidence = format!("{:.4}", combined.confidence).as_str(),
-                            n_sources = combined.contributing_sources.len(),
-                            "bot.signals_merged"
+                for (market_id, market_signals) in &by_market {
+                    if market_signals.len() == 1 {
+                        // Single strategy conviction — execute directly
+                        gated_signals.push(market_signals[0].clone());
+                        continue;
+                    }
+
+                    // Multiple strategies signaling on the same market
+                    let long_count = market_signals
+                        .iter()
+                        .filter(|s| s.direction == "long")
+                        .count();
+                    let short_count = market_signals.len() - long_count;
+
+                    // Conflicting directions → no edge, skip
+                    if long_count > 0 && short_count > 0 {
+                        debug!(
+                            market_id = %market_id,
+                            long = long_count,
+                            short = short_count,
+                            "bot.conflicting_signals_skipped"
                         );
+                        continue;
                     }
 
-                    // MAB strategy selection update
-                    if let Some(selected) = runner.mab_select() {
-                        info!(selected = %selected, "bot.mab_selected_strategy");
-                    }
+                    // All agree on direction — combine via BayesianStacker
+                    let sigs_for_combine: Vec<StrategySignal> =
+                        market_signals.iter().map(|s| (*s).clone()).collect();
 
-                    signals
+                    let combined_opt = if let Some(ref runner) = *runner {
+                        runner.merge_signals(&sigs_for_combine)
+                    } else {
+                        None
+                    };
+
+                    if let Some(combined) = combined_opt {
+                        // Gate: combined probability must exceed threshold
+                        if combined.probability < 0.52 {
+                            debug!(
+                                market_id = %market_id,
+                                probability = format!("{:.4}", combined.probability),
+                                "bot.low_confidence_skipped"
+                            );
+                            continue;
+                        }
+
+                        // Pick the best signal by strength
+                        let best = market_signals
+                            .iter()
+                            .max_by(|a, b| {
+                                a.strength
+                                    .partial_cmp(&b.strength)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .unwrap();
+
+                        let mut selected = (*best).clone();
+                        // Scale quantity by combined confidence
+                        selected.quantity *= (0.5 + combined.probability).min(1.5);
+                        selected.strength = combined.probability;
+                        gated_signals.push(selected);
+                    } else {
+                        // No combiner — just take the first signal
+                        gated_signals.push(market_signals[0].clone());
+                    }
+                }
+
+                // MAB feedback: select best strategy for logging
+                if let Some(ref mut runner) = *runner
+                    && let Some(selected) = runner.mab_select()
+                {
+                    info!(selected = %selected, "bot.mab_selected_strategy");
+                }
+
+                info!(
+                    raw = raw_signals.len(),
+                    gated = gated_signals.len(),
+                    markets = by_market.len(),
+                    "bot.ml_gated_signal_selection"
+                );
+
+                gated_signals
+            };
+
+            // --- Execute signals (Kelly-sized) ---
+            // Compute dynamic Kelly fraction from recent trade history
+            let kelly_scale = {
+                let trades = self.trades.read().await;
+                if trades.len() >= 10 {
+                    let pnls: Vec<f64> = trades.iter().rev().take(100).map(|t| t.pnl).collect();
+                    polybot_strategy::optimization::kelly::dynamic_kelly(&pnls, 100)
+                        .clamp(0.01, 0.15)
                 } else {
-                    Vec::new()
+                    0.035 // flat 3.5% until enough history
                 }
             };
 
-            // --- Execute signals ---
             for signal in &signals {
                 // Risk check
                 if self.would_exceed_exposure(signal) {
                     continue;
                 }
 
+                // Apply Kelly sizing: scale quantity by Kelly fraction
+                let mut sized_signal = signal.clone();
+                let base_qty =
+                    self.config.trading.max_exposure_usd * kelly_scale / signal.price.max(0.01);
+                sized_signal.quantity = base_qty.max(1.0);
+
                 // Execute based on mode
                 if self.config.trading.mode == "paper" {
                     // Paper mode: immediate fill at signal price
-                    let trade = self.execute_paper_trade(signal);
+                    let trade = self.execute_paper_trade(&sized_signal);
                     info!(
                         strategy = %trade.strategy,
                         side = %trade.side,
@@ -861,16 +1025,16 @@ impl Bot {
                         let bridge = bridge_lock.read().await;
                         let order = crate::bridge::OrderPayload {
                             id: uuid::Uuid::new_v4().to_string(),
-                            market_id: signal.market_id.clone(),
-                            side: if signal.direction == "long" {
+                            market_id: sized_signal.market_id.clone(),
+                            side: if sized_signal.direction == "long" {
                                 "buy".to_string()
                             } else {
                                 "sell".to_string()
                             },
-                            price: signal.price.to_string(),
-                            quantity: signal.quantity.to_string(),
+                            price: sized_signal.price.to_string(),
+                            quantity: sized_signal.quantity.to_string(),
                             order_type: "limit".to_string(),
-                            strategy: signal.strategy_name.clone(),
+                            strategy: sized_signal.strategy_name.clone(),
                             timestamp: Utc::now().to_rfc3339(),
                         };
                         if let Err(e) = bridge.publish_order(&order).await {
@@ -895,6 +1059,29 @@ impl Bot {
                 curve.push(total_pnl);
             }
 
+            // Cleanup stale positions (quantity == 0 from resolved markets)
+            self.cleanup_stale_positions();
+
+            // Periodic summary (every 60 iterations ≈ 1 minute at 1s interval)
+            let iteration_count = {
+                let curve = self.equity_curve.read().await;
+                curve.len()
+            };
+            if iteration_count % 60 == 0 && iteration_count > 0 {
+                let cb = self.circuit_breaker.read().await;
+                let n_positions = self.positions.len();
+                let n_markets = state_accumulator.market_count();
+                info!(
+                    iteration = iteration_count,
+                    daily_pnl = format!("{:.2}", cb.daily_pnl),
+                    weekly_pnl = format!("{:.2}", cb.weekly_pnl),
+                    positions = n_positions,
+                    markets_tracked = n_markets,
+                    kelly = format!("{:.4}", kelly_scale),
+                    "bot.periodic_summary"
+                );
+            }
+
             tokio::time::sleep(interval).await;
         }
 
@@ -916,6 +1103,13 @@ impl Bot {
             cb.consecutive_losses = 0;
             cb.daily_pnl = 0.0;
             cb.halted = false;
+
+            // Reset weekly P&L when the ISO week number changes
+            if now.iso_week().week() != cb.last_reset.iso_week().week() {
+                info!("bot.circuit_breaker_weekly_reset");
+                cb.weekly_pnl = 0.0;
+            }
+
             cb.last_reset = now;
             return false;
         }
@@ -948,6 +1142,21 @@ impl Bot {
             return true;
         }
 
+        // Check weekly loss limit (pct of exposure)
+        let weekly_loss_limit = -(self.config.risk.circuit_breaker_weekly_loss_pct / 100.0
+            * self.config.trading.max_exposure_usd);
+        if cb.weekly_pnl <= weekly_loss_limit {
+            if !cb.halted {
+                warn!(
+                    weekly_pnl = cb.weekly_pnl,
+                    limit = weekly_loss_limit,
+                    "bot.circuit_breaker_triggered: weekly loss limit"
+                );
+                cb.halted = true;
+            }
+            return true;
+        }
+
         cb.halted
     }
 
@@ -961,6 +1170,7 @@ impl Bot {
         {
             let mut cb = self.circuit_breaker.write().await;
             cb.daily_pnl += pnl;
+            cb.weekly_pnl += pnl;
 
             if pnl < 0.0 {
                 cb.consecutive_losses += 1;
@@ -1013,13 +1223,19 @@ impl Bot {
             }
         }
 
-        // Feed reward to MAB for strategy selection updates
+        // Feed reward to MAB + BayesianStacker for online learning
         {
             let mut runner = self.strategy_runner.write().await;
             if let Some(ref mut runner) = *runner {
                 // Convert P&L to [0, 1] reward for the MAB
                 let reward = if pnl > 0.0 { 1.0 } else { 0.0 };
                 runner.update_mab(&strategy_name, reward);
+
+                // Update BayesianStacker weights: winning strategies get more weight
+                if let Some(ref mut combiner) = runner.signal_combiner {
+                    let source = SignalSource::new(&strategy_name, 1.0, 0.5, 0.5);
+                    combiner.update_weights(&[source], reward);
+                }
             }
         }
 
@@ -1129,6 +1345,44 @@ impl Bot {
             total += pos.realized_pnl + pos.unrealized_pnl;
         }
         total
+    }
+
+    /// Remove stale positions where quantity has reached zero.
+    ///
+    /// Positions from resolved or fully closed markets can linger in the
+    /// DashMap, polluting exposure calculations. This sweep runs once per
+    /// loop iteration and removes any entry with `quantity == 0`.
+    pub fn cleanup_stale_positions(&self) -> usize {
+        let stale_keys: Vec<String> = self
+            .positions
+            .iter()
+            .filter(|entry| entry.value().quantity == Decimal::ZERO)
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        let removed = stale_keys.len();
+
+        for key in &stale_keys {
+            if let Some((_, pos)) = self.positions.remove(key) {
+                info!(
+                    key = %key,
+                    market_id = %pos.market_id,
+                    strategy = %pos.strategy,
+                    realized_pnl = pos.realized_pnl,
+                    "bot.stale_position_removed"
+                );
+            }
+        }
+
+        if removed > 0 {
+            info!(
+                removed = removed,
+                remaining = self.positions.len(),
+                "bot.stale_position_cleanup_complete"
+            );
+        }
+
+        removed
     }
 
     /// Emergency shutdown: cancel all orders, log positions, set kill switch.
@@ -1884,5 +2138,91 @@ mod tests {
         // With default config (redis://127.0.0.1:6379) it should succeed
         // (client creation doesn't connect; connect happens on use)
         assert!(bot.bridge.is_some());
+    }
+
+    #[test]
+    fn test_cleanup_stale_positions() {
+        let bot = Bot::new(test_config());
+
+        // Insert an active position (quantity > 0)
+        bot.positions.insert(
+            "strat_a:mkt-1".to_string(),
+            TrackedPosition {
+                market_id: "mkt-1".to_string(),
+                strategy: "strat_a".to_string(),
+                side: "buy".to_string(),
+                quantity: dec!(10),
+                avg_entry_price: dec!(0.50),
+                unrealized_pnl: 0.0,
+                realized_pnl: 0.0,
+            },
+        );
+
+        // Insert a stale position (quantity == 0, e.g. from a resolved market)
+        bot.positions.insert(
+            "strat_b:mkt-2".to_string(),
+            TrackedPosition {
+                market_id: "mkt-2".to_string(),
+                strategy: "strat_b".to_string(),
+                side: "buy".to_string(),
+                quantity: dec!(0),
+                avg_entry_price: dec!(0.60),
+                unrealized_pnl: 0.0,
+                realized_pnl: 5.0,
+            },
+        );
+
+        // Insert another stale position
+        bot.positions.insert(
+            "strat_c:mkt-3".to_string(),
+            TrackedPosition {
+                market_id: "mkt-3".to_string(),
+                strategy: "strat_c".to_string(),
+                side: "sell".to_string(),
+                quantity: dec!(0),
+                avg_entry_price: dec!(0.40),
+                unrealized_pnl: 0.0,
+                realized_pnl: -2.0,
+            },
+        );
+
+        assert_eq!(bot.positions.len(), 3);
+
+        let removed = bot.cleanup_stale_positions();
+        assert_eq!(removed, 2);
+        assert_eq!(bot.positions.len(), 1);
+        assert!(bot.positions.contains_key("strat_a:mkt-1"));
+        assert!(!bot.positions.contains_key("strat_b:mkt-2"));
+        assert!(!bot.positions.contains_key("strat_c:mkt-3"));
+    }
+
+    #[test]
+    fn test_cleanup_stale_positions_none_stale() {
+        let bot = Bot::new(test_config());
+
+        bot.positions.insert(
+            "strat_a:mkt-1".to_string(),
+            TrackedPosition {
+                market_id: "mkt-1".to_string(),
+                strategy: "strat_a".to_string(),
+                side: "buy".to_string(),
+                quantity: dec!(10),
+                avg_entry_price: dec!(0.50),
+                unrealized_pnl: 0.0,
+                realized_pnl: 0.0,
+            },
+        );
+
+        let removed = bot.cleanup_stale_positions();
+        assert_eq!(removed, 0);
+        assert_eq!(bot.positions.len(), 1);
+    }
+
+    #[test]
+    fn test_cleanup_stale_positions_empty() {
+        let bot = Bot::new(test_config());
+        let removed = bot.cleanup_stale_positions();
+        assert_eq!(removed, 0);
+        assert_eq!(bot.positions.len(), 0);
     }
 }

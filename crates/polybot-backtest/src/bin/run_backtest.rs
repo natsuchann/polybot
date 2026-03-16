@@ -152,6 +152,11 @@ struct Cli {
     /// Max hold time in hours before forced exit (default: 168 = 7 days).
     #[arg(long, default_value_t = 168)]
     max_hold_hours: u64,
+
+    /// Run streaming tick simulator on full dataset (memory-safe, two-pass).
+    /// First pass builds last_tick_per_market, second pass runs the simulation.
+    #[arg(long)]
+    tick_sim_streaming: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +257,10 @@ fn load_hf_trade_ticks(
 fn stream_hf_market_states(
     trades_path: &std::path::Path,
     markets_path: &std::path::Path,
-) -> Result<(HashMap<String, polybot_backtest::market_replay::LiveMarketState>, usize)> {
+) -> Result<(
+    HashMap<String, polybot_backtest::market_replay::LiveMarketState>,
+    usize,
+)> {
     info!(
         path = %trades_path.display(),
         chunk_size = STREAMING_CHUNK_SIZE,
@@ -399,8 +407,16 @@ fn df_to_hf_ticks(
 
         let category = category_map.get(cid).cloned().unwrap_or_default();
 
+        // HF quant.parquet timestamps are Unix seconds; convert to milliseconds
+        // for consistent time-based logic (max_hold_ms, monthly breakdown, etc.)
+        let ts_ms = if ts > 1_000_000_000_000 {
+            ts
+        } else {
+            ts * 1000
+        };
+
         ticks.push(TradeTick {
-            timestamp: ts,
+            timestamp: ts_ms,
             condition_id: cid.to_string(),
             category,
             side: side.to_string(),
@@ -838,9 +854,11 @@ fn load_llm_cache(path: &std::path::Path) -> Result<HashMap<String, f64>> {
     let mut cache = HashMap::new();
     for i in 0..df.height() {
         if let (Some(cid), Some(prob)) = (cids.get(i), probs.get(i))
-            && !cid.is_empty() && (0.0..=1.0).contains(&prob) {
-                cache.insert(cid.to_string(), prob);
-            }
+            && !cid.is_empty()
+            && (0.0..=1.0).contains(&prob)
+        {
+            cache.insert(cid.to_string(), prob);
+        }
     }
 
     info!(n_markets = cache.len(), "LLM probability cache loaded");
@@ -1028,6 +1046,83 @@ fn decisions_to_signals(
 }
 
 // ---------------------------------------------------------------------------
+// Tick sim output helpers
+// ---------------------------------------------------------------------------
+
+fn print_tick_sim_results(sim_result: &polybot_backtest::tick_simulator::SimResult, cli: &Cli) {
+    println!("\n=== Tick Simulator Results ===");
+    println!(
+        "=== TP: {}% | SL: {}% | Max hold: {}h | Ticks: {} | Markets: {} ===\n",
+        cli.tp_pct,
+        cli.sl_pct,
+        cli.max_hold_hours,
+        sim_result.total_ticks_processed,
+        sim_result.total_markets_seen,
+    );
+    println!(
+        "{:<25} {:>8} {:>10} {:>8} {:>8} {:>8} {:>8} {:>8}  {:<40}",
+        "Strategy",
+        "Trades",
+        "PnL",
+        "Sharpe",
+        "WinRate",
+        "PF",
+        "AvgHold",
+        "MaxDD",
+        "Exits (TP/SL/Time/Res/End)"
+    );
+    println!("{}", "-".repeat(145));
+    for s in &sim_result.strategies {
+        let tp = s.exits_by_reason.get("take_profit").unwrap_or(&0);
+        let sl = s.exits_by_reason.get("stop_loss").unwrap_or(&0);
+        let time = s.exits_by_reason.get("time_limit").unwrap_or(&0);
+        let res = s.exits_by_reason.get("resolution").unwrap_or(&0);
+        let end = s.exits_by_reason.get("end_of_data").unwrap_or(&0);
+        println!(
+            "{:<25} {:>8} {:>10.2} {:>8.4} {:>7.1}% {:>8.2} {:>6.1}h {:>8.4}  TP:{} SL:{} Time:{} Res:{} End:{}",
+            s.strategy,
+            s.n_trades,
+            s.pnl,
+            s.sharpe,
+            s.win_rate * 100.0,
+            s.profit_factor,
+            s.avg_hold_hours,
+            s.max_drawdown,
+            tp,
+            sl,
+            time,
+            res,
+            end,
+        );
+    }
+    println!(
+        "\n{:<25} {:>8} {:>10.2}",
+        "TOTAL", sim_result.total_trades, sim_result.total_pnl
+    );
+
+    // Monthly breakdown
+    if !sim_result.monthly.is_empty() {
+        println!("\n=== Monthly Breakdown ===");
+        println!(
+            "{:<10} {:>8} {:>10} {:>8} {:>8} {:>8}",
+            "Month", "Trades", "PnL", "WinRate", "Sharpe", "AvgHold"
+        );
+        println!("{}", "-".repeat(60));
+        for m in &sim_result.monthly {
+            println!(
+                "{:<10} {:>8} {:>10.2} {:>7.1}% {:>8.4} {:>6.1}h",
+                m.month,
+                m.n_trades,
+                m.pnl,
+                m.win_rate * 100.0,
+                m.sharpe,
+                m.avg_hold_hours,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pipeline
 // ---------------------------------------------------------------------------
 
@@ -1123,7 +1218,11 @@ fn main() -> Result<()> {
 
         // Limit ticks
         let ticks = if cli.max_ticks > 0 && ticks.len() > cli.max_ticks {
-            info!(original = ticks.len(), limit = cli.max_ticks, "truncating ticks");
+            info!(
+                original = ticks.len(),
+                limit = cli.max_ticks,
+                "truncating ticks"
+            );
             ticks.into_iter().take(cli.max_ticks).collect()
         } else {
             ticks
@@ -1293,6 +1392,16 @@ fn main() -> Result<()> {
         }
         sim_ticks.sort_by_key(|t| t.timestamp);
 
+        // Pre-compute last tick timestamp per market for resolution-aware exits
+        let last_tick_per_market: HashMap<String, i64> =
+            sim_ticks.iter().fold(HashMap::new(), |mut map, t| {
+                let entry = map.entry(t.condition_id.clone()).or_insert(0_i64);
+                if t.timestamp > *entry {
+                    *entry = t.timestamp;
+                }
+                map
+            });
+
         // Build question map from resolutions
         let question_map: HashMap<String, String> = resolution_map
             .iter()
@@ -1304,9 +1413,7 @@ fn main() -> Result<()> {
             max_hold_ms: cli.max_hold_hours as i64 * 3_600_000,
             take_profit_pct: cli.tp_pct / 100.0,
             stop_loss_pct: cli.sl_pct / 100.0,
-            max_positions: 50,
-            min_ticks_for_signal: 10,
-            eval_interval: 1000,
+            ..Default::default()
         };
 
         let sim_result = polybot_backtest::tick_simulator::run_tick_simulation(
@@ -1316,45 +1423,10 @@ fn main() -> Result<()> {
             &sim_config,
             true, // YES-normalized for HF data
             &question_map,
+            &last_tick_per_market,
         );
 
-        // Print results
-        println!("\n=== Tick Simulator Results ===");
-        println!(
-            "=== TP: {}% | SL: {}% | Max hold: {}h | Ticks: {} | Markets: {} ===\n",
-            cli.tp_pct,
-            cli.sl_pct,
-            cli.max_hold_hours,
-            sim_result.total_ticks_processed,
-            sim_result.total_markets_seen,
-        );
-        println!(
-            "{:<25} {:>8} {:>10} {:>8} {:>8} {:>8} {:>8} {:>8}  {:<30}",
-            "Strategy", "Trades", "PnL", "Sharpe", "WinRate", "PF", "AvgHold", "MaxDD", "Exits (TP/SL/Time/End)"
-        );
-        println!("{}", "-".repeat(135));
-        for s in &sim_result.strategies {
-            let tp = s.exits_by_reason.get("take_profit").unwrap_or(&0);
-            let sl = s.exits_by_reason.get("stop_loss").unwrap_or(&0);
-            let time = s.exits_by_reason.get("time_limit").unwrap_or(&0);
-            let end = s.exits_by_reason.get("end_of_data").unwrap_or(&0);
-            println!(
-                "{:<25} {:>8} {:>10.2} {:>8.4} {:>7.1}% {:>8.2} {:>6.1}h {:>8.4}  TP:{} SL:{} Time:{} End:{}",
-                s.strategy,
-                s.n_trades,
-                s.pnl,
-                s.sharpe,
-                s.win_rate * 100.0,
-                s.profit_factor,
-                s.avg_hold_hours,
-                s.max_drawdown,
-                tp, sl, time, end,
-            );
-        }
-        println!(
-            "\n{:<25} {:>8} {:>10.2}",
-            "TOTAL", sim_result.total_trades, sim_result.total_pnl
-        );
+        print_tick_sim_results(&sim_result, &cli);
 
         // Save results
         let date_str = Utc::now().format("%Y-%m-%d").to_string();
@@ -1363,6 +1435,117 @@ fn main() -> Result<()> {
         let sim_path = output_dir.join("tick_sim.json");
         std::fs::write(&sim_path, serde_json::to_string_pretty(&sim_result)?)?;
         info!(path = %sim_path.display(), "wrote tick simulator results");
+
+        return Ok(());
+    }
+
+    // --- STREAMING TICK SIMULATOR MODE ---
+    if cli.tick_sim_streaming {
+        info!(
+            tp_pct = cli.tp_pct,
+            sl_pct = cli.sl_pct,
+            max_hold_hours = cli.max_hold_hours,
+            "running streaming tick simulator (two-pass, memory-safe)"
+        );
+
+        let hf_quant_path = cli
+            .hf_trades
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("data/hf_polymarket/quant.parquet"));
+        if !hf_quant_path.exists() {
+            anyhow::bail!(
+                "--tick-sim-streaming requires HF quant.parquet at {}",
+                hf_quant_path.display()
+            );
+        }
+
+        // Pass 1: Build last_tick_per_market from market_states (already computed)
+        let last_tick_per_market: HashMap<String, i64> = market_states
+            .iter()
+            .map(|(cid, state)| (cid.clone(), state.last_trade_ts))
+            .collect();
+        info!(
+            n_markets = last_tick_per_market.len(),
+            "built last_tick_per_market from streaming market states"
+        );
+
+        let question_map: HashMap<String, String> = resolution_map
+            .iter()
+            .map(|(cid, res)| (cid.clone(), res.question.clone()))
+            .collect();
+
+        let sim_config = polybot_backtest::tick_simulator::TickSimConfig {
+            capital: cli.capital,
+            max_hold_ms: cli.max_hold_hours as i64 * 3_600_000,
+            take_profit_pct: cli.tp_pct / 100.0,
+            stop_loss_pct: cli.sl_pct / 100.0,
+            eval_interval: 200_000, // large for streaming (442K markets, 20 generators)
+            first_eval_enabled: false, // disable per-market trigger (too many markets)
+            ..Default::default()
+        };
+
+        // Pass 2: Stream ticks through StreamingTickSimulator
+        let category_map = load_hf_category_map(&cli.hf_markets)?;
+        let mut simulator = polybot_backtest::tick_simulator::StreamingTickSimulator::new(
+            &generators,
+            &resolution_map,
+            &sim_config,
+            true,
+            &question_map,
+            &last_tick_per_market,
+        );
+
+        let mut offset = 0_usize;
+        let mut chunk_num = 0_usize;
+        loop {
+            let lf = LazyFrame::scan_parquet(&hf_quant_path, Default::default())
+                .context("failed to scan parquet for streaming tick sim")?
+                .slice(offset as i64, STREAMING_CHUNK_SIZE as u32);
+            let df = lf.collect().context("failed to collect parquet chunk")?;
+            if df.height() == 0 {
+                break;
+            }
+
+            let mut ticks = df_to_hf_ticks(&df, &category_map)?;
+            info!(
+                chunk = chunk_num + 1,
+                n_ticks = ticks.len(),
+                ts_min = ticks.first().map(|t| t.timestamp).unwrap_or(0),
+                ts_max = ticks.last().map(|t| t.timestamp).unwrap_or(0),
+                "loaded chunk, sorting..."
+            );
+            ticks.sort_by_key(|t| t.timestamp);
+            info!("sorted, processing...");
+            simulator.process_chunk(&ticks);
+            offset += df.height();
+            chunk_num += 1;
+
+            info!(
+                chunk = chunk_num,
+                rows = offset,
+                ticks = simulator.ticks_processed(),
+                trades = simulator.trade_count(),
+                markets = simulator.market_count(),
+                "streaming tick sim chunk processed"
+            );
+
+            drop(ticks);
+
+            if df.height() < STREAMING_CHUNK_SIZE {
+                break;
+            }
+        }
+
+        let sim_result = simulator.finish();
+        print_tick_sim_results(&sim_result, &cli);
+
+        // Save results
+        let date_str = Utc::now().format("%Y-%m-%d").to_string();
+        let output_dir = cli.output.join(&date_str);
+        std::fs::create_dir_all(&output_dir)?;
+        let sim_path = output_dir.join("tick_sim_streaming.json");
+        std::fs::write(&sim_path, serde_json::to_string_pretty(&sim_result)?)?;
+        info!(path = %sim_path.display(), "wrote streaming tick simulator results");
 
         return Ok(());
     }
@@ -1521,8 +1704,7 @@ fn main() -> Result<()> {
             psi_drift = Some(psi);
 
             // ADWIN: monitor per-strategy Sharpe over rolling windows for concept drift
-            let mut adwin =
-                polybot_backtest::drift_monitor::AdwinDetector::default();
+            let mut adwin = polybot_backtest::drift_monitor::AdwinDetector::default();
             let window_size = 20.min(run_result.returns.len());
             for chunk_start in (0..run_result.returns.len()).step_by(window_size) {
                 let chunk_end = (chunk_start + window_size).min(run_result.returns.len());
@@ -1597,10 +1779,8 @@ fn main() -> Result<()> {
             }
 
             // Collect per-strategy signals with strategy attribution
-            let mut per_market_signals: HashMap<
-                String,
-                Vec<(String, BacktestSignal)>,
-            > = HashMap::new();
+            let mut per_market_signals: HashMap<String, Vec<(String, BacktestSignal)>> =
+                HashMap::new();
             for generator in &generators {
                 if !profitable_names.contains(&generator.name()) {
                     continue;

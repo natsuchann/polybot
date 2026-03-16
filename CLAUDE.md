@@ -1,7 +1,7 @@
 # Polybot — Autonomous Polymarket Trading Bot
 
 ## Overview
-Monorepo implementing 10 strategies across all Polymarket market types (crypto, politics, economics, pop culture) with ML/RL pipeline, backtesting, self-improvement, and production monitoring. Fully written in Rust.
+Monorepo implementing 20 strategies across all Polymarket market types (crypto, politics, economics, pop culture) with ML-gated signal pipeline, backtesting, self-improvement, and production monitoring. Fully written in Rust.
 
 ## IMPORTANT: Rust-Only Policy
 **ALL code in this project MUST be written in Rust. No Python, no other languages.**
@@ -21,9 +21,9 @@ crates/                  # Rust workspace (all active code)
   polybot-ws/            # WebSocket clients (Polymarket + Binance) with reconnection
   polybot-execution/     # Order engine (paper+live), EIP-712 signing, fees
   polybot-data/          # API clients, feature eng, collectors, loader, storage
-  polybot-strategy/      # 10 strategies, ML pipeline, risk, optimization, market selection
-  polybot-backtest/      # Vectorized backtesting, metrics, Monte Carlo, walk-forward
-  polybot-bot/           # Main orchestrator binary, alerting, HTTP server, tournament
+  polybot-strategy/      # 12 strategies, ML pipeline (BayesianStacker, MAB, Kalman, HMM, Hawkes), risk, optimization, market selection
+  polybot-backtest/      # Tick simulator (streaming + in-memory), 20 signal generators, metrics, Monte Carlo, walk-forward
+  polybot-bot/           # ML-gated orchestrator (signal_adapter, BayesianStacker gating, MAB), alerting, HTTP server, tournament
   polybot-mcp/           # Custom trading MCP server
 infra/                   # Docker Compose + Grafana dashboards + Dockerfiles
 config/                  # TOML configuration (base/paper/production)
@@ -99,7 +99,9 @@ Optional: CEREBRAS_API_KEY, FRED_API_KEY, DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKE
 - `config/paper.toml` — paper trading overrides
 - `config/production.toml` — live trading overrides
 - `crates/polybot-bot/` — main orchestrator (signals -> risk -> execution -> P&L)
-- `crates/polybot-strategy/` — 14 strategies (11 hold-to-resolution + 3 pre-resolution exit), ML pipeline, risk, optimization, market selection
+- `crates/polybot-strategy/` — 12 strategies, ML pipeline (BayesianStacker, Thompson MAB, Kalman, HMM, Hawkes, ADWIN), risk, optimization, market selection
+- `crates/polybot-backtest/src/signal_generator.rs` — 20 LiveSignalGenerator implementations (shared between backtest and live)
+- `crates/polybot-bot/src/signal_adapter.rs` — LiveStateAccumulator: rolling price/timestamp history bridging GammaMarket REST → LiveMarketState
 - `crates/polybot-backtest/` — vectorized backtesting, Monte Carlo, walk-forward
 - `crates/polybot-data/` — API clients, feature eng, collectors, loader, storage
 - `crates/polybot-execution/src/engine.rs` — order execution (paper + live)
@@ -123,12 +125,44 @@ Optional: CEREBRAS_API_KEY, FRED_API_KEY, DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKE
 - Ollama defaults to `ProxyConfig::SystemDefault` (localhost, no VPN needed)
 - See `.env` for `POLYMARKET_PROXY` and `LLM_BYPASS_VPN` config
 
+## ML Pipeline (Signal → Execution)
+1. **20 LiveSignalGenerators** run on every market each loop iteration
+2. **Signals grouped by market** — conflicting directions (long + short) are dropped
+3. **BayesianStacker** combines multi-strategy signals per market; gated at probability > 0.52
+4. **Position sizing** scaled by combined confidence (higher confidence → larger position)
+5. **Thompson Sampling MAB** tracks per-strategy win rates; updates after each trade
+6. **ADWIN drift detection** monitors P&L distribution shifts; alerts on concept drift
+7. **Tournament system** (shadow paper-trading) evaluates strategy performance via Elo ratings
+
+## Backtesting
+```bash
+# In-memory tick simulator (≤50M ticks)
+cargo run --release --bin run-backtest -- --tick-sim --max-ticks 50000000
+
+# Streaming tick simulator (full 410M dataset, ~6-8 hours)
+cargo run --release --bin run-backtest -- --tick-sim-streaming
+
+# Batch backtest with optimization + walk-forward + Monte Carlo
+cargo run --release --bin run-backtest -- --strategy all --optimize --walk-forward --monte-carlo 1000
+```
+
 ## Safety Features
 - Kill switch: `POST /kill` or Ctrl+C -> cancels all orders, logs positions, SHUTDOWN
-- Circuit breaker: consecutive losses or daily loss limit -> HALT -> auto-cancel all orders
-- Position reconciliation: periodic local vs API state comparison (live mode)
-- Exposure limits: per-strategy and total portfolio caps
+- Circuit breaker: consecutive losses, daily loss limit, weekly loss limit -> HALT
+- Stale position cleanup: zero-quantity positions automatically removed each loop
+- Exposure limits: total portfolio caps, order validation (price [0,1], qty > 0)
+- Order validation: price must be in [0,1], quantity > 0, market_id non-empty
+- HTTP timeout: 30s on all CLOB API calls
 
 ## Security
 - NEVER commit .env or private keys
 - Use separate hot wallet with limited funds
+
+## Deployment Checklist
+1. Set `POLYMARKET_PRIVATE_KEY` and `GROQ_API_KEY` in `.env`
+2. Configure NordVPN split tunneling (bypass for api.groq.com, api.cerebras.ai)
+3. Start infrastructure: `docker compose -f infra/docker-compose.yml up -d`
+4. Paper test: `cargo run --release --bin polybot -- --config config/paper.toml`
+5. Verify health: `curl http://localhost:8080/health`
+6. Monitor: Grafana at http://localhost:3000 (admin/polybot)
+7. Live: `cargo run --release --bin polybot -- --config config/production.toml`

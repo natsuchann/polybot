@@ -453,12 +453,14 @@ pub fn temperature_scale(prob: f64, _base: f64, t: f64) -> f64 {
 
 /// Compute the weighted median of provider probabilities.
 ///
-/// Items are sorted by probability value and the weight-midpoint value is returned.
+/// Items are sorted by probability value and we return the probability
+/// at which cumulative weight first crosses half the total weight.
 pub fn weighted_median(probs: &HashMap<String, f64>, weights: &HashMap<String, f64>) -> f64 {
     if probs.is_empty() {
         return 0.5;
     }
 
+    // Sort by probability value (not by weight)
     let mut items: Vec<(&String, &f64)> = probs.iter().collect();
     items.sort_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -467,15 +469,18 @@ pub fn weighted_median(probs: &HashMap<String, f64>, weights: &HashMap<String, f
         .map(|(name, _)| weights.get(*name).copied().unwrap_or(0.1))
         .sum();
 
+    let half = total_weight / 2.0;
     let mut cumulative = 0.0;
     for (name, prob) in &items {
         let w = weights.get(*name).copied().unwrap_or(0.1);
         cumulative += w;
-        if cumulative >= total_weight / 2.0 {
+        if cumulative > half {
             return **prob;
         }
     }
 
+    // If no item strictly crosses half (e.g. all weight on last item or
+    // cumulative lands exactly on half), return the last item's probability.
     items.last().map(|(_, p)| **p).unwrap_or(0.5)
 }
 
@@ -588,8 +593,10 @@ mod tests {
         weights.insert("a".to_string(), 0.5);
         weights.insert("b".to_string(), 0.5);
         let result = weighted_median(&probs, &weights);
-        // With equal weights, median is at the point where cumulative >= 0.5
-        assert!(result == 0.3 || result == 0.7);
+        // With equal weights (0.5 each), sorted by prob: [0.3, 0.7].
+        // Cumulative after 0.3 = 0.5 (not > 0.5), after 0.7 = 1.0 (> 0.5).
+        // Weighted median is 0.7.
+        assert!((result - 0.7).abs() < 1e-10);
     }
 
     #[test]

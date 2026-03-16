@@ -331,6 +331,9 @@ impl MarketMakerStrategy {
         time_remaining: f64,
         kappa: f64,
     ) -> f64 {
+        if kappa.abs() < 1e-10 {
+            return 0.02;
+        }
         gamma * sigma * sigma * time_remaining + (2.0 / kappa) * (1.0 + gamma / kappa).ln()
     }
 

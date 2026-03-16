@@ -139,7 +139,7 @@ impl LateWindowStrategy {
 
     /// Return a Signal if the late-window condition is met, else None.
     pub fn evaluate(&self, window_data: &WindowData) -> Option<Signal> {
-        if window_data.open_price == 0.0 {
+        if window_data.open_price < 0.001 {
             return None;
         }
 

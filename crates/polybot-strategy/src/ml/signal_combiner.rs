@@ -192,6 +192,20 @@ impl BayesianStacker {
             }
         }
 
+        // Clamp to minimum weight and renormalize to prevent underflow to zero
+        let min_weight = 1e-10;
+        for w in self.weights.values_mut() {
+            if *w < min_weight {
+                *w = min_weight;
+            }
+        }
+        let total2: f64 = self.weights.values().sum();
+        if total2 > 0.0 {
+            for w in self.weights.values_mut() {
+                *w /= total2;
+            }
+        }
+
         info!(
             n_sources = signals.len(),
             outcome = outcome,

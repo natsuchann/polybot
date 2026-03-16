@@ -201,14 +201,14 @@ impl NegRiskArbStrategy {
 
         // Check sum arb.
         if let Some(opp) = self.detect_sum_arb(market) {
-            let signal = self.opportunity_to_signal(&opp);
+            let signal = self.opportunity_to_signal(&opp, market);
             signals.push(signal);
         }
 
         // Check pairwise arbs.
         if let Some(pairwise_opps) = self.detect_pairwise_arb(market) {
             for opp in &pairwise_opps {
-                signals.push(self.opportunity_to_signal(opp));
+                signals.push(self.opportunity_to_signal(opp, market));
             }
         }
 
@@ -216,7 +216,7 @@ impl NegRiskArbStrategy {
     }
 
     /// Convert an opportunity to a Signal.
-    fn opportunity_to_signal(&self, opp: &NegRiskOpportunity) -> Signal {
+    fn opportunity_to_signal(&self, opp: &NegRiskOpportunity, market: &NegRiskMarket) -> Signal {
         let strength = self.edge_to_strength(opp.edge);
         let confidence = if opp.edge >= Decimal::new(3, 2) {
             ConfidenceLevel::VeryHigh
@@ -236,6 +236,40 @@ impl NegRiskArbStrategy {
             Decimal::new(100, 0), // default size
         );
 
+        // Use the actual market price instead of the edge.
+        let price = match opp.arb_type {
+            ArbType::SumBelow => {
+                // Buying YES on all outcomes; use average YES price.
+                let count = market.outcomes.len().max(1) as u32;
+                let sum: Decimal = market.outcomes.iter().map(|o| o.yes_price).sum();
+                (sum / Decimal::new(count.into(), 0)).round_dp(6)
+            }
+            ArbType::SumAbove => {
+                // Buying NO on cheapest outcome.
+                market
+                    .outcomes
+                    .iter()
+                    .map(|o| o.no_price)
+                    .min()
+                    .unwrap_or(Decimal::ZERO)
+            }
+            ArbType::PairwiseConversion => {
+                // Buying NO on the mispriced outcome; find it by matching the action description.
+                market
+                    .outcomes
+                    .iter()
+                    .filter(|o| {
+                        opp.actions
+                            .first()
+                            .map(|a| a.contains(&o.description))
+                            .unwrap_or(false)
+                    })
+                    .map(|o| o.no_price)
+                    .next()
+                    .unwrap_or(Decimal::ZERO)
+            }
+        };
+
         let mut metadata = HashMap::new();
         metadata.insert(
             "arb_type".to_string(),
@@ -246,7 +280,7 @@ impl NegRiskArbStrategy {
         Signal {
             direction,
             strength,
-            price: opp.edge,
+            price,
             quantity,
             market_id: opp.market_id.clone(),
             strategy: "negrisk_arb".to_string(),

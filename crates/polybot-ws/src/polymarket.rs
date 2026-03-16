@@ -102,6 +102,8 @@ pub enum PolymarketMessage {
 pub struct PolymarketWsClient {
     url: String,
     stream: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    /// Token IDs subscribed to (for auto-resubscribe on reconnect).
+    subscribed_tokens: Vec<String>,
 }
 
 impl Default for PolymarketWsClient {
@@ -116,6 +118,7 @@ impl PolymarketWsClient {
         Self {
             url: POLYMARKET_WS_URL.to_string(),
             stream: None,
+            subscribed_tokens: Vec::new(),
         }
     }
 
@@ -124,6 +127,7 @@ impl PolymarketWsClient {
         Self {
             url: url.into(),
             stream: None,
+            subscribed_tokens: Vec::new(),
         }
     }
 
@@ -180,6 +184,9 @@ impl PolymarketWsClient {
         let payload = serde_json::to_string(&sub)?;
         info!(token_id, "subscribing to Polymarket orderbook");
         stream.send(Message::Text(payload.into())).await?;
+        if !self.subscribed_tokens.contains(&token_id.to_string()) {
+            self.subscribed_tokens.push(token_id.to_string());
+        }
         Ok(())
     }
 
@@ -243,6 +250,42 @@ impl PolymarketWsClient {
                     info!("polymarket websocket stream ended");
                     self.stream = None;
                     return Ok(None);
+                }
+            }
+        }
+    }
+
+    /// Read the next message with automatic reconnection on disconnect.
+    ///
+    /// If the connection drops, attempts to reconnect with exponential backoff
+    /// and resubscribes to all previously subscribed tokens. Returns `Ok(None)`
+    /// only if reconnection fails after all attempts.
+    pub async fn next_message_with_reconnect(&mut self) -> Result<Option<PolymarketMessage>> {
+        match self.next_message().await {
+            Ok(Some(msg)) => Ok(Some(msg)),
+            Ok(None) | Err(_) => {
+                // Connection dropped — attempt reconnect
+                warn!("polymarket websocket disconnected, attempting reconnect");
+                match self.connect_with_retry().await {
+                    Ok(()) => {
+                        // Resubscribe to all tokens
+                        let tokens = self.subscribed_tokens.clone();
+                        for token_id in &tokens {
+                            if let Err(e) = self.subscribe_orderbook(token_id).await {
+                                warn!(token_id, error = %e, "failed to resubscribe after reconnect");
+                            }
+                        }
+                        info!(
+                            n_tokens = tokens.len(),
+                            "polymarket websocket reconnected and resubscribed"
+                        );
+                        // Try reading the next message on the new connection
+                        self.next_message().await
+                    }
+                    Err(e) => {
+                        error!(error = %e, "polymarket websocket reconnect failed");
+                        Ok(None)
+                    }
                 }
             }
         }

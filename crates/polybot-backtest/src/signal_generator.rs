@@ -170,7 +170,11 @@ fn get_i64(params: &HashMap<String, Value>, key: &str, default: i64) -> i64 {
 }
 
 /// Crypto fee per contract: fee = 0.25 * (p * (1 - p))^2
+/// Returns 0.0 for prices outside the valid (0, 1) range.
 fn crypto_fee_per_contract(price: f64) -> f64 {
+    if price <= 0.0 || price >= 1.0 {
+        return 0.0;
+    }
     let p_comp = price * (1.0 - price);
     0.25 * p_comp * p_comp
 }
@@ -437,7 +441,9 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
             if sum_yes < 1.0 - min_edge && sum_yes > 0.0 {
                 // Buy YES on each (guaranteed profit if one resolves YES)
                 for (cid, yp, vol) in &items {
-                    let state = states.get(*cid).unwrap();
+                    let Some(state) = states.get(*cid) else {
+                        continue;
+                    };
                     signals.push((
                         (*cid).clone(),
                         SignalDecision {
@@ -452,10 +458,13 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
                 }
             } else if sum_yes > 1.0 + min_edge {
                 // Sell YES on the most overpriced
-                if let Some((cid, yp, vol)) =
-                    items.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                if let Some((cid, yp, vol)) = items
+                    .iter()
+                    .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
                 {
-                    let state = states.get(*cid).unwrap();
+                    let Some(state) = states.get(*cid) else {
+                        continue;
+                    };
                     signals.push((
                         (*cid).clone(),
                         SignalDecision {
@@ -538,11 +547,7 @@ impl LiveSignalGenerator for MarketMakerSignalGen {
                 for &t in &state.recent_trade_timestamps {
                     hawkes.update(t);
                 }
-                let now = state
-                    .recent_trade_timestamps
-                    .last()
-                    .copied()
-                    .unwrap_or(0.0);
+                let now = state.recent_trade_timestamps.last().copied().unwrap_or(0.0);
                 hawkes.is_informed(now, 3.0)
             } else {
                 false
@@ -635,7 +640,7 @@ impl LiveSignalGenerator for SmartMoneySignalGen {
 
         // Calculate median volume across all markets for relative comparison
         let mut volumes: Vec<f64> = states.values().map(|s| s.total_volume_usd).collect();
-        volumes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        volumes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let median_volume = if volumes.is_empty() {
             0.0
         } else {
@@ -654,30 +659,31 @@ impl LiveSignalGenerator for SmartMoneySignalGen {
 
             // --- Path A: Use wallet consensus if available ---
             if let Some(ref consensus) = wallet_consensus
-                && let Some(&wallet_prob) = consensus.get(cid) {
-                    let divergence = wallet_prob - yes_price;
-                    if divergence.abs() > consensus_threshold {
-                        let side = if divergence > 0.0 {
-                            SignalSide::Buy
-                        } else {
-                            SignalSide::Sell
-                        };
-                        let edge = divergence.abs();
-                        let qty = edge_scaled_position(params, yes_price, 100.0, edge);
-                        signals.push((
-                            cid.clone(),
-                            SignalDecision {
-                                side,
-                                price: yes_price,
-                                quantity: qty,
-                                fee_model: fee_model_from_bps(state.fee_rate_bps),
-                                volume_usd: state.total_volume_usd,
-                                exit_spec: None,
-                            },
-                        ));
-                        continue;
-                    }
+                && let Some(&wallet_prob) = consensus.get(cid)
+            {
+                let divergence = wallet_prob - yes_price;
+                if divergence.abs() > consensus_threshold {
+                    let side = if divergence > 0.0 {
+                        SignalSide::Buy
+                    } else {
+                        SignalSide::Sell
+                    };
+                    let edge = divergence.abs();
+                    let qty = edge_scaled_position(params, yes_price, 100.0, edge);
+                    signals.push((
+                        cid.clone(),
+                        SignalDecision {
+                            side,
+                            price: yes_price,
+                            quantity: qty,
+                            fee_model: fee_model_from_bps(state.fee_rate_bps),
+                            volume_usd: state.total_volume_usd,
+                            exit_spec: None,
+                        },
+                    ));
+                    continue;
                 }
+            }
 
             // --- Path B: Volume-flow proxy fallback ---
             let volume_ratio = if median_volume > 0.0 {
@@ -1152,30 +1158,31 @@ impl LiveSignalGenerator for AiArbSignalGen {
 
             // --- Path A: Use LLM probability if available ---
             if let Some(ref probs) = llm_probs
-                && let Some(&llm_prob) = probs.get(cid) {
-                    let divergence = llm_prob - yes_price;
-                    if divergence.abs() > threshold {
-                        let side = if divergence > 0.0 {
-                            SignalSide::Buy
-                        } else {
-                            SignalSide::Sell
-                        };
-                        let edge = divergence.abs();
-                        let qty = edge_scaled_position(params, yes_price, 100.0, edge);
-                        signals.push((
-                            cid.clone(),
-                            SignalDecision {
-                                side,
-                                price: yes_price,
-                                quantity: qty,
-                                fee_model: fee_model_from_bps(state.fee_rate_bps),
-                                volume_usd: state.total_volume_usd,
-                                exit_spec: None,
-                            },
-                        ));
-                        continue;
-                    }
+                && let Some(&llm_prob) = probs.get(cid)
+            {
+                let divergence = llm_prob - yes_price;
+                if divergence.abs() > threshold {
+                    let side = if divergence > 0.0 {
+                        SignalSide::Buy
+                    } else {
+                        SignalSide::Sell
+                    };
+                    let edge = divergence.abs();
+                    let qty = edge_scaled_position(params, yes_price, 100.0, edge);
+                    signals.push((
+                        cid.clone(),
+                        SignalDecision {
+                            side,
+                            price: yes_price,
+                            quantity: qty,
+                            fee_model: fee_model_from_bps(state.fee_rate_bps),
+                            volume_usd: state.total_volume_usd,
+                            exit_spec: None,
+                        },
+                    ));
+                    continue;
                 }
+            }
 
             // --- Path B: Heuristic fallback ---
             let prices = &state.recent_yes_prices;
@@ -2244,11 +2251,7 @@ impl LiveSignalGenerator for HawkesInformedSignalGen {
             }
 
             // Check if the intensity at the end of the window suggests informed trading
-            let now = state
-                .recent_trade_timestamps
-                .last()
-                .copied()
-                .unwrap_or(0.0);
+            let now = state.recent_trade_timestamps.last().copied().unwrap_or(0.0);
             if !hawkes.is_informed(now, threshold_mult) {
                 continue;
             }
@@ -2350,17 +2353,13 @@ impl OnlineLearnerSignalGen {
 
         // VWAP deviation
         if state.vwap_yes > 0.0 {
-            features.insert(
-                "vwap_deviation".to_string(),
-                yes_price - state.vwap_yes,
-            );
+            features.insert("vwap_deviation".to_string(), yes_price - state.vwap_yes);
         } else {
             features.insert("vwap_deviation".to_string(), 0.0);
         }
 
         // Trade intensity: trades per time unit
-        let duration_s =
-            (state.last_trade_ts - state.first_trade_ts).max(1) as f64 / 1000.0;
+        let duration_s = (state.last_trade_ts - state.first_trade_ts).max(1) as f64 / 1000.0;
         features.insert(
             "trade_intensity".to_string(),
             state.n_trades as f64 / duration_s.max(0.001),

@@ -40,12 +40,13 @@ impl EventIndex {
                 market_to_event.insert(market.condition_id.clone(), event.event_id.clone());
 
                 if market.neg_risk
-                    && let Some(ref nr_id) = market.neg_risk_market_id {
-                        negrisk_groups
-                            .entry(nr_id.clone())
-                            .or_default()
-                            .push(market.condition_id.clone());
-                    }
+                    && let Some(ref nr_id) = market.neg_risk_market_id
+                {
+                    negrisk_groups
+                        .entry(nr_id.clone())
+                        .or_default()
+                        .push(market.condition_id.clone());
+                }
             }
             event_map.insert(event.event_id.clone(), event);
         }

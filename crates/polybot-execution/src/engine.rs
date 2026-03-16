@@ -95,7 +95,10 @@ impl ExecutionEngine {
             open_orders: Arc::new(DashMap::new()),
             positions: Arc::new(DashMap::new()),
             clob_base_url: "https://clob.polymarket.com".to_string(),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .expect("failed to build HTTP client"),
             private_key: None,
             nonce: AtomicU64::new(0),
         }
@@ -131,6 +134,17 @@ impl ExecutionEngine {
         price: Decimal,
         quantity: Decimal,
     ) -> Result<Order> {
+        // --- Parameter validation ---
+        if price < Decimal::ZERO || price > Decimal::ONE {
+            bail!("price must be in [0, 1] range (Polymarket constraint), got {price}");
+        }
+        if quantity <= Decimal::ZERO {
+            bail!("quantity must be > 0, got {quantity}");
+        }
+        if market_id.is_empty() {
+            bail!("market_id must not be empty");
+        }
+
         let now = Utc::now();
         let order = Order {
             id: Uuid::new_v4(),
@@ -198,13 +212,25 @@ impl ExecutionEngine {
 
         // Convert Decimal amounts to U256 (scale to 6 decimal places for USDC).
         // Polymarket uses USDC with 6 decimals, so 1.0 USDC = 1_000_000.
+        //
+        // CTF Exchange convention:
+        //   makerAmount = what the maker gives
+        //   takerAmount = what the maker receives
+        //
+        // BUY:  maker gives USDC (price*qty), receives shares (qty)
+        // SELL: maker gives shares (qty), receives USDC (price*qty)
         let scale = Decimal::new(1_000_000, 0);
-        let maker_amount_scaled = (order.quantity * scale)
+        let shares_scaled = (order.quantity * scale)
             .to_u64()
-            .context("maker_amount overflow: quantity too large for u64")?;
-        let taker_amount_scaled = (order.price * order.quantity * scale)
+            .context("shares amount overflow: quantity too large for u64")?;
+        let usdc_scaled = (order.price * order.quantity * scale)
             .to_u64()
-            .context("taker_amount overflow: price*quantity too large for u64")?;
+            .context("USDC amount overflow: price*quantity too large for u64")?;
+
+        let (maker_amount_scaled, taker_amount_scaled) = match order.side {
+            OrderSide::Buy => (usdc_scaled, shares_scaled),
+            OrderSide::Sell => (shares_scaled, usdc_scaled),
+        };
 
         let nonce_val = self.nonce.fetch_add(1, Ordering::SeqCst);
 
@@ -234,8 +260,14 @@ impl ExecutionEngine {
         let payload = serde_json::json!({
             "order": {
                 "tokenID": order.market_id,
-                "makerAmount": order.quantity.to_string(),
-                "takerAmount": (order.price * order.quantity).to_string(),
+                "makerAmount": match order.side {
+                    OrderSide::Buy => (order.price * order.quantity).to_string(),
+                    OrderSide::Sell => order.quantity.to_string(),
+                },
+                "takerAmount": match order.side {
+                    OrderSide::Buy => order.quantity.to_string(),
+                    OrderSide::Sell => (order.price * order.quantity).to_string(),
+                },
                 "side": match order.side {
                     OrderSide::Buy => "BUY",
                     OrderSide::Sell => "SELL",

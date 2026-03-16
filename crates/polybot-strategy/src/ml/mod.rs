@@ -14,8 +14,6 @@ pub mod kalman;
 pub mod llm_ensemble;
 pub mod mab;
 pub mod online_learner;
-pub mod price_forecast;
-pub mod sac_agent;
 pub mod sentiment;
 pub mod sgd_logistic;
 pub mod signal_combiner;

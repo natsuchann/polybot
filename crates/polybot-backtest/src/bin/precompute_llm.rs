@@ -113,7 +113,10 @@ fn get_provider_endpoint(provider: &str) -> Result<ProviderEndpoint> {
             model: "mistral".to_string(),
             api_key: "not-needed".to_string(),
         }),
-        other => anyhow::bail!("Unknown provider '{}' — expected groq, ollama, or mock", other),
+        other => anyhow::bail!(
+            "Unknown provider '{}' — expected groq, ollama, or mock",
+            other
+        ),
     }
 }
 
@@ -233,9 +236,10 @@ fn parse_probability(text: &str) -> Option<f64> {
         let after = &text[idx + "probability:".len()..];
         let trimmed = after.trim_start();
         if let Some(val) = extract_leading_float(trimmed)
-            && (0.0..=1.0).contains(&val) {
-                return Some(val.clamp(0.0, 1.0));
-            }
+            && (0.0..=1.0).contains(&val)
+        {
+            return Some(val.clamp(0.0, 1.0));
+        }
     }
 
     // Fallback: grab the last float between 0 and 1
@@ -243,15 +247,18 @@ fn parse_probability(text: &str) -> Option<f64> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'0' && i + 1 < bytes.len() && bytes[i + 1] == b'.'
-            && let Some(val) = extract_leading_float(&text[i..]) {
-                if (0.0..=1.0).contains(&val) {
-                    last_valid = Some(val);
-                }
-                let len = float_str_len(&text[i..]);
-                i += len;
-                continue;
+        if bytes[i] == b'0'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'.'
+            && let Some(val) = extract_leading_float(&text[i..])
+        {
+            if (0.0..=1.0).contains(&val) {
+                last_valid = Some(val);
             }
+            let len = float_str_len(&text[i..]);
+            i += len;
+            continue;
+        }
         i += 1;
     }
 
@@ -311,11 +318,7 @@ async fn main() -> Result<()> {
     // -----------------------------------------------------------------
     let markets_df = LazyFrame::scan_parquet(&cli.markets, Default::default())
         .with_context(|| format!("Failed to scan {}", cli.markets.display()))?
-        .select([
-            col("condition_id"),
-            col("question"),
-            col("event_title"),
-        ])
+        .select([col("condition_id"), col("question"), col("event_title")])
         .collect()
         .context("Failed to collect markets dataframe")?;
 
@@ -361,7 +364,10 @@ async fn main() -> Result<()> {
         });
     }
 
-    info!(markets_to_process = markets.len(), "precompute_llm.filtered");
+    info!(
+        markets_to_process = markets.len(),
+        "precompute_llm.filtered"
+    );
 
     // -----------------------------------------------------------------
     // 2. Process markets in batches
@@ -533,7 +539,10 @@ mod tests {
     #[test]
     fn test_parse_probability_explicit() {
         assert_eq!(parse_probability("PROBABILITY: 0.73"), Some(0.73));
-        assert_eq!(parse_probability("some text\nProbability: 0.42\n"), Some(0.42));
+        assert_eq!(
+            parse_probability("some text\nProbability: 0.42\n"),
+            Some(0.42)
+        );
     }
 
     #[test]

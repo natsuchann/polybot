@@ -17,7 +17,7 @@ inventory_warn_pct = 25.0
 inventory_force_reduce_pct = 45.0
 
 [strategies.market_maker]
-enabled = true
+enabled = false  # Disabled: negative Sharpe (-0.77) in tick sim backtests
 spread_bps = 40
 min_spread_bps = 15
 inventory_limit = 0.25

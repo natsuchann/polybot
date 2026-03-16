@@ -210,7 +210,12 @@ impl AIArbStrategy {
     ///
     /// Returns a `Signal` if `|edge| >= min_edge`, else `None`.
     /// Edge = `prediction.probability - market_price` (positive means market is cheap).
-    pub fn should_trade(&self, prediction: &AIPrediction, market_price: f64) -> Option<Signal> {
+    pub fn should_trade(
+        &self,
+        prediction: &AIPrediction,
+        market_price: f64,
+        market_id: &str,
+    ) -> Option<Signal> {
         let edge = prediction.probability - market_price;
 
         if edge.abs() < self.min_edge {
@@ -251,7 +256,7 @@ impl AIArbStrategy {
             strength: edge.abs().min(1.0),
             price,
             quantity: self.order_size,
-            market_id: String::new(),
+            market_id: market_id.to_string(),
             strategy: "ai_arb".to_string(),
             confidence,
             metadata,
@@ -369,7 +374,7 @@ mod tests {
     fn test_should_trade_long() {
         let strategy = AIArbStrategy::new();
         let prediction = make_prediction(0.80, 0.7);
-        let signal = strategy.should_trade(&prediction, 0.60);
+        let signal = strategy.should_trade(&prediction, 0.60, "mkt-1");
         assert!(signal.is_some());
         let signal = signal.unwrap();
         assert_eq!(signal.direction, SignalDirection::Long);
@@ -380,7 +385,7 @@ mod tests {
     fn test_should_trade_short() {
         let strategy = AIArbStrategy::new();
         let prediction = make_prediction(0.30, 0.6);
-        let signal = strategy.should_trade(&prediction, 0.60);
+        let signal = strategy.should_trade(&prediction, 0.60, "mkt-1");
         assert!(signal.is_some());
         let signal = signal.unwrap();
         assert_eq!(signal.direction, SignalDirection::Short);
@@ -390,7 +395,7 @@ mod tests {
     fn test_should_trade_no_edge() {
         let strategy = AIArbStrategy::new();
         let prediction = make_prediction(0.62, 0.8);
-        let signal = strategy.should_trade(&prediction, 0.60);
+        let signal = strategy.should_trade(&prediction, 0.60, "mkt-1");
         assert!(signal.is_none(), "edge of 0.02 should not trigger trade");
     }
 
@@ -399,7 +404,7 @@ mod tests {
         let strategy = AIArbStrategy::new();
         // Edge = 0.15, exactly at threshold
         let prediction = make_prediction(0.75, 0.7);
-        let signal = strategy.should_trade(&prediction, 0.60);
+        let signal = strategy.should_trade(&prediction, 0.60, "mkt-1");
         assert!(signal.is_some(), "edge exactly at min_edge should trigger");
     }
 
@@ -407,7 +412,7 @@ mod tests {
     fn test_should_trade_metadata() {
         let strategy = AIArbStrategy::new();
         let prediction = make_prediction(0.85, 0.9);
-        let signal = strategy.should_trade(&prediction, 0.60).unwrap();
+        let signal = strategy.should_trade(&prediction, 0.60, "mkt-1").unwrap();
 
         assert!(signal.metadata.contains_key("edge"));
         assert!(signal.metadata.contains_key("ai_prob"));
@@ -444,7 +449,7 @@ mod tests {
         let strategy = AIArbStrategy::with_params(0.05, Decimal::new(5, 0), 3);
         let prediction = make_prediction(0.70, 0.8);
         // Edge = 0.10, above custom min_edge of 0.05
-        let signal = strategy.should_trade(&prediction, 0.60);
+        let signal = strategy.should_trade(&prediction, 0.60, "mkt-1");
         assert!(signal.is_some());
     }
 
@@ -453,7 +458,7 @@ mod tests {
         let strategy = AIArbStrategy::new();
         // Edge > 1.0 should be clamped
         let prediction = make_prediction(1.0, 0.9);
-        let signal = strategy.should_trade(&prediction, 0.0).unwrap();
+        let signal = strategy.should_trade(&prediction, 0.0, "mkt-1").unwrap();
         assert!((signal.strength - 1.0).abs() < 1e-10);
     }
 

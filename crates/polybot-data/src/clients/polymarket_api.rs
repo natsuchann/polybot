@@ -577,13 +577,26 @@ impl PolymarketClient {
         let trades: Vec<DataTrade> = raw
             .iter()
             .filter_map(|t| {
+                let price = t
+                    .get("price")
+                    .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())));
+                let price = match price {
+                    Some(p) if p > 0.0 => p,
+                    _ => {
+                        warn!(
+                            condition_id = t
+                                .get("conditionId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown"),
+                            "data_api.trade_skipped — zero or missing price"
+                        );
+                        return None;
+                    }
+                };
                 Some(DataTrade {
                     condition_id: t.get("conditionId")?.as_str()?.to_string(),
                     side: t.get("side")?.as_str()?.to_string(),
-                    price: t
-                        .get("price")
-                        .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))
-                        .unwrap_or(0.0),
+                    price,
                     size: t
                         .get("size")
                         .and_then(|v| v.as_f64().or(v.as_str().and_then(|s| s.parse().ok())))
@@ -712,7 +725,10 @@ impl PolymarketClient {
                     .to_string();
                 let min_tick = item
                     .get("min_tick_size")
-                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                     .unwrap_or(0.01);
                 results.push(TickSize {
                     token_id: tid,
@@ -730,11 +746,7 @@ impl PolymarketClient {
     // ------------------------------------------------------------------
 
     /// Fetch events from the Data API with optional pagination.
-    pub async fn get_data_events(
-        &self,
-        limit: u32,
-        offset: u32,
-    ) -> Result<Vec<DataEvent>> {
+    pub async fn get_data_events(&self, limit: u32, offset: u32) -> Result<Vec<DataEvent>> {
         let data_host = "https://data-api.polymarket.com";
         let resp = self
             .http
@@ -809,11 +821,7 @@ impl PolymarketClient {
     // ------------------------------------------------------------------
 
     /// Fetch rich market metadata from the Data API.
-    pub async fn get_data_markets(
-        &self,
-        limit: u32,
-        offset: u32,
-    ) -> Result<Vec<DataMarket>> {
+    pub async fn get_data_markets(&self, limit: u32, offset: u32) -> Result<Vec<DataMarket>> {
         let data_host = "https://data-api.polymarket.com";
         let resp = self
             .http
@@ -843,26 +851,26 @@ impl PolymarketClient {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string(),
-                    neg_risk: m
-                        .get("negRisk")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    neg_risk: m.get("negRisk").and_then(|v| v.as_bool()).unwrap_or(false),
                     neg_risk_market_id: m
                         .get("negRiskMarketID")
                         .and_then(|v| v.as_str())
                         .map(String::from),
                     volume: m
                         .get("volume")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .unwrap_or(0.0),
                     liquidity: m
                         .get("liquidity")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .unwrap_or(0.0),
-                    active: m
-                        .get("active")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true),
+                    active: m.get("active").and_then(|v| v.as_bool()).unwrap_or(true),
                 })
             })
             .collect();
@@ -895,7 +903,10 @@ impl PolymarketClient {
                     market_id: r.get("market_id")?.as_str()?.to_string(),
                     reward_rate: r
                         .get("reward_rate")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .unwrap_or(0.0),
                     reward_type: r
                         .get("reward_type")
@@ -904,7 +915,10 @@ impl PolymarketClient {
                         .to_string(),
                     min_size: r
                         .get("min_size")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .unwrap_or(0.0),
                 })
             })
@@ -919,10 +933,7 @@ impl PolymarketClient {
     // ------------------------------------------------------------------
 
     /// Fetch recent activity (volume/price changes) from the Data API.
-    pub async fn get_data_activity(
-        &self,
-        limit: u32,
-    ) -> Result<Vec<ActivityRecord>> {
+    pub async fn get_data_activity(&self, limit: u32) -> Result<Vec<ActivityRecord>> {
         let data_host = "https://data-api.polymarket.com";
         let resp = self
             .http
@@ -937,20 +948,40 @@ impl PolymarketClient {
         let records: Vec<ActivityRecord> = raw
             .iter()
             .filter_map(|a| {
+                let last_price = a.get("lastPrice").and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                });
+                let last_price = match last_price {
+                    Some(p) if p > 0.0 => p,
+                    _ => {
+                        warn!(
+                            condition_id = a
+                                .get("conditionId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown"),
+                            "data_api.activity_skipped — zero or missing last_price"
+                        );
+                        return None;
+                    }
+                };
                 Some(ActivityRecord {
                     condition_id: a.get("conditionId")?.as_str()?.to_string(),
                     volume_24h: a
                         .get("volume24h")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .unwrap_or(0.0),
                     price_change_24h: a
                         .get("priceChange24h")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                        })
                         .unwrap_or(0.0),
-                    last_price: a
-                        .get("lastPrice")
-                        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-                        .unwrap_or(0.0),
+                    last_price,
                     timestamp: a
                         .get("timestamp")
                         .and_then(|v| v.as_str())

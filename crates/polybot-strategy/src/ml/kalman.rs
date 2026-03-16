@@ -97,6 +97,10 @@ impl KalmanFilter {
             + h[1] * (p[1][0] * h[0] + p[1][1] * h[1])
             + self.measurement_noise;
 
+        if s.abs() < 1e-15 {
+            return self.state[0];
+        }
+
         // K = P * H^T / S (2x1 vector)
         let k = [
             (p[0][0] * h[0] + p[0][1] * h[1]) / s,

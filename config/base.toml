@@ -35,7 +35,7 @@ inventory_warn_pct = 30.0
 inventory_force_reduce_pct = 50.0
 
 [strategies.market_maker]
-enabled = true
+enabled = false  # Disabled: negative Sharpe in backtests; enable only if tuned
 spread_bps = 50
 min_spread_bps = 20
 inventory_limit = 0.3
@@ -85,12 +85,12 @@ enabled = false
 target_categories = ["Politics", "Economics"]
 
 [strategies.negrisk_arb]
-enabled = false
+enabled = true
 min_edge_bps = 50
 max_outcomes = 20
 
 [strategies.longshot_bias]
-enabled = false
+enabled = true
 min_bias_bps = 100
 max_no_price = 0.85
 min_volume = 5000.0
@@ -121,7 +121,7 @@ mab_discount_factor = 0.999
 signal_combiner_learning_rate = 0.01
 
 [tournament]
-enabled = false
+enabled = true
 evaluation_window = 100
 promotion_threshold = 1600.0
 initial_elo = 1500.0

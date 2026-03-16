@@ -7,14 +7,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{get, post},
 };
 use prometheus::TextEncoder;
 use serde::{Deserialize, Serialize};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::bot::{Bot, BotStatus};
 
@@ -94,16 +94,62 @@ async fn metrics_handler() -> impl IntoResponse {
     }
 }
 
-/// `POST /kill` — trigger the kill switch.
-async fn kill_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
+/// `POST /kill` — trigger the kill switch (requires authentication).
+///
+/// Authentication is checked in this order:
+/// 1. If `POLYBOT_KILL_TOKEN` env var is set, the request must include an
+///    `X-Kill-Token` header with a matching value.
+/// 2. If the env var is NOT set, only requests from localhost (127.0.0.1 / ::1)
+///    are accepted.
+async fn kill_handler(
+    State(bot): State<Arc<Bot>>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    // --- auth check ---
+    match std::env::var("POLYBOT_KILL_TOKEN").ok() {
+        Some(expected_token) => {
+            let provided = headers
+                .get("X-Kill-Token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if provided != expected_token {
+                warn!(remote = %addr, "http.kill_unauthorized — bad or missing X-Kill-Token");
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(KillResponse {
+                        status: "unauthorized".to_string(),
+                        message: "Invalid or missing X-Kill-Token header.".to_string(),
+                    }),
+                );
+            }
+        }
+        None => {
+            let ip = addr.ip();
+            if !ip.is_loopback() {
+                warn!(remote = %addr, "http.kill_unauthorized — remote caller, no POLYBOT_KILL_TOKEN set");
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(KillResponse {
+                        status: "unauthorized".to_string(),
+                        message: "Kill endpoint restricted to localhost when POLYBOT_KILL_TOKEN is not set.".to_string(),
+                    }),
+                );
+            }
+        }
+    }
+
+    // --- auth passed ---
     error!("http.kill_switch_triggered");
     bot.kill().await;
 
-    let response = KillResponse {
-        status: "kill_switch_activated".to_string(),
-        message: "All orders cancelled, bot shutting down.".to_string(),
-    };
-    (StatusCode::OK, Json(response))
+    (
+        StatusCode::OK,
+        Json(KillResponse {
+            status: "kill_switch_activated".to_string(),
+            message: "All orders cancelled, bot shutting down.".to_string(),
+        }),
+    )
 }
 
 /// `GET /positions` — return current positions as JSON.
@@ -179,9 +225,12 @@ pub async fn start(bind_addr: &str, bot: Arc<Bot>) -> Result<()> {
 
     info!(bind = bind_addr, "http.server_started");
 
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| anyhow::anyhow!("HTTP server error: {}", e))?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("HTTP server error: {}", e))?;
 
     Ok(())
 }
@@ -198,6 +247,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use rust_decimal_macros::dec;
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     fn test_bot() -> Arc<Bot> {
@@ -272,32 +322,107 @@ mod tests {
         assert!(!status.kill_switch);
     }
 
+    /// All kill-auth scenarios in one test to avoid env-var race conditions
+    /// between parallel test threads.
     #[tokio::test]
     async fn test_kill_endpoint() {
-        let bot = test_bot();
-        let app = HttpServer::router(bot.clone());
+        // SAFETY: env var mutation is confined to this single test function;
+        // no other test reads POLYBOT_KILL_TOKEN.
+        unsafe { std::env::remove_var("POLYBOT_KILL_TOKEN") };
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/kill")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        // ---- Scenario 1: localhost allowed when no token env var ----
+        {
+            let bot = test_bot();
+            let app = HttpServer::router(bot.clone());
 
-        assert_eq!(response.status(), StatusCode::OK);
+            let localhost: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/kill")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(localhost));
 
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let kill: KillResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(kill.status, "kill_switch_activated");
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
 
-        // Verify kill switch was set
-        assert_eq!(bot.status(), BotStatus::Killed);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let kill: KillResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(kill.status, "kill_switch_activated");
+            assert_eq!(bot.status(), BotStatus::Killed);
+        }
+
+        // ---- Scenario 2: remote rejected when no token env var ----
+        {
+            let bot = test_bot();
+            let app = HttpServer::router(bot.clone());
+
+            let remote: SocketAddr = "203.0.113.1:12345".parse().unwrap();
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/kill")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(remote));
+
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let kill: KillResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(kill.status, "unauthorized");
+        }
+
+        // ---- Scenario 3: valid token from remote IP ----
+        unsafe { std::env::set_var("POLYBOT_KILL_TOKEN", "secret-test-token") };
+        {
+            let bot = test_bot();
+            let app = HttpServer::router(bot.clone());
+
+            let remote: SocketAddr = "203.0.113.1:12345".parse().unwrap();
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/kill")
+                .header("X-Kill-Token", "secret-test-token")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(remote));
+
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let kill: KillResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(kill.status, "kill_switch_activated");
+        }
+
+        // ---- Scenario 4: wrong token rejected even from localhost ----
+        unsafe { std::env::set_var("POLYBOT_KILL_TOKEN", "real-secret") };
+        {
+            let bot = test_bot();
+            let app = HttpServer::router(bot.clone());
+
+            let localhost: SocketAddr = "127.0.0.1:9999".parse().unwrap();
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/kill")
+                .header("X-Kill-Token", "wrong-secret")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(localhost));
+
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Clean up
+        unsafe { std::env::remove_var("POLYBOT_KILL_TOKEN") };
     }
 
     #[tokio::test]

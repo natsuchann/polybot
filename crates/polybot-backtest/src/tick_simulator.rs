@@ -4,7 +4,7 @@
 //! evaluates once), this simulator processes ticks chronologically:
 //!
 //! 1. Each tick updates the relevant market's rolling state
-//! 2. Open positions are checked for exit conditions (TP, SL, time limit)
+//! 2. Open positions are checked for exit conditions (TP, SL, time limit, resolution)
 //! 3. Entry signals are evaluated on the updated state
 //! 4. New positions are opened with a specific entry timestamp
 //!
@@ -12,14 +12,14 @@
 //! happen at specific points in time based on the state at that moment,
 //! and exits happen when conditions are met on subsequent ticks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use tracing::info;
 
 use crate::engine::SignalSide;
 use crate::fees::{FeeModel, compute_fee};
-use crate::market_replay::{LiveMarketState, TradeTick};
+use crate::market_replay::{LiveMarketState, MarketResolution, TradeTick};
 use crate::metrics::{max_drawdown, profit_factor, sharpe_ratio, sortino_ratio};
 use crate::signal_generator::LiveSignalGenerator;
 
@@ -45,6 +45,9 @@ pub struct TickSimConfig {
     pub min_ticks_for_signal: usize,
     /// How often to evaluate signals (every N ticks processed).
     pub eval_interval: usize,
+    /// Enable per-market first-evaluation trigger.
+    /// Set to false for streaming mode with many markets (avoids O(markets) extra evals).
+    pub first_eval_enabled: bool,
 }
 
 impl Default for TickSimConfig {
@@ -54,9 +57,10 @@ impl Default for TickSimConfig {
             max_hold_ms: 7 * 24 * 3600 * 1000, // 7 days
             take_profit_pct: 0.10,
             stop_loss_pct: 0.05,
-            max_positions: 20,
-            min_ticks_for_signal: 10,
-            eval_interval: 1000, // evaluate every 1000 ticks
+            max_positions: 50,
+            min_ticks_for_signal: 5,
+            eval_interval: 200,
+            first_eval_enabled: true,
         }
     }
 }
@@ -94,6 +98,7 @@ pub struct SimTrade {
     pub quantity: f64,
     pub pnl: f64,
     pub exit_reason: String,
+    pub entry_month: String,
 }
 
 /// Aggregated results for one strategy.
@@ -112,6 +117,17 @@ pub struct SimStrategyResult {
     pub exits_by_reason: HashMap<String, usize>,
 }
 
+/// Monthly performance breakdown.
+#[derive(Debug, Clone, Serialize)]
+pub struct MonthlyBreakdown {
+    pub month: String,
+    pub n_trades: usize,
+    pub pnl: f64,
+    pub win_rate: f64,
+    pub sharpe: f64,
+    pub avg_hold_hours: f64,
+}
+
 /// Full simulator output.
 #[derive(Debug, Clone, Serialize)]
 pub struct SimResult {
@@ -120,6 +136,7 @@ pub struct SimResult {
     pub total_pnl: f64,
     pub total_ticks_processed: usize,
     pub total_markets_seen: usize,
+    pub monthly: Vec<MonthlyBreakdown>,
 }
 
 // ---------------------------------------------------------------------------
@@ -180,8 +197,8 @@ fn update_state_with_tick(state: &mut LiveMarketState, tick: &TradeTick, yes_nor
             let old_vol = state.no_volume_usd;
             state.no_volume_usd += tick.usd_amount;
             if state.no_volume_usd > 0.0 {
-                state.vwap_no = (state.vwap_no * old_vol + tick.price * tick.usd_amount)
-                    / state.no_volume_usd;
+                state.vwap_no =
+                    (state.vwap_no * old_vol + tick.price * tick.usd_amount) / state.no_volume_usd;
             }
             state.no_trade_count += 1;
         }
@@ -215,216 +232,285 @@ fn new_empty_state(tick: &TradeTick) -> LiveMarketState {
 }
 
 // ---------------------------------------------------------------------------
-// Simulator
+// Helpers
 // ---------------------------------------------------------------------------
 
-/// Run an event-driven tick-by-tick simulation.
-///
-/// Ticks MUST be sorted chronologically. Each tick updates the relevant
-/// market's rolling state. At configurable intervals, strategies are
-/// evaluated against the current state. Positions are tracked with
-/// entry timestamps and checked for exit on every relevant tick.
-pub fn run_tick_simulation(
-    ticks: &[TradeTick],
-    generators: &[Box<dyn LiveSignalGenerator>],
-    resolution_map: &HashMap<String, crate::market_replay::MarketResolution>,
+/// Convert millisecond timestamp to "YYYY-MM" string.
+fn ts_to_month(ts_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ts_ms)
+        .map(|dt| dt.format("%Y-%m").to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Check if an open position should be exited.
+/// Returns `Some((reason, exit_price))` if the position should close.
+fn check_exit(
+    pos: &OpenPosition,
+    current_price: f64,
+    current_ts: i64,
     config: &TickSimConfig,
-    yes_normalized: bool,
-    question_map: &HashMap<String, String>,
-) -> SimResult {
-    let mut states: HashMap<String, LiveMarketState> = HashMap::new();
-    let mut positions: Vec<OpenPosition> = Vec::new();
-    let mut completed_trades: Vec<SimTrade> = Vec::new();
-    let mut base_params: HashMap<String, serde_json::Value> = HashMap::new();
-    base_params.insert(
-        "_capital".to_string(),
-        serde_json::Value::from(config.capital),
-    );
+    resolution_map: &HashMap<String, MarketResolution>,
+    last_tick_per_market: &HashMap<String, i64>,
+) -> Option<(&'static str, f64)> {
+    let hold_time = current_ts - pos.entry_ts;
+    let price_change = match pos.side {
+        SignalSide::Buy => current_price - pos.entry_price,
+        SignalSide::Sell => pos.entry_price - current_price,
+    };
+    let pct_change = price_change / pos.entry_price;
 
-    let mut ticks_processed = 0_usize;
-    let mut signals_evaluated = 0_usize;
-
-    for tick in ticks {
-        ticks_processed += 1;
-
-        // 1. Update market state for this tick
-        let state = states
-            .entry(tick.condition_id.clone())
-            .or_insert_with(|| {
-                let mut s = new_empty_state(tick);
-                if let Some(q) = question_map.get(&tick.condition_id) {
-                    s.question = q.clone();
-                }
-                s
-            });
-        update_state_with_tick(state, tick, yes_normalized);
-
-        // 2. Check open positions for exits
-        let current_price = tick.price;
-        let current_ts = tick.timestamp;
-        let mut closed_indices = Vec::new();
-
-        for (idx, pos) in positions.iter().enumerate() {
-            if pos.market_id != tick.condition_id {
-                continue;
-            }
-
-            let hold_time = current_ts - pos.entry_ts;
-            let price_change = match pos.side {
-                SignalSide::Buy => current_price - pos.entry_price,
-                SignalSide::Sell => pos.entry_price - current_price,
-            };
-            let pct_change = price_change / pos.entry_price;
-
-            let exit_reason = if pct_change >= config.take_profit_pct {
-                Some("take_profit")
-            } else if pct_change <= -config.stop_loss_pct {
-                Some("stop_loss")
-            } else if hold_time >= config.max_hold_ms {
-                Some("time_limit")
-            } else {
-                // Check if market resolved
-                if let Some(res) = resolution_map.get(&pos.market_id) {
-                    if res.resolved_price == 0.0 || res.resolved_price == 1.0 {
-                        // Market has a resolution — check if this tick is near resolution
-                        // (We can't know exact resolution time from the data, but if
-                        // max_hold exceeded, we'd already exit above)
-                        None
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-
-            if let Some(reason) = exit_reason {
-                let fee_model = FeeModel::Crypto;
-                let entry_fee = compute_fee(&fee_model, pos.entry_price, pos.quantity);
-                let exit_fee = compute_fee(&fee_model, current_price, pos.quantity);
-                let gross_pnl = match pos.side {
-                    SignalSide::Buy => {
-                        (current_price - pos.entry_price) * pos.quantity
-                    }
-                    SignalSide::Sell => {
-                        (pos.entry_price - current_price) * pos.quantity
-                    }
-                };
-                let net_pnl = gross_pnl - entry_fee - exit_fee;
-
-                completed_trades.push(SimTrade {
-                    market_id: pos.market_id.clone(),
-                    strategy: pos.strategy.clone(),
-                    side: format!("{:?}", pos.side),
-                    entry_price: pos.entry_price,
-                    exit_price: current_price,
-                    entry_ts: pos.entry_ts,
-                    exit_ts: current_ts,
-                    hold_time_ms: hold_time,
-                    quantity: pos.quantity,
-                    pnl: net_pnl,
-                    exit_reason: reason.to_string(),
-                });
-
-                closed_indices.push(idx);
-            }
-        }
-
-        // Remove closed positions (reverse order to preserve indices)
-        for &idx in closed_indices.iter().rev() {
-            positions.swap_remove(idx);
-        }
-
-        // 3. Evaluate entry signals at intervals
-        if ticks_processed.is_multiple_of(config.eval_interval) {
-            signals_evaluated += 1;
-
-            // Skip if too many open positions
-            if positions.len() >= config.max_positions {
-                continue;
-            }
-
-            // Markets already in a position — don't double-enter
-            let positioned_markets: std::collections::HashSet<String> =
-                positions.iter().map(|p| p.market_id.clone()).collect();
-
-            // Collect new positions to add (avoids borrow conflict)
-            let mut new_positions: Vec<OpenPosition> = Vec::new();
-
-            for generator in generators {
-                let decisions = generator.generate_signals(&states, &base_params);
-
-                for (market_id, decision) in &decisions {
-                    if positions.len() + new_positions.len() >= config.max_positions {
-                        break;
-                    }
-                    if positioned_markets.contains(market_id) {
-                        continue;
-                    }
-
-                    // Verify this market has enough data
-                    if let Some(mkt_state) = states.get(market_id) {
-                        if mkt_state.n_trades < config.min_ticks_for_signal {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
-
-                    // Must have a known resolution to compute final P&L
-                    if !resolution_map.contains_key(market_id) {
-                        continue;
-                    }
-
-                    new_positions.push(OpenPosition {
-                        market_id: market_id.clone(),
-                        side: decision.side,
-                        entry_price: decision.price,
-                        entry_ts: current_ts,
-                        quantity: decision.quantity,
-                        strategy: generator.name().to_string(),
-                    });
-                }
-            }
-            positions.extend(new_positions);
-        }
+    // 1. Take-profit / stop-loss (immediate exits at current price)
+    if pct_change >= config.take_profit_pct {
+        return Some(("take_profit", current_price));
+    }
+    if pct_change <= -config.stop_loss_pct {
+        return Some(("stop_loss", current_price));
     }
 
-    // Force-close any remaining open positions at last known price
-    for pos in &positions {
-        let exit_price = states
+    // 2. Resolution exit: market's last tick reached and it resolved (0.0 or 1.0)
+    if let Some(&last_ts) = last_tick_per_market.get(&pos.market_id)
+        && current_ts >= last_ts
+        && let Some(res) = resolution_map.get(&pos.market_id)
+        && (res.resolved_price == 0.0 || res.resolved_price == 1.0)
+    {
+        return Some(("resolution", res.resolved_price));
+    }
+
+    // 3. Time limit — also check if market resolved within hold window
+    if hold_time >= config.max_hold_ms {
+        if let Some(res) = resolution_map.get(&pos.market_id)
+            && (res.resolved_price == 0.0 || res.resolved_price == 1.0)
+            && let Some(&last_ts) = last_tick_per_market.get(&pos.market_id)
+            && last_ts <= pos.entry_ts + config.max_hold_ms
+        {
+            return Some(("resolution", res.resolved_price));
+        }
+        return Some(("time_limit", current_price));
+    }
+
+    None
+}
+
+/// Determine exit price and reason for force-closing a position at end of data.
+fn resolve_force_close(
+    pos: &OpenPosition,
+    states: &HashMap<String, LiveMarketState>,
+    resolution_map: &HashMap<String, MarketResolution>,
+) -> (f64, &'static str) {
+    // Use resolution price if market resolved
+    if let Some(res) = resolution_map.get(&pos.market_id)
+        && (res.resolved_price == 0.0 || res.resolved_price == 1.0)
+    {
+        return (res.resolved_price, "resolution");
+    }
+    // Otherwise use last known price
+    let price = states
+        .get(&pos.market_id)
+        .and_then(|s| s.last_yes_price)
+        .unwrap_or(pos.entry_price);
+    (price, "end_of_data")
+}
+
+/// Close a position and record the trade.
+fn close_position(
+    pos: &OpenPosition,
+    exit_price: f64,
+    exit_ts: i64,
+    reason: &str,
+    trades: &mut Vec<SimTrade>,
+) {
+    let hold_time = exit_ts - pos.entry_ts;
+    let fee_model = FeeModel::Crypto;
+    let entry_fee = compute_fee(&fee_model, pos.entry_price, pos.quantity);
+    let exit_fee = compute_fee(&fee_model, exit_price, pos.quantity);
+    let gross_pnl = match pos.side {
+        SignalSide::Buy => (exit_price - pos.entry_price) * pos.quantity,
+        SignalSide::Sell => (pos.entry_price - exit_price) * pos.quantity,
+    };
+    trades.push(SimTrade {
+        market_id: pos.market_id.clone(),
+        strategy: pos.strategy.clone(),
+        side: format!("{:?}", pos.side),
+        entry_price: pos.entry_price,
+        exit_price,
+        entry_ts: pos.entry_ts,
+        exit_ts,
+        hold_time_ms: hold_time,
+        quantity: pos.quantity,
+        pnl: gross_pnl - entry_fee - exit_fee,
+        exit_reason: reason.to_string(),
+        entry_month: ts_to_month(pos.entry_ts),
+    });
+}
+
+/// Evaluate generators and open new positions.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_entries(
+    generators: &[Box<dyn LiveSignalGenerator>],
+    states: &HashMap<String, LiveMarketState>,
+    base_params: &HashMap<String, serde_json::Value>,
+    positions: &mut Vec<OpenPosition>,
+    config: &TickSimConfig,
+    resolution_map: &HashMap<String, MarketResolution>,
+    current_ts: i64,
+    last_tick_per_market: &HashMap<String, i64>,
+) {
+    let positioned_markets: HashSet<String> =
+        positions.iter().map(|p| p.market_id.clone()).collect();
+    let mut new_positions: Vec<OpenPosition> = Vec::new();
+
+    for generator in generators {
+        let decisions = generator.generate_signals(states, base_params);
+        for (market_id, decision) in &decisions {
+            if positions.len() + new_positions.len() >= config.max_positions {
+                break;
+            }
+            if positioned_markets.contains(market_id) {
+                continue;
+            }
+            // Verify this market has enough data
+            if let Some(mkt_state) = states.get(market_id) {
+                if mkt_state.n_trades < config.min_ticks_for_signal {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            // Must have a known resolution to compute final P&L
+            if !resolution_map.contains_key(market_id) {
+                continue;
+            }
+            // Skip dead markets: if the market's last tick has already passed,
+            // it will never get another tick, so entering is pointless.
+            if let Some(&last_ts) = last_tick_per_market.get(market_id)
+                && current_ts >= last_ts
+            {
+                continue;
+            }
+            new_positions.push(OpenPosition {
+                market_id: market_id.clone(),
+                side: decision.side,
+                entry_price: decision.price,
+                entry_ts: current_ts,
+                quantity: decision.quantity,
+                strategy: generator.name().to_string(),
+            });
+        }
+    }
+    positions.extend(new_positions);
+}
+
+/// Sweep ALL open positions for stale exits (resolution / time limit).
+///
+/// Unlike per-tick exit checks which only fire for the current tick's market,
+/// this scans every position using the current timestamp. Called periodically
+/// at eval intervals to prevent positions from getting stuck in dead markets.
+fn sweep_stale_positions(
+    positions: &mut Vec<OpenPosition>,
+    completed_trades: &mut Vec<SimTrade>,
+    current_ts: i64,
+    config: &TickSimConfig,
+    resolution_map: &HashMap<String, MarketResolution>,
+    last_tick_per_market: &HashMap<String, i64>,
+    states: &HashMap<String, LiveMarketState>,
+) {
+    let mut closed_indices = Vec::new();
+    for (idx, pos) in positions.iter().enumerate() {
+        let last_price = states
             .get(&pos.market_id)
             .and_then(|s| s.last_yes_price)
             .unwrap_or(pos.entry_price);
-        let exit_ts = states
-            .get(&pos.market_id)
-            .map(|s| s.last_trade_ts)
-            .unwrap_or(pos.entry_ts);
-        let fee_model = FeeModel::Crypto;
-        let entry_fee = compute_fee(&fee_model, pos.entry_price, pos.quantity);
-        let exit_fee = compute_fee(&fee_model, exit_price, pos.quantity);
-        let gross_pnl = match pos.side {
-            SignalSide::Buy => (exit_price - pos.entry_price) * pos.quantity,
-            SignalSide::Sell => (pos.entry_price - exit_price) * pos.quantity,
-        };
-        completed_trades.push(SimTrade {
-            market_id: pos.market_id.clone(),
-            strategy: pos.strategy.clone(),
-            side: format!("{:?}", pos.side),
-            entry_price: pos.entry_price,
-            exit_price,
-            entry_ts: pos.entry_ts,
-            exit_ts,
-            hold_time_ms: exit_ts - pos.entry_ts,
-            quantity: pos.quantity,
-            pnl: gross_pnl - entry_fee - exit_fee,
-            exit_reason: "end_of_data".to_string(),
-        });
-    }
 
-    // Aggregate results per strategy
+        // Resolution: past the market's last tick and market resolved
+        if let Some(&last_ts) = last_tick_per_market.get(&pos.market_id)
+            && current_ts >= last_ts
+            && let Some(res) = resolution_map.get(&pos.market_id)
+            && (res.resolved_price == 0.0 || res.resolved_price == 1.0)
+        {
+            close_position(
+                pos,
+                res.resolved_price,
+                current_ts,
+                "resolution",
+                completed_trades,
+            );
+            closed_indices.push(idx);
+            continue;
+        }
+
+        // Time limit
+        let hold_time = current_ts - pos.entry_ts;
+        if hold_time >= config.max_hold_ms {
+            // Check if market resolved within hold window
+            if let Some(res) = resolution_map.get(&pos.market_id)
+                && (res.resolved_price == 0.0 || res.resolved_price == 1.0)
+                && let Some(&last_ts) = last_tick_per_market.get(&pos.market_id)
+                && last_ts <= pos.entry_ts + config.max_hold_ms
+            {
+                close_position(
+                    pos,
+                    res.resolved_price,
+                    current_ts,
+                    "resolution",
+                    completed_trades,
+                );
+            } else {
+                close_position(pos, last_price, current_ts, "time_limit", completed_trades);
+            }
+            closed_indices.push(idx);
+        }
+    }
+    for &idx in closed_indices.iter().rev() {
+        positions.swap_remove(idx);
+    }
+}
+
+/// Compute monthly breakdown from completed trades.
+fn compute_monthly(trades: &[SimTrade], capital: f64) -> Vec<MonthlyBreakdown> {
+    let mut by_month: BTreeMap<String, Vec<&SimTrade>> = BTreeMap::new();
+    for trade in trades {
+        by_month
+            .entry(trade.entry_month.clone())
+            .or_default()
+            .push(trade);
+    }
+    by_month
+        .into_iter()
+        .map(|(month, trades)| {
+            let n = trades.len();
+            let pnls: Vec<f64> = trades.iter().map(|t| t.pnl).collect();
+            let pnl: f64 = pnls.iter().sum();
+            let n_wins = pnls.iter().filter(|&&p| p > 0.0).count();
+            let win_rate = if n > 0 { n_wins as f64 / n as f64 } else { 0.0 };
+            let returns: Vec<f64> = pnls.iter().map(|p| p / capital).collect();
+            let sharpe = sharpe_ratio(&returns, 0.0, 252);
+            let avg_hold_hours = if n > 0 {
+                trades.iter().map(|t| t.hold_time_ms as f64).sum::<f64>() / n as f64 / 3_600_000.0
+            } else {
+                0.0
+            };
+            MonthlyBreakdown {
+                month,
+                n_trades: n,
+                pnl,
+                win_rate,
+                sharpe,
+                avg_hold_hours,
+            }
+        })
+        .collect()
+}
+
+/// Build aggregated SimResult from completed trades.
+fn build_sim_result(
+    completed_trades: &[SimTrade],
+    config: &TickSimConfig,
+    ticks_processed: usize,
+    signals_evaluated: usize,
+    markets_seen: usize,
+) -> SimResult {
     let mut by_strategy: HashMap<String, Vec<&SimTrade>> = HashMap::new();
-    for trade in &completed_trades {
+    for trade in completed_trades {
         by_strategy
             .entry(trade.strategy.clone())
             .or_default()
@@ -444,7 +530,6 @@ pub fn run_tick_simulation(
                 0.0
             };
 
-            // Returns for Sharpe/Sortino: use PnL / capital as return
             let returns: Vec<f64> = pnls.iter().map(|p| p / config.capital).collect();
             let sharpe = sharpe_ratio(&returns, 0.0, 252);
             let sortino = sortino_ratio(&returns, 0.0, 252);
@@ -486,6 +571,8 @@ pub fn run_tick_simulation(
     });
 
     let total_pnl = completed_trades.iter().map(|t| t.pnl).sum();
+    let monthly = compute_monthly(completed_trades, config.capital);
+
     info!(
         total_trades = completed_trades.len(),
         total_pnl = format!("{:.2}", total_pnl),
@@ -499,7 +586,357 @@ pub fn run_tick_simulation(
         total_trades: completed_trades.len(),
         total_pnl,
         total_ticks_processed: ticks_processed,
-        total_markets_seen: states.len(),
+        total_markets_seen: markets_seen,
+        monthly,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Simulator
+// ---------------------------------------------------------------------------
+
+/// Run an event-driven tick-by-tick simulation.
+///
+/// Ticks MUST be sorted chronologically. Each tick updates the relevant
+/// market's rolling state. At configurable intervals, strategies are
+/// evaluated against the current state. Positions are tracked with
+/// entry timestamps and checked for exit on every relevant tick.
+///
+/// `last_tick_per_market` maps each condition_id to its final timestamp in the
+/// dataset. Used to detect market resolution within the hold window.
+pub fn run_tick_simulation(
+    ticks: &[TradeTick],
+    generators: &[Box<dyn LiveSignalGenerator>],
+    resolution_map: &HashMap<String, MarketResolution>,
+    config: &TickSimConfig,
+    yes_normalized: bool,
+    question_map: &HashMap<String, String>,
+    last_tick_per_market: &HashMap<String, i64>,
+) -> SimResult {
+    let mut states: HashMap<String, LiveMarketState> = HashMap::new();
+    let mut positions: Vec<OpenPosition> = Vec::new();
+    let mut completed_trades: Vec<SimTrade> = Vec::new();
+    let mut first_eval_done: HashSet<String> = HashSet::new();
+    let mut base_params: HashMap<String, serde_json::Value> = HashMap::new();
+    base_params.insert(
+        "_capital".to_string(),
+        serde_json::Value::from(config.capital),
+    );
+
+    let mut ticks_processed = 0_usize;
+    let mut signals_evaluated = 0_usize;
+
+    for tick in ticks {
+        ticks_processed += 1;
+
+        // 1. Update market state for this tick
+        let state = states.entry(tick.condition_id.clone()).or_insert_with(|| {
+            let mut s = new_empty_state(tick);
+            if let Some(q) = question_map.get(&tick.condition_id) {
+                s.question = q.clone();
+            }
+            s
+        });
+        update_state_with_tick(state, tick, yes_normalized);
+
+        // 2. Check open positions for exits (resolution-aware)
+        let current_price = tick.price;
+        let current_ts = tick.timestamp;
+        let mut closed_indices = Vec::new();
+
+        for (idx, pos) in positions.iter().enumerate() {
+            if pos.market_id != tick.condition_id {
+                continue;
+            }
+            if let Some((reason, exit_price)) = check_exit(
+                pos,
+                current_price,
+                current_ts,
+                config,
+                resolution_map,
+                last_tick_per_market,
+            ) {
+                close_position(pos, exit_price, current_ts, reason, &mut completed_trades);
+                closed_indices.push(idx);
+            }
+        }
+
+        // Remove closed positions (reverse order to preserve indices)
+        for &idx in closed_indices.iter().rev() {
+            positions.swap_remove(idx);
+        }
+
+        // Per-market first-eval trigger: immediately evaluate when a market
+        // crosses min_ticks_for_signal for the first time.
+        let first_eval_trigger = config.first_eval_enabled
+            && if let Some(st) = states.get(&tick.condition_id) {
+                if st.n_trades >= config.min_ticks_for_signal
+                    && !first_eval_done.contains(&tick.condition_id)
+                {
+                    first_eval_done.insert(tick.condition_id.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+        // 3. Evaluate entry signals at intervals or on first-eval trigger
+        let should_eval =
+            ticks_processed.is_multiple_of(config.eval_interval) || first_eval_trigger;
+        if should_eval {
+            // Sweep stale positions first to free up slots
+            sweep_stale_positions(
+                &mut positions,
+                &mut completed_trades,
+                current_ts,
+                config,
+                resolution_map,
+                last_tick_per_market,
+                &states,
+            );
+
+            if positions.len() < config.max_positions {
+                signals_evaluated += 1;
+                evaluate_entries(
+                    generators,
+                    &states,
+                    &base_params,
+                    &mut positions,
+                    config,
+                    resolution_map,
+                    current_ts,
+                    last_tick_per_market,
+                );
+            }
+        }
+    }
+
+    // Force-close any remaining open positions (resolution-aware)
+    for pos in &positions {
+        let (exit_price, exit_reason) = resolve_force_close(pos, &states, resolution_map);
+        let exit_ts = states
+            .get(&pos.market_id)
+            .map(|s| s.last_trade_ts)
+            .unwrap_or(pos.entry_ts);
+        close_position(pos, exit_price, exit_ts, exit_reason, &mut completed_trades);
+    }
+
+    build_sim_result(
+        &completed_trades,
+        config,
+        ticks_processed,
+        signals_evaluated,
+        states.len(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Tick Simulator
+// ---------------------------------------------------------------------------
+
+/// Streaming tick simulator that carries state between parquet chunks.
+///
+/// Usage:
+/// 1. Create with `new()`
+/// 2. Feed sorted tick chunks via `process_chunk()`
+/// 3. Call `finish()` to force-close remaining positions and get results
+///
+/// Memory: ~15MB states + 30MB trades. Fits easily in 32GB with 750MB chunks.
+pub struct StreamingTickSimulator<'a> {
+    generators: &'a [Box<dyn LiveSignalGenerator>],
+    resolution_map: &'a HashMap<String, MarketResolution>,
+    config: &'a TickSimConfig,
+    yes_normalized: bool,
+    question_map: &'a HashMap<String, String>,
+    last_tick_per_market: &'a HashMap<String, i64>,
+    // Mutable state
+    states: HashMap<String, LiveMarketState>,
+    positions: Vec<OpenPosition>,
+    completed_trades: Vec<SimTrade>,
+    first_eval_done: HashSet<String>,
+    base_params: HashMap<String, serde_json::Value>,
+    ticks_processed: usize,
+    signals_evaluated: usize,
+}
+
+impl<'a> StreamingTickSimulator<'a> {
+    pub fn new(
+        generators: &'a [Box<dyn LiveSignalGenerator>],
+        resolution_map: &'a HashMap<String, MarketResolution>,
+        config: &'a TickSimConfig,
+        yes_normalized: bool,
+        question_map: &'a HashMap<String, String>,
+        last_tick_per_market: &'a HashMap<String, i64>,
+    ) -> Self {
+        let mut base_params = HashMap::new();
+        base_params.insert(
+            "_capital".to_string(),
+            serde_json::Value::from(config.capital),
+        );
+        Self {
+            generators,
+            resolution_map,
+            config,
+            yes_normalized,
+            question_map,
+            last_tick_per_market,
+            states: HashMap::new(),
+            positions: Vec::new(),
+            completed_trades: Vec::new(),
+            first_eval_done: HashSet::new(),
+            base_params,
+            ticks_processed: 0,
+            signals_evaluated: 0,
+        }
+    }
+
+    /// Process a chunk of ticks. Ticks within the chunk must be sorted chronologically.
+    pub fn process_chunk(&mut self, ticks: &[TradeTick]) {
+        for tick in ticks {
+            self.process_tick(tick);
+        }
+    }
+
+    /// Number of completed trades so far.
+    pub fn trade_count(&self) -> usize {
+        self.completed_trades.len()
+    }
+
+    /// Number of markets seen so far.
+    pub fn market_count(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Total ticks processed so far.
+    pub fn ticks_processed(&self) -> usize {
+        self.ticks_processed
+    }
+
+    fn process_tick(&mut self, tick: &TradeTick) {
+        self.ticks_processed += 1;
+
+        // 1. Update market state
+        let state = self
+            .states
+            .entry(tick.condition_id.clone())
+            .or_insert_with(|| {
+                let mut s = new_empty_state(tick);
+                if let Some(q) = self.question_map.get(&tick.condition_id) {
+                    s.question = q.clone();
+                }
+                s
+            });
+        update_state_with_tick(state, tick, self.yes_normalized);
+
+        // 2. Check exits
+        let current_price = tick.price;
+        let current_ts = tick.timestamp;
+        let mut closed_indices = Vec::new();
+
+        for (idx, pos) in self.positions.iter().enumerate() {
+            if pos.market_id != tick.condition_id {
+                continue;
+            }
+            if let Some((reason, exit_price)) = check_exit(
+                pos,
+                current_price,
+                current_ts,
+                self.config,
+                self.resolution_map,
+                self.last_tick_per_market,
+            ) {
+                close_position(
+                    pos,
+                    exit_price,
+                    current_ts,
+                    reason,
+                    &mut self.completed_trades,
+                );
+                closed_indices.push(idx);
+            }
+        }
+
+        for &idx in closed_indices.iter().rev() {
+            self.positions.swap_remove(idx);
+        }
+
+        // Per-market first-eval trigger
+        let first_eval_trigger = self.config.first_eval_enabled
+            && if let Some(st) = self.states.get(&tick.condition_id) {
+                if st.n_trades >= self.config.min_ticks_for_signal
+                    && !self.first_eval_done.contains(&tick.condition_id)
+                {
+                    self.first_eval_done.insert(tick.condition_id.clone());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+        // 3. Evaluate entry signals
+        let should_eval = self
+            .ticks_processed
+            .is_multiple_of(self.config.eval_interval)
+            || first_eval_trigger;
+        if should_eval {
+            // Sweep stale positions first to free up slots
+            sweep_stale_positions(
+                &mut self.positions,
+                &mut self.completed_trades,
+                current_ts,
+                self.config,
+                self.resolution_map,
+                self.last_tick_per_market,
+                &self.states,
+            );
+
+            if self.positions.len() < self.config.max_positions {
+                self.signals_evaluated += 1;
+                evaluate_entries(
+                    self.generators,
+                    &self.states,
+                    &self.base_params,
+                    &mut self.positions,
+                    self.config,
+                    self.resolution_map,
+                    current_ts,
+                    self.last_tick_per_market,
+                );
+            }
+        }
+    }
+
+    /// Finish the simulation: force-close remaining positions, compute results.
+    pub fn finish(mut self) -> SimResult {
+        for pos in &self.positions {
+            let (exit_price, exit_reason) =
+                resolve_force_close(pos, &self.states, self.resolution_map);
+            let exit_ts = self
+                .states
+                .get(&pos.market_id)
+                .map(|s| s.last_trade_ts)
+                .unwrap_or(pos.entry_ts);
+            close_position(
+                pos,
+                exit_price,
+                exit_ts,
+                exit_reason,
+                &mut self.completed_trades,
+            );
+        }
+
+        let markets_seen = self.states.len();
+        build_sim_result(
+            &self.completed_trades,
+            self.config,
+            self.ticks_processed,
+            self.signals_evaluated,
+            markets_seen,
+        )
     }
 }
 
@@ -537,8 +974,10 @@ mod tests {
             &config,
             false,
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert_eq!(result.total_trades, 0);
+        assert!(result.monthly.is_empty());
     }
 
     #[test]
@@ -590,7 +1029,7 @@ mod tests {
         let mut resolution_map = HashMap::new();
         resolution_map.insert(
             "c1".to_string(),
-            crate::market_replay::MarketResolution {
+            MarketResolution {
                 resolved_price: 1.0,
                 fee_rate_bps: 0,
                 category: "Crypto".to_string(),
@@ -598,7 +1037,10 @@ mod tests {
             },
         );
 
-        // Use a generator that will produce signals for this market
+        // Build last_tick_per_market
+        let mut last_tick_per_market = HashMap::new();
+        last_tick_per_market.insert("c1".to_string(), 5000_i64);
+
         let generators = crate::signal_generator::all_generators();
         let result = run_tick_simulation(
             &ticks,
@@ -607,9 +1049,79 @@ mod tests {
             &config,
             false,
             &HashMap::new(),
+            &last_tick_per_market,
         );
 
         // Should have processed ticks and possibly generated trades
         assert!(result.total_ticks_processed > 0);
+    }
+
+    #[test]
+    fn test_resolution_exit() {
+        // Test that a position exits at resolution price when the market's last tick is reached
+        let pos = OpenPosition {
+            market_id: "c1".to_string(),
+            side: SignalSide::Buy,
+            entry_price: 0.30,
+            entry_ts: 1000,
+            quantity: 100.0,
+            strategy: "test".to_string(),
+        };
+
+        let mut resolution_map = HashMap::new();
+        resolution_map.insert(
+            "c1".to_string(),
+            MarketResolution {
+                resolved_price: 1.0,
+                fee_rate_bps: 0,
+                category: "Crypto".to_string(),
+                question: "Test?".to_string(),
+            },
+        );
+
+        let mut last_tick = HashMap::new();
+        last_tick.insert("c1".to_string(), 5000_i64);
+
+        let config = TickSimConfig::default();
+
+        // Before last tick: no exit
+        let result = check_exit(&pos, 0.32, 3000, &config, &resolution_map, &last_tick);
+        assert!(result.is_none());
+
+        // At last tick: resolution exit
+        let result = check_exit(&pos, 0.32, 5000, &config, &resolution_map, &last_tick);
+        assert!(result.is_some());
+        let (reason, price) = result.unwrap();
+        assert_eq!(reason, "resolution");
+        assert!((price - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_ts_to_month() {
+        // 2024-01-15 in ms
+        assert_eq!(ts_to_month(1705276800000), "2024-01");
+        // 2023-06-01 in ms
+        assert_eq!(ts_to_month(1685577600000), "2023-06");
+    }
+
+    #[test]
+    fn test_streaming_simulator_empty() {
+        let generators = crate::signal_generator::all_generators();
+        let resolution_map = HashMap::new();
+        let config = TickSimConfig::default();
+        let question_map = HashMap::new();
+        let last_tick = HashMap::new();
+
+        let sim = StreamingTickSimulator::new(
+            &generators,
+            &resolution_map,
+            &config,
+            false,
+            &question_map,
+            &last_tick,
+        );
+        let result = sim.finish();
+        assert_eq!(result.total_trades, 0);
+        assert_eq!(result.total_ticks_processed, 0);
     }
 }

@@ -87,12 +87,18 @@ impl SubDollarStrategy {
     ///
     /// We compute fees for both the YES and NO legs.
     /// `Profit = 1.00 - yes_price - no_price - fee_yes - fee_no`
-    pub fn calculate_profit(yes_price: Decimal, no_price: Decimal, _fee_rate_bps: u32) -> Decimal {
-        let quarter = Decimal::new(25, 2); // 0.25
+    pub fn calculate_profit(yes_price: Decimal, no_price: Decimal, fee_rate_bps: u32) -> Decimal {
         let one = Decimal::ONE;
 
-        let fee_yes = quarter * yes_price * (one - yes_price) * (one - yes_price);
-        let fee_no = quarter * no_price * (one - no_price) * (one - no_price);
+        let (fee_yes, fee_no) = if fee_rate_bps == 0 {
+            (Decimal::ZERO, Decimal::ZERO)
+        } else {
+            let quarter = Decimal::new(25, 2); // 0.25
+            let fy = quarter * yes_price * (one - yes_price) * (one - yes_price);
+            let fn_ = quarter * no_price * (one - no_price) * (one - no_price);
+            (fy, fn_)
+        };
+
         let total_cost = yes_price + no_price + fee_yes + fee_no;
         let profit = one - total_cost;
 
@@ -218,5 +224,44 @@ mod tests {
         // total_cost = 0.40 + 0.40 + 0.036 + 0.036 = 0.872
         // profit = 1.00 - 0.872 = 0.128
         assert_eq!(profit, dec!(0.128000));
+    }
+
+    #[test]
+    fn test_fee_free_market_no_fees_deducted() {
+        // fee_rate_bps=0 (politics/economics/pop culture markets)
+        // YES+NO = 0.80, raw profit = 0.20, no fees taken
+        let profit = SubDollarStrategy::calculate_profit(dec!(0.40), dec!(0.40), 0);
+        assert_eq!(profit, dec!(0.200000));
+    }
+
+    #[test]
+    fn test_fee_free_vs_crypto_market_profit_differs() {
+        let profit_fee_free = SubDollarStrategy::calculate_profit(dec!(0.40), dec!(0.40), 0);
+        let profit_crypto = SubDollarStrategy::calculate_profit(dec!(0.40), dec!(0.40), 200);
+        // Fee-free should yield more profit than crypto
+        assert!(profit_fee_free > profit_crypto);
+    }
+
+    #[test]
+    fn test_fee_free_tight_spread_still_profitable() {
+        // YES+NO = 0.998 -- only 0.2 cent raw profit
+        // With crypto fees this is unprofitable, but fee-free it should work
+        let profit_fee_free = SubDollarStrategy::calculate_profit(dec!(0.499), dec!(0.499), 0);
+        assert_eq!(profit_fee_free, dec!(0.002000));
+        assert!(profit_fee_free > Decimal::ZERO);
+    }
+
+    #[test]
+    fn test_scan_fee_free_market_via_metadata() {
+        let strategy = SubDollarStrategy::new(200);
+        let mut market = make_market("politics-1", "Who wins election?", 0.499, 0.499);
+        // Mark as fee-free via metadata
+        market
+            .metadata
+            .insert("fee_rate_bps".to_string(), serde_json::json!(0));
+        let opps = strategy.scan(&[market]);
+        // With fee_rate_bps=0, YES+NO=0.998 yields 0.002 profit -- should be found
+        assert_eq!(opps.len(), 1);
+        assert!(opps[0].expected_profit > Decimal::ZERO);
     }
 }

@@ -4906,6 +4906,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "mimalloc",
+ "polybot-backtest",
  "polybot-core",
  "polybot-data",
  "polybot-execution",
