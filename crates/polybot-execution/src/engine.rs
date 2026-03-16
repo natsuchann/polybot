@@ -773,7 +773,13 @@ mod tests {
     async fn test_reject_negative_price() {
         let engine = paper_engine();
         let result = engine
-            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(-0.01), dec!(10))
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(-0.01),
+                dec!(10),
+            )
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("price must be"));
@@ -783,7 +789,13 @@ mod tests {
     async fn test_reject_price_above_one() {
         let engine = paper_engine();
         let result = engine
-            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(1.01), dec!(10))
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(1.01),
+                dec!(10),
+            )
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("price must be"));
@@ -793,7 +805,13 @@ mod tests {
     async fn test_reject_zero_quantity() {
         let engine = paper_engine();
         let result = engine
-            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(0.50), dec!(0))
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.50),
+                dec!(0),
+            )
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("quantity must be"));
@@ -803,7 +821,13 @@ mod tests {
     async fn test_reject_negative_quantity() {
         let engine = paper_engine();
         let result = engine
-            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(0.50), dec!(-5))
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.50),
+                dec!(-5),
+            )
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("quantity must be"));
@@ -816,14 +840,25 @@ mod tests {
             .place_order("", OrderSide::Buy, OrderType::Limit, dec!(0.50), dec!(10))
             .await;
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("market_id must not be empty"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("market_id must not be empty")
+        );
     }
 
     #[tokio::test]
     async fn test_reject_price_zero_exactly() {
         let engine = paper_engine();
         let result = engine
-            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(0.0), dec!(10))
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.0),
+                dec!(10),
+            )
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("price must be"));
@@ -833,7 +868,13 @@ mod tests {
     async fn test_allow_price_one_exactly() {
         let engine = paper_engine();
         let result = engine
-            .place_order("mkt-1", OrderSide::Buy, OrderType::Limit, dec!(1.0), dec!(10))
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(1.0),
+                dec!(10),
+            )
             .await;
         assert!(result.is_ok(), "price = 1.0 should be allowed");
         assert_eq!(result.unwrap().price, dec!(1.0));
@@ -843,7 +884,13 @@ mod tests {
     async fn test_valid_order_succeeds() {
         let engine = paper_engine();
         let result = engine
-            .place_order("0xabc", OrderSide::Buy, OrderType::Limit, dec!(0.5), dec!(10))
+            .place_order(
+                "0xabc",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.5),
+                dec!(10),
+            )
             .await;
         assert!(result.is_ok(), "valid order should succeed");
         let order = result.unwrap();
@@ -875,12 +922,26 @@ mod tests {
         // BUY: maker gives USDC, receives shares
         let (maker_amount, taker_amount) = (usdc_scaled, shares_scaled);
 
-        assert_eq!(maker_amount, 60_000_000, "BUY makerAmount should be 60 USDC (scaled)");
-        assert_eq!(taker_amount, 100_000_000, "BUY takerAmount should be 100 shares (scaled)");
+        assert_eq!(
+            maker_amount, 60_000_000,
+            "BUY makerAmount should be 60 USDC (scaled)"
+        );
+        assert_eq!(
+            taker_amount, 100_000_000,
+            "BUY takerAmount should be 100 shares (scaled)"
+        );
 
         // Verify the unscaled values
-        assert_eq!(maker_amount / 1_000_000, 60, "BUY makerAmount unscaled = price * qty = 60");
-        assert_eq!(taker_amount / 1_000_000, 100, "BUY takerAmount unscaled = qty = 100");
+        assert_eq!(
+            maker_amount / 1_000_000,
+            60,
+            "BUY makerAmount unscaled = price * qty = 60"
+        );
+        assert_eq!(
+            taker_amount / 1_000_000,
+            100,
+            "BUY takerAmount unscaled = qty = 100"
+        );
     }
 
     #[test]
@@ -897,12 +958,26 @@ mod tests {
         // SELL: maker gives shares, receives USDC
         let (maker_amount, taker_amount) = (shares_scaled, usdc_scaled);
 
-        assert_eq!(maker_amount, 100_000_000, "SELL makerAmount should be 100 shares (scaled)");
-        assert_eq!(taker_amount, 60_000_000, "SELL takerAmount should be 60 USDC (scaled)");
+        assert_eq!(
+            maker_amount, 100_000_000,
+            "SELL makerAmount should be 100 shares (scaled)"
+        );
+        assert_eq!(
+            taker_amount, 60_000_000,
+            "SELL takerAmount should be 60 USDC (scaled)"
+        );
 
         // Verify the unscaled values
-        assert_eq!(maker_amount / 1_000_000, 100, "SELL makerAmount unscaled = qty = 100");
-        assert_eq!(taker_amount / 1_000_000, 60, "SELL takerAmount unscaled = price * qty = 60");
+        assert_eq!(
+            maker_amount / 1_000_000,
+            100,
+            "SELL makerAmount unscaled = qty = 100"
+        );
+        assert_eq!(
+            taker_amount / 1_000_000,
+            60,
+            "SELL takerAmount unscaled = price * qty = 60"
+        );
     }
 
     /// Build the full SignableOrder for a BUY and verify fields match engine logic.
@@ -921,7 +996,7 @@ mod tests {
             signer: alloy::primitives::Address::ZERO,
             taker: alloy::primitives::Address::ZERO,
             token_id: alloy::primitives::U256::from(1234_u64),
-            maker_amount: alloy::primitives::U256::from(usdc_scaled),   // USDC for BUY
+            maker_amount: alloy::primitives::U256::from(usdc_scaled), // USDC for BUY
             taker_amount: alloy::primitives::U256::from(shares_scaled), // shares for BUY
             expiration: alloy::primitives::U256::ZERO,
             nonce: alloy::primitives::U256::from(0_u64),
@@ -930,8 +1005,14 @@ mod tests {
             signature_type: signing::SignatureType::Eoa,
         };
 
-        assert_eq!(signable.maker_amount, alloy::primitives::U256::from(60_000_000_u64));
-        assert_eq!(signable.taker_amount, alloy::primitives::U256::from(100_000_000_u64));
+        assert_eq!(
+            signable.maker_amount,
+            alloy::primitives::U256::from(60_000_000_u64)
+        );
+        assert_eq!(
+            signable.taker_amount,
+            alloy::primitives::U256::from(100_000_000_u64)
+        );
         assert_eq!(signable.side, signing::OrderSide::Buy);
     }
 
@@ -960,8 +1041,14 @@ mod tests {
             signature_type: signing::SignatureType::Eoa,
         };
 
-        assert_eq!(signable.maker_amount, alloy::primitives::U256::from(100_000_000_u64));
-        assert_eq!(signable.taker_amount, alloy::primitives::U256::from(60_000_000_u64));
+        assert_eq!(
+            signable.maker_amount,
+            alloy::primitives::U256::from(100_000_000_u64)
+        );
+        assert_eq!(
+            signable.taker_amount,
+            alloy::primitives::U256::from(60_000_000_u64)
+        );
         assert_eq!(signable.side, signing::OrderSide::Sell);
     }
 
@@ -1006,8 +1093,16 @@ mod tests {
         let order_obj = &payload["order"];
         let maker_val: Decimal = order_obj["makerAmount"].as_str().unwrap().parse().unwrap();
         let taker_val: Decimal = order_obj["takerAmount"].as_str().unwrap().parse().unwrap();
-        assert_eq!(maker_val, dec!(100), "SELL makerAmount = qty (shares) = 100");
-        assert_eq!(taker_val, dec!(60), "SELL takerAmount = price*qty (USDC) = 60");
+        assert_eq!(
+            maker_val,
+            dec!(100),
+            "SELL makerAmount = qty (shares) = 100"
+        );
+        assert_eq!(
+            taker_val,
+            dec!(60),
+            "SELL takerAmount = price*qty (USDC) = 60"
+        );
         assert_eq!(order_obj["side"], "SELL");
     }
 }

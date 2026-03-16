@@ -192,7 +192,12 @@ async fn status_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
 
     let (daily_pnl, weekly_pnl, halted, consecutive_losses) = {
         let cb = bot.circuit_breaker.read().await;
-        (cb.daily_pnl, cb.weekly_pnl, cb.halted, cb.consecutive_losses)
+        (
+            cb.daily_pnl,
+            cb.weekly_pnl,
+            cb.halted,
+            cb.consecutive_losses,
+        )
     };
     let total_trades = {
         let trades = bot.trades.read().await;

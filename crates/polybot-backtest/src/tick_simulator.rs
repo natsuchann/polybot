@@ -1253,11 +1253,17 @@ mod tests {
         // Two trades closed: m1 (resolution) and m2 (time_limit)
         assert_eq!(completed_trades.len(), 2);
 
-        let m1_trade = completed_trades.iter().find(|t| t.market_id == "m1").unwrap();
+        let m1_trade = completed_trades
+            .iter()
+            .find(|t| t.market_id == "m1")
+            .unwrap();
         assert_eq!(m1_trade.exit_reason, "resolution");
         assert!((m1_trade.exit_price - 1.0).abs() < 1e-10);
 
-        let m2_trade = completed_trades.iter().find(|t| t.market_id == "m2").unwrap();
+        let m2_trade = completed_trades
+            .iter()
+            .find(|t| t.market_id == "m2")
+            .unwrap();
         assert_eq!(m2_trade.exit_reason, "time_limit");
         assert!((m2_trade.exit_price - 0.55).abs() < 1e-10);
 

@@ -222,9 +222,7 @@ impl StrategyRunner {
                 ("oracle_window", 0.50),
             ];
             for (name, sharpe) in sharpe_priors {
-                stacker
-                    .weights
-                    .insert(name.to_string(), sharpe.max(0.01));
+                stacker.weights.insert(name.to_string(), sharpe.max(0.01));
             }
             // Normalize weights to sum to 1
             let total: f64 = stacker.weights.values().sum();
@@ -843,16 +841,15 @@ impl Bot {
                 // Fire alert once when halted (check if cb just transitioned)
                 let cb = self.circuit_breaker.read().await;
                 if cb.halted
-                    && let Some(ref alerter) = self.alerter {
-                        let msg = format!(
-                            "CIRCUIT BREAKER HALTED\nDaily P&L: ${:.2}\nWeekly P&L: ${:.2}\nConsecutive losses: {}",
-                            cb.daily_pnl, cb.weekly_pnl, cb.consecutive_losses
-                        );
-                        drop(cb);
-                        let _ = alerter
-                            .send(crate::alerting::AlertType::Error, &msg)
-                            .await;
-                    }
+                    && let Some(ref alerter) = self.alerter
+                {
+                    let msg = format!(
+                        "CIRCUIT BREAKER HALTED\nDaily P&L: ${:.2}\nWeekly P&L: ${:.2}\nConsecutive losses: {}",
+                        cb.daily_pnl, cb.weekly_pnl, cb.consecutive_losses
+                    );
+                    drop(cb);
+                    let _ = alerter.send(crate::alerting::AlertType::Error, &msg).await;
+                }
                 warn!("bot.circuit_breaker_halted, skipping iteration");
                 tokio::time::sleep(interval).await;
                 continue;
@@ -862,7 +859,10 @@ impl Bot {
             let gamma_markets = {
                 let gamma = GammaClient::default_url();
                 let fetch_limit = (self.config.trading.max_positions * 5).max(50); // 5x positions
-                match gamma.get_markets(true, false, fetch_limit, 0, "volume").await {
+                match gamma
+                    .get_markets(true, false, fetch_limit, 0, "volume")
+                    .await
+                {
                     Ok(gms) => {
                         // Filter out low-quality markets: require minimum volume and
                         // valid prices (not 0 or 1 extremes which indicate resolved/dead markets)
@@ -1459,9 +1459,7 @@ impl Bot {
                 "KILL SWITCH ACTIVATED\nPositions: {}\nCancelling all orders and shutting down.",
                 n_positions
             );
-            let _ = alerter
-                .send(crate::alerting::AlertType::Error, &msg)
-                .await;
+            let _ = alerter.send(crate::alerting::AlertType::Error, &msg).await;
         }
 
         // Publish cancel_all via bridge if available
