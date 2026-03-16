@@ -44,6 +44,16 @@ pub struct StatusResponse {
     pub weekly_pnl: f64,
     pub circuit_breaker_halted: bool,
     pub consecutive_losses: u32,
+    pub strategy_breakdown: Vec<StrategyBreakdown>,
+}
+
+/// Per-strategy trade breakdown for the status endpoint.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StrategyBreakdown {
+    pub strategy: String,
+    pub trades: usize,
+    pub pnl: f64,
+    pub wins: usize,
 }
 
 /// Kill switch response.
@@ -199,9 +209,33 @@ async fn status_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
             cb.consecutive_losses,
         )
     };
-    let total_trades = {
+    let (total_trades, strategy_breakdown) = {
         let trades = bot.trades.read().await;
-        trades.len()
+        let mut by_strat: std::collections::HashMap<String, (usize, f64, usize)> =
+            std::collections::HashMap::new();
+        for t in trades.iter() {
+            let entry = by_strat.entry(t.strategy.clone()).or_default();
+            entry.0 += 1;
+            entry.1 += t.pnl;
+            if t.pnl > 0.0 {
+                entry.2 += 1;
+            }
+        }
+        let mut breakdown: Vec<StrategyBreakdown> = by_strat
+            .into_iter()
+            .map(|(strategy, (trades, pnl, wins))| StrategyBreakdown {
+                strategy,
+                trades,
+                pnl,
+                wins,
+            })
+            .collect();
+        breakdown.sort_by(|a, b| {
+            b.pnl
+                .partial_cmp(&a.pnl)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        (trades.len(), breakdown)
     };
 
     let response = StatusResponse {
@@ -215,6 +249,7 @@ async fn status_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
         weekly_pnl,
         circuit_breaker_halted: halted,
         consecutive_losses,
+        strategy_breakdown,
     };
 
     (StatusCode::OK, Json(response))
@@ -355,6 +390,7 @@ mod tests {
         assert_eq!(status.total_trades, 0);
         assert!((status.daily_pnl - 0.0).abs() < 1e-10);
         assert!(!status.circuit_breaker_halted);
+        assert!(status.strategy_breakdown.is_empty());
     }
 
     /// All kill-auth scenarios in one test to avoid env-var race conditions
