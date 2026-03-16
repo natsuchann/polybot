@@ -12,7 +12,7 @@ Before going live, complete every item:
 - [ ] All tests pass (`make test-all`)
 - [ ] Paper trading ran successfully for at least a week
 - [ ] Backtest results are positive with walk-forward validation
-- [ ] Kill switch tested (`curl -X POST http://localhost:8080/kill`)
+- [ ] Kill switch tested (`curl -X POST http://localhost:8080/kill` from localhost, or with `X-Kill-Token` header if `POLYBOT_KILL_TOKEN` is set)
 - [ ] Circuit breaker tested (verify it halts trading after consecutive losses)
 - [ ] Alerting configured and tested (Discord or Telegram)
 - [ ] VPN / split routing verified (if applicable)
