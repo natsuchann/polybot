@@ -52,11 +52,22 @@ impl LiveStateAccumulator {
                 state.last_no_price = Some(no_price);
                 state.last_trade_ts = now_ms;
                 state.n_trades += 1;
+
+                // Infer buy/sell pressure from price + volume changes.
+                // If volume increased and price went up → buy pressure (and vice versa).
+                let old_yes = state.last_yes_price.unwrap_or(yes_price);
+                let vol_delta = (gm.volume - state.total_volume_usd).max(0.0);
+                if yes_price > old_yes {
+                    state.buy_volume_usd += vol_delta;
+                } else if yes_price < old_yes {
+                    state.sell_volume_usd += vol_delta;
+                } else {
+                    state.buy_volume_usd += vol_delta / 2.0;
+                    state.sell_volume_usd += vol_delta / 2.0;
+                }
                 state.total_volume_usd = gm.volume;
-                state.buy_volume_usd = gm.volume / 2.0;
-                state.sell_volume_usd = gm.volume / 2.0;
-                state.yes_volume_usd = gm.volume / 2.0;
-                state.no_volume_usd = gm.volume / 2.0;
+                state.yes_volume_usd = state.buy_volume_usd;
+                state.no_volume_usd = state.sell_volume_usd;
 
                 // Update VWAP incrementally
                 let n = state.n_trades as f64;
