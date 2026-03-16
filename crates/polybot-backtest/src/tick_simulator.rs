@@ -78,6 +78,8 @@ struct OpenPosition {
     entry_ts: i64,
     quantity: f64,
     strategy: String,
+    /// Per-signal exit specification (overrides global TP/SL if present).
+    exit_spec: Option<crate::signal_generator::ExitSpec>,
 }
 
 // ---------------------------------------------------------------------------
@@ -259,13 +261,34 @@ fn check_exit(
     };
     let pct_change = price_change / pos.entry_price;
 
-    // 1. Take-profit / stop-loss (immediate exits at current price)
-    if pct_change >= config.take_profit_pct {
+    // 1. Take-profit / stop-loss — use per-position exit_spec if set, else global config
+    let (tp_pct, sl_pct) = if let Some(ref spec) = pos.exit_spec {
+        let tp = spec
+            .take_profit
+            .map(|tp| (tp - pos.entry_price).abs() / pos.entry_price)
+            .unwrap_or(config.take_profit_pct);
+        let sl = spec
+            .stop_loss
+            .map(|sl| (pos.entry_price - sl).abs() / pos.entry_price)
+            .unwrap_or(config.stop_loss_pct);
+        (tp, sl)
+    } else {
+        (config.take_profit_pct, config.stop_loss_pct)
+    };
+
+    if pct_change >= tp_pct {
         return Some(("take_profit", current_price));
     }
-    if pct_change <= -config.stop_loss_pct {
+    if pct_change <= -sl_pct {
         return Some(("stop_loss", current_price));
     }
+
+    // Per-position max hold time override
+    let max_hold = pos
+        .exit_spec
+        .as_ref()
+        .and_then(|s| s.max_hold_ms)
+        .unwrap_or(config.max_hold_ms);
 
     // 2. Resolution exit: market's last tick reached and it resolved (0.0 or 1.0)
     if let Some(&last_ts) = last_tick_per_market.get(&pos.market_id)
@@ -277,11 +300,11 @@ fn check_exit(
     }
 
     // 3. Time limit — also check if market resolved within hold window
-    if hold_time >= config.max_hold_ms {
+    if hold_time >= max_hold {
         if let Some(res) = resolution_map.get(&pos.market_id)
             && (res.resolved_price == 0.0 || res.resolved_price == 1.0)
             && let Some(&last_ts) = last_tick_per_market.get(&pos.market_id)
-            && last_ts <= pos.entry_ts + config.max_hold_ms
+            && last_ts <= pos.entry_ts + max_hold
         {
             return Some(("resolution", res.resolved_price));
         }
@@ -394,6 +417,7 @@ fn evaluate_entries(
                 entry_ts: current_ts,
                 quantity: decision.quantity,
                 strategy: generator.name().to_string(),
+                exit_spec: decision.exit_spec.clone(),
             });
         }
     }
@@ -1066,6 +1090,7 @@ mod tests {
             entry_ts: 1000,
             quantity: 100.0,
             strategy: "test".to_string(),
+            exit_spec: None,
         };
 
         let mut resolution_map = HashMap::new();
@@ -1184,6 +1209,7 @@ mod tests {
                 entry_ts: 1000,
                 quantity: 100.0,
                 strategy: "test".into(),
+                exit_spec: None,
             },
             OpenPosition {
                 market_id: "m2".into(),
@@ -1192,6 +1218,7 @@ mod tests {
                 entry_ts: 0,
                 quantity: 100.0,
                 strategy: "test".into(),
+                exit_spec: None,
             },
             OpenPosition {
                 market_id: "m3".into(),
@@ -1200,6 +1227,7 @@ mod tests {
                 entry_ts: 4000,
                 quantity: 100.0,
                 strategy: "test".into(),
+                exit_spec: None,
             },
         ];
 
@@ -1289,6 +1317,7 @@ mod tests {
             entry_ts: 1000,
             quantity: 100.0,
             strategy: "test".into(),
+            exit_spec: None,
         };
 
         let mut resolution_map = HashMap::new();
