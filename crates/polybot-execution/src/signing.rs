@@ -20,6 +20,10 @@ use anyhow::{Context, Result};
 const POLYGON_CHAIN_ID: u64 = 137;
 
 /// Polymarket CTF Exchange contract address on Polygon mainnet.
+/// This is the Neg Risk CTF Exchange. For standard markets, the address is
+/// 0xC5d563A36AE78145C45a50134d48A1215220f80a. The CLOB API routes to the
+/// correct exchange based on market type.
+/// Verify at: https://polygonscan.com/address/0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E
 const CTF_EXCHANGE_ADDRESS: Address =
     alloy::primitives::address!("4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E");
 

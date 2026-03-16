@@ -249,7 +249,13 @@ impl ExecutionEngine {
             token_id,
             maker_amount: alloy::primitives::U256::from(maker_amount_scaled),
             taker_amount: alloy::primitives::U256::from(taker_amount_scaled),
-            expiration: alloy::primitives::U256::ZERO,
+            // Expire in 10 minutes — prevents stale orders lingering on CLOB
+            expiration: alloy::primitives::U256::from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() + 600)
+                    .unwrap_or(0),
+            ),
             nonce: alloy::primitives::U256::from(nonce_val),
             fee_rate_bps: alloy::primitives::U256::from(0_u64),
             side: match order.side {
@@ -281,7 +287,10 @@ impl ExecutionEngine {
                 },
                 "feeRateBps": "0",
                 "nonce": nonce_val.to_string(),
-                "expiration": "0",
+                "expiration": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| (d.as_secs() + 600).to_string())
+                    .unwrap_or_else(|_| "0".to_string()),
                 "signatureType": 0,
             },
             "signature": sig_hex,
@@ -294,13 +303,40 @@ impl ExecutionEngine {
         });
 
         let url = format!("{}/order", self.clob_base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .context("failed to submit order to CLOB")?;
+
+        // Retry on transient errors (5xx, timeout) with exponential backoff
+        let mut last_err = None;
+        let mut resp_opt = None;
+        for attempt in 0..3u32 {
+            match self.http.post(&url).json(&payload).send().await {
+                Ok(r) if r.status().is_server_error() => {
+                    let status = r.status();
+                    let body = r.text().await.unwrap_or_default();
+                    warn!(
+                        attempt,
+                        status = status.as_u16(),
+                        "CLOB server error, retrying"
+                    );
+                    last_err = Some(anyhow::anyhow!("CLOB {}: {}", status, body));
+                    tokio::time::sleep(std::time::Duration::from_millis(1000 * 2u64.pow(attempt)))
+                        .await;
+                }
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    warn!(attempt, error = %e, "CLOB request failed, retrying");
+                    last_err = Some(e.into());
+                    tokio::time::sleep(std::time::Duration::from_millis(1000 * 2u64.pow(attempt)))
+                        .await;
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("CLOB unreachable"))),
+        };
 
         if resp.status().is_success() {
             order.status = OrderStatus::Open;
