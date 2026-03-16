@@ -1045,6 +1045,12 @@ impl Bot {
                 }
             };
 
+            // Build market question lookup for readable trade logs
+            let market_questions: std::collections::HashMap<&str, &str> = gamma_markets
+                .iter()
+                .map(|gm| (gm.market_id.as_str(), gm.question.as_str()))
+                .collect();
+
             for signal in &signals {
                 // Risk check
                 if self.would_exceed_exposure(signal) {
@@ -1061,10 +1067,13 @@ impl Bot {
                 if self.config.trading.mode == "paper" {
                     // Paper mode: immediate fill at signal price
                     let trade = self.execute_paper_trade(&sized_signal);
+                    let question = market_questions
+                        .get(trade.market_id.as_str())
+                        .unwrap_or(&"?");
                     info!(
                         strategy = %trade.strategy,
                         side = %trade.side,
-                        market_id = %trade.market_id,
+                        market = %question,
                         price = %trade.price,
                         quantity = %trade.quantity,
                         fee = %trade.fee,
