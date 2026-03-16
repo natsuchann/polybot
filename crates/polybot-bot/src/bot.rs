@@ -199,6 +199,42 @@ impl StrategyRunner {
             smart_money: None,
         };
         runner.instantiate_strategies(&enabled_strategies);
+
+        // Seed BayesianStacker with historical Sharpe ratios from backtesting.
+        // This gives day-1 live trading an informed prior instead of uniform weights.
+        if let Some(ref mut stacker) = runner.signal_combiner {
+            let sharpe_priors: &[(&str, f64)] = &[
+                ("correlation", 17.25),
+                ("smart_money", 15.44),
+                ("kalman_edge", 9.42),
+                ("neg_risk_arb", 9.34),
+                ("volatility", 9.18),
+                ("vwap_divergence", 8.46),
+                ("hawkes_informed", 8.18),
+                ("longshot_bias", 7.67),
+                ("mean_reversion_exit", 7.67),
+                ("late_window", 1.52),
+                ("sub_dollar", 6.51),
+                ("ai_arb", 3.01),
+                ("news_sentiment", 3.60),
+                ("hmm_regime", 3.24),
+                ("online_learner", 0.50),
+                ("oracle_window", 0.50),
+            ];
+            for (name, sharpe) in sharpe_priors {
+                stacker
+                    .weights
+                    .insert(name.to_string(), sharpe.max(0.01));
+            }
+            // Normalize weights to sum to 1
+            let total: f64 = stacker.weights.values().sum();
+            if total > 0.0 {
+                for w in stacker.weights.values_mut() {
+                    *w /= total;
+                }
+            }
+        }
+
         runner
     }
 
