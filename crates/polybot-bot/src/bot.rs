@@ -812,7 +812,8 @@ impl Bot {
             // --- Fetch and filter market data ---
             let gamma_markets = {
                 let gamma = GammaClient::default_url();
-                match gamma.get_markets(true, false, 100, 0, "volume").await {
+                let fetch_limit = (self.config.trading.max_positions * 5).max(50); // 5x positions
+                match gamma.get_markets(true, false, fetch_limit, 0, "volume").await {
                     Ok(gms) => {
                         // Filter out low-quality markets: require minimum volume and
                         // valid prices (not 0 or 1 extremes which indicate resolved/dead markets)

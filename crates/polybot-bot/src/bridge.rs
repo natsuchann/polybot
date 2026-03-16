@@ -87,8 +87,49 @@ impl RedisBridge {
 
     /// Subscribe to the given channels and dispatch messages to handlers.
     ///
-    /// This is a blocking loop that runs until the connection is lost.
+    /// Automatically reconnects with exponential backoff (up to 5 attempts)
+    /// if the connection drops. Only returns when max retries are exhausted.
     pub async fn subscribe(&self, channels: &[String]) -> Result<()> {
+        let max_retries = 5u32;
+        let mut attempt = 0u32;
+
+        loop {
+            match self.subscribe_once(channels).await {
+                Ok(()) => {
+                    // Connection closed cleanly — reconnect
+                    warn!("bridge.connection_closed, reconnecting");
+                }
+                Err(e) => {
+                    warn!(error = %e, "bridge.connection_error");
+                }
+            }
+
+            attempt += 1;
+            if attempt > max_retries {
+                return Err(anyhow::anyhow!(
+                    "Redis bridge exhausted {} reconnect attempts",
+                    max_retries
+                ));
+            }
+
+            let delay = std::time::Duration::from_millis(1000 * 2u64.pow(attempt - 1));
+            info!(
+                attempt,
+                max = max_retries,
+                delay_ms = delay.as_millis() as u64,
+                "bridge.reconnecting"
+            );
+            tokio::time::sleep(delay).await;
+
+            // Reset attempts on successful reconnect
+            if self.subscribe_once(channels).await.is_ok() {
+                attempt = 0;
+            }
+        }
+    }
+
+    /// Single subscribe session — runs until disconnection.
+    async fn subscribe_once(&self, channels: &[String]) -> Result<()> {
         let mut pubsub = self
             .client
             .get_async_pubsub()
