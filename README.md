@@ -8,9 +8,9 @@
 
 ## Features
 
-- **10 trading strategies** -- market making, sub-dollar arbitrage, correlation/implication arbitrage, late window, AI arbitrage (LLM ensemble), cross-platform (Kalshi), HMM regime detection, and more
-- **ML/RL pipeline** -- half-Kelly allocation (MetaController), reinforcement learning agent, online learning, hyperparameter optimization, walk-forward validation
-- **Backtesting** -- vectorized engine with walk-forward validation and Monte Carlo simulation
+- **20 signal generators** -- sub-dollar arb, longshot bias, neg-risk arb, correlation, smart money, volatility, VWAP divergence, Kalman edge, Hawkes informed, HMM regime, and more
+- **ML-gated execution** -- BayesianStacker combines multi-strategy signals per market, Thompson Sampling MAB learns strategy win rates, Kelly criterion sizes positions dynamically
+- **Backtesting** -- streaming tick simulator (handles 410M trades without OOM), walk-forward validation, Monte Carlo, parameter optimization
 - **3-tier data pipeline** -- pre-built historical datasets, REST bulk collector, live WebSocket
 - **Production infrastructure** -- Docker Compose with Redis, ClickHouse, Prometheus, and Grafana
 - **Risk management** -- kill switch, circuit breakers, exposure limits, inventory management, position reconciliation
@@ -104,10 +104,12 @@ See the config files for the full reference of available options.
 
 Three-tier system for comprehensive market data:
 
-**Tier 1 -- Pre-built datasets** (backtesting, minutes to set up):
-- `data/poly_data/` -- warproxxx/poly_data on-chain trades (git clone + snapshot download)
-- `data/pmxt/` -- pmxt.dev hourly orderbook snapshots
-- `data/kaggle/` -- Kaggle datasets (manual download)
+**Tier 1 -- HuggingFace datasets** (backtesting, primary source):
+- `data/hf_polymarket/markets.parquet` -- 538K markets with real resolution data (85MB)
+- `data/hf_polymarket/quant.parquet` -- 418M YES-normalized trades (29GB)
+- `data/hf_polymarket/trades.parquet` -- 418M raw trades with YES/NO distinction (29GB)
+- `data/hf_polymarket/users.parquet` -- wallet-level data for smart money analysis (29GB)
+- Download: `huggingface-cli download SII-WANGZJ/Polymarket_data --local-dir data/hf_polymarket/`
 
 **Tier 2 -- Smart REST collector** (daily refresh, streaming writes):
 - `crates/polybot-data/` -- Bulk collector with streaming batch Parquet writes
@@ -129,9 +131,9 @@ crates/                  # Rust workspace (all active code)
   polybot-ws/            # WebSocket clients (Polymarket + Binance) with reconnection
   polybot-execution/     # Order engine (paper+live), EIP-712 signing, fees
   polybot-data/          # API clients, feature eng, collectors, loader, storage
-  polybot-strategy/      # 10 strategies, ML pipeline, risk, optimization, market selection
-  polybot-backtest/      # Vectorized backtesting, metrics, Monte Carlo, walk-forward
-  polybot-bot/           # Main orchestrator binary, alerting, HTTP server, tournament
+  polybot-strategy/      # 12 strategies, ML pipeline (BayesianStacker, MAB, Kalman, HMM, Hawkes), risk, optimization
+  polybot-backtest/      # Streaming tick simulator, 20 signal generators, metrics, Monte Carlo, walk-forward
+  polybot-bot/           # ML-gated orchestrator, signal adapter, alerting, HTTP server, tournament
   polybot-mcp/           # Custom trading MCP server
 infra/                   # Docker Compose + Grafana dashboards + Dockerfiles
 config/                  # TOML configuration (base/paper/production)
@@ -160,11 +162,37 @@ cargo test --workspace && cargo clippy --workspace
 
 ## Safety
 
-- **Kill switch** -- `POST /kill` or Ctrl+C cancels all orders, logs positions, triggers SHUTDOWN
-- **Circuit breaker** -- consecutive losses or daily loss limit triggers HALT and auto-cancels all orders
-- **Position reconciliation** -- periodic comparison of local state vs API state (live mode)
-- **Exposure limits** -- per-strategy and total portfolio caps
-- **Inventory management** -- automatic position sizing and rebalancing
+- **Kill switch** -- `POST /kill` (requires `POLYBOT_KILL_TOKEN` or localhost) cancels all orders and triggers SHUTDOWN
+- **Circuit breaker** -- consecutive losses, daily loss limit, or weekly loss limit triggers HALT with Discord/Telegram alert
+- **ML gating** -- conflicting signals dropped, BayesianStacker probability must exceed 0.52 threshold
+- **Kelly sizing** -- positions sized dynamically from rolling trade P&L (1-15% of capital)
+- **Order validation** -- price must be (0, 1], quantity > 0, market_id non-empty
+- **Market quality filter** -- rejects low-volume, extreme-price, and low-liquidity markets
+- **Stale position cleanup** -- zero-quantity positions automatically removed each loop iteration
+
+## HTTP API
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/health` | GET | Uptime, mode, position count |
+| `/status` | GET | Daily/weekly P&L, circuit breaker state, trade count |
+| `/positions` | GET | Current open positions |
+| `/trades` | GET | Last 100 trades |
+| `/metrics` | GET | Prometheus metrics |
+| `/kill` | POST | Emergency shutdown (requires auth) |
+
+## Backtesting
+
+```bash
+# Streaming tick simulator (full 410M dataset, memory-safe)
+cargo run --release --bin run-backtest -- --tick-sim-streaming
+
+# In-memory tick simulator (up to 50M ticks)
+cargo run --release --bin run-backtest -- --tick-sim --max-ticks 50000000
+
+# Batch backtest with optimization + walk-forward + Monte Carlo
+cargo run --release --bin run-backtest -- --strategy all --optimize --walk-forward --monte-carlo 1000
+```
 
 ## License
 
