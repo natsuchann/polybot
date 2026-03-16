@@ -855,6 +855,13 @@ impl Bot {
                 let mut raw_signals: Vec<StrategySignal> = Vec::with_capacity(200);
                 for generator in &generators {
                     let decisions = generator.generate_signals(live_states, &base_params);
+                    if !decisions.is_empty() {
+                        debug!(
+                            strategy = generator.name(),
+                            n_signals = decisions.len(),
+                            "bot.generator_produced_signals"
+                        );
+                    }
                     for (market_id, decision) in &decisions {
                         let direction = match decision.side {
                             polybot_backtest::engine::SignalSide::Buy => "long",
