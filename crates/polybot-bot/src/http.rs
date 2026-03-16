@@ -31,7 +31,7 @@ pub struct HealthResponse {
     pub active_positions: usize,
 }
 
-/// Bot status response.
+/// Bot status response with operational metrics.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusResponse {
     pub status: String,
@@ -39,6 +39,11 @@ pub struct StatusResponse {
     pub uptime_secs: u64,
     pub active_positions: usize,
     pub kill_switch: bool,
+    pub total_trades: usize,
+    pub daily_pnl: f64,
+    pub weekly_pnl: f64,
+    pub circuit_breaker_halted: bool,
+    pub consecutive_losses: u32,
 }
 
 /// Kill switch response.
@@ -176,7 +181,7 @@ async fn positions_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
     (StatusCode::OK, Json(positions))
 }
 
-/// `GET /status` — return bot status (running, halted, killed).
+/// `GET /status` — return bot status with operational metrics.
 async fn status_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
     let bot_status = bot.status();
     let status_str = match bot_status {
@@ -185,15 +190,36 @@ async fn status_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
         BotStatus::Killed => "killed",
     };
 
+    let (daily_pnl, weekly_pnl, halted, consecutive_losses) = {
+        let cb = bot.circuit_breaker.read().await;
+        (cb.daily_pnl, cb.weekly_pnl, cb.halted, cb.consecutive_losses)
+    };
+    let total_trades = {
+        let trades = bot.trades.read().await;
+        trades.len()
+    };
+
     let response = StatusResponse {
         status: status_str.to_string(),
         mode: bot.config.trading.mode.clone(),
         uptime_secs: bot.uptime_secs(),
         active_positions: bot.positions.len(),
         kill_switch: bot_status == BotStatus::Killed,
+        total_trades,
+        daily_pnl,
+        weekly_pnl,
+        circuit_breaker_halted: halted,
+        consecutive_losses,
     };
 
     (StatusCode::OK, Json(response))
+}
+
+/// `GET /trades` — return recent trades (last 100).
+async fn trades_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
+    let trades = bot.trades.read().await;
+    let recent: Vec<_> = trades.iter().rev().take(100).cloned().collect();
+    (StatusCode::OK, Json(recent))
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +237,7 @@ impl HttpServer {
             .route("/metrics", get(metrics_handler))
             .route("/kill", post(kill_handler))
             .route("/positions", get(positions_handler))
+            .route("/trades", get(trades_handler))
             .route("/status", get(status_handler))
             .with_state(bot)
     }
@@ -320,6 +347,9 @@ mod tests {
         let status: StatusResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(status.status, "running");
         assert!(!status.kill_switch);
+        assert_eq!(status.total_trades, 0);
+        assert!((status.daily_pnl - 0.0).abs() < 1e-10);
+        assert!(!status.circuit_breaker_halted);
     }
 
     /// All kill-auth scenarios in one test to avoid env-var race conditions
