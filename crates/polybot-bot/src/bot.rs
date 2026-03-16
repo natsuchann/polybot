@@ -985,7 +985,7 @@ impl Bot {
 
                     if let Some(combined) = combined_opt {
                         // Gate: combined probability must exceed threshold
-                        if combined.probability < 0.52 {
+                        if combined.probability < self.config.ml.ml_gate_threshold {
                             debug!(
                                 market_id = %market_id,
                                 probability = format!("{:.4}", combined.probability),

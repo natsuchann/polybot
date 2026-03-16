@@ -458,6 +458,9 @@ pub struct MlConfig {
     pub mab_discount_factor: f64,
     #[serde(default = "default_signal_combiner_lr")]
     pub signal_combiner_learning_rate: f64,
+    /// Minimum combined probability for ML-gated signal execution (0.0-1.0).
+    #[serde(default = "default_ml_gate_threshold")]
+    pub ml_gate_threshold: f64,
 }
 
 fn default_kalman_process_noise() -> f64 {
@@ -484,6 +487,9 @@ fn default_adwin_delta() -> f64 {
 fn default_mab_discount_factor() -> f64 {
     0.999
 }
+fn default_ml_gate_threshold() -> f64 {
+    0.52
+}
 fn default_signal_combiner_lr() -> f64 {
     0.01
 }
@@ -500,6 +506,7 @@ impl Default for MlConfig {
             adwin_delta: default_adwin_delta(),
             mab_discount_factor: default_mab_discount_factor(),
             signal_combiner_learning_rate: default_signal_combiner_lr(),
+            ml_gate_threshold: default_ml_gate_threshold(),
         }
     }
 }
