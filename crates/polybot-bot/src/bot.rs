@@ -575,6 +575,8 @@ pub struct Bot {
     pub drift_monitor: Option<RwLock<AdwinDetector>>,
     /// Optional Redis bridge (None if Redis is unavailable).
     pub bridge: Option<RwLock<RedisBridge>>,
+    /// Execution engine for live order placement (None in paper mode).
+    pub execution_engine: Option<RwLock<polybot_execution::engine::ExecutionEngine>>,
 }
 
 impl Bot {
@@ -618,6 +620,24 @@ impl Bot {
             }
         };
 
+        // Initialize execution engine for live mode
+        let execution_engine = if config.trading.mode == "live" {
+            let engine_config = polybot_core::Config {
+                trading_mode: "live".to_string(),
+                ..Default::default()
+            };
+            let mut engine = polybot_execution::engine::ExecutionEngine::new(engine_config);
+            if let Ok(key) = std::env::var("POLYMARKET_PRIVATE_KEY") {
+                engine = engine.with_private_key(key);
+                info!("bot.execution_engine_initialized (live, key loaded)");
+            } else {
+                warn!("bot.execution_engine_no_private_key — live orders will fail");
+            }
+            Some(RwLock::new(engine))
+        } else {
+            None
+        };
+
         Self {
             config,
             positions: DashMap::new(),
@@ -631,6 +651,7 @@ impl Bot {
             tournament: None,
             drift_monitor: None,
             bridge,
+            execution_engine,
         }
     }
 
@@ -1086,34 +1107,86 @@ impl Bot {
                     // Record result (feeds circuit breaker, tournament, ADWIN, MAB)
                     self.record_trade_result(trade).await;
                 } else {
-                    // Live mode: publish order to Redis bridge
-                    if let Some(ref bridge_lock) = self.bridge {
-                        let bridge = bridge_lock.read().await;
-                        let order = crate::bridge::OrderPayload {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            market_id: sized_signal.market_id.clone(),
-                            side: if sized_signal.direction == "long" {
-                                "buy".to_string()
-                            } else {
-                                "sell".to_string()
-                            },
-                            price: sized_signal.price.to_string(),
-                            quantity: sized_signal.quantity.to_string(),
-                            order_type: "limit".to_string(),
-                            strategy: sized_signal.strategy_name.clone(),
-                            timestamp: Utc::now().to_rfc3339(),
-                        };
-                        if let Err(e) = bridge.publish_order(&order).await {
-                            error!(error = %e, "bot.live_order_publish_error");
-                        } else {
-                            info!(
-                                order_id = %order.id,
-                                strategy = %signal.strategy_name,
-                                "bot.live_order_published"
-                            );
+                    // Live mode: place order via ExecutionEngine (direct CLOB)
+                    let order_side = if sized_signal.direction == "long" {
+                        polybot_core::types::OrderSide::Buy
+                    } else {
+                        polybot_core::types::OrderSide::Sell
+                    };
+                    let price = Decimal::try_from(sized_signal.price).unwrap_or(Decimal::ZERO);
+                    let quantity = Decimal::try_from(sized_signal.quantity).unwrap_or(Decimal::ONE);
+                    let question = market_questions
+                        .get(sized_signal.market_id.as_str())
+                        .unwrap_or(&"?");
+
+                    if let Some(ref engine_lock) = self.execution_engine {
+                        let engine = engine_lock.read().await;
+                        match engine
+                            .place_order(
+                                &sized_signal.market_id,
+                                order_side,
+                                polybot_core::types::OrderType::Limit,
+                                price,
+                                quantity,
+                            )
+                            .await
+                        {
+                            Ok(order) => {
+                                info!(
+                                    strategy = %sized_signal.strategy_name,
+                                    side = %format!("{:?}", order.side),
+                                    market = %question,
+                                    price = %order.price,
+                                    quantity = %order.quantity,
+                                    "bot.live_order_placed"
+                                );
+                                // Track as BotTrade
+                                let trade = BotTrade {
+                                    market_id: sized_signal.market_id.clone(),
+                                    strategy: sized_signal.strategy_name.clone(),
+                                    side: format!("{:?}", order.side).to_string(),
+                                    price: order.price,
+                                    quantity: order.quantity,
+                                    fee: Decimal::ZERO, // Actual fee from CLOB fill
+                                    pnl: 0.0,
+                                    timestamp: Utc::now(),
+                                };
+                                self.update_position(&trade);
+                                self.record_trade_result(trade).await;
+                            }
+                            Err(e) => {
+                                error!(
+                                    error = %e,
+                                    strategy = %sized_signal.strategy_name,
+                                    market = %question,
+                                    "bot.live_order_failed"
+                                );
+                            }
                         }
                     } else {
-                        warn!("bot.live_mode_no_bridge -- cannot publish order");
+                        // Fallback: publish to Redis for external execution service
+                        if let Some(ref bridge_lock) = self.bridge {
+                            let bridge = bridge_lock.read().await;
+                            let order = crate::bridge::OrderPayload {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                market_id: sized_signal.market_id.clone(),
+                                side: if sized_signal.direction == "long" {
+                                    "buy".to_string()
+                                } else {
+                                    "sell".to_string()
+                                },
+                                price: sized_signal.price.to_string(),
+                                quantity: sized_signal.quantity.to_string(),
+                                order_type: "limit".to_string(),
+                                strategy: sized_signal.strategy_name.clone(),
+                                timestamp: Utc::now().to_rfc3339(),
+                            };
+                            if let Err(e) = bridge.publish_order(&order).await {
+                                error!(error = %e, "bot.live_order_publish_error");
+                            }
+                        } else {
+                            warn!("bot.live_mode_no_engine_no_bridge — order dropped");
+                        }
                     }
                 }
             }
