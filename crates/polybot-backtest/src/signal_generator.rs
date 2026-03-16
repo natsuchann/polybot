@@ -3772,4 +3772,52 @@ mod tests {
         let _signals = generator.generate_signals(&states, &params);
         // The test verifies no panic and that the generator processes correctly
     }
+
+    #[test]
+    fn test_all_20_generators_no_panic() {
+        // Verify all generators can run on realistic data without panicking.
+        // This catches NaN, division-by-zero, and type mismatches.
+        let generators = all_generators();
+        assert_eq!(generators.len(), 20, "expected 20 generators");
+
+        let mut states = HashMap::new();
+        // Create 5 markets in same category (needed for correlation/neg_risk)
+        for i in 0..5 {
+            let cid = format!("mkt-{}", i);
+            let price = 0.3 + i as f64 * 0.1; // 0.3, 0.4, 0.5, 0.6, 0.7
+            states.insert(
+                cid.clone(),
+                make_state(&cid, Some(price), Some(1.0 - price), 5000.0, 5000.0),
+            );
+        }
+
+        let mut params = HashMap::new();
+        params.insert("_capital".to_string(), serde_json::json!(10000.0));
+
+        let mut total_signals = 0;
+        for generator in &generators {
+            let signals = generator.generate_signals(&states, &params);
+            total_signals += signals.len();
+            for (market_id, decision) in &signals {
+                assert!(
+                    !market_id.is_empty(),
+                    "{}: empty market_id",
+                    generator.name()
+                );
+                assert!(
+                    decision.price > 0.0 && decision.price < 1.0,
+                    "{}: invalid price {}",
+                    generator.name(),
+                    decision.price
+                );
+                assert!(
+                    decision.quantity > 0.0,
+                    "{}: zero quantity",
+                    generator.name()
+                );
+            }
+        }
+        // At least some generators should produce signals on this data
+        assert!(total_signals > 0, "no generators produced signals");
+    }
 }
