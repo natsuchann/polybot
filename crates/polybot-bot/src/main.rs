@@ -54,6 +54,7 @@ async fn main() -> Result<()> {
     }
 
     info!(
+        version = env!("CARGO_PKG_VERSION"),
         mode = %config.trading.mode,
         strategies = ?config.trading.enabled_strategies,
         max_exposure_usd = config.trading.max_exposure_usd,
