@@ -1,18 +1,26 @@
 # Polybot — Autonomous Polymarket Trading Bot
 
 ## Overview
-Monorepo implementing 20 strategies across all Polymarket market types (crypto, politics, economics, pop culture) with ML-gated signal pipeline, backtesting, self-improvement, and production monitoring. Fully written in Rust.
+Focused FLB (Favorite-Longshot Bias) trading bot for Polymarket. 4 validated strategies with ML-gated signal pipeline, backtesting, and production monitoring. Fully written in Rust.
 
 ## IMPORTANT: Rust-Only Policy
 **ALL code in this project MUST be written in Rust. No Python, no other languages.**
 Never write Python code. Never suggest Python solutions. Always use Rust.
 
+## Strategy Focus
+**Only 4 strategies are approved. Do NOT add or re-enable others.**
+1. **longshot_bias** — Primary. Sharpe 12.14 (tick sim), 7.67 (optimizer). Exploits favorite-longshot bias.
+2. **correlation** — Sharpe 17.25. Cross-market correlation arbitrage.
+3. **negrisk_arb** — Sharpe 9.34. Multi-outcome negative risk arbitrage.
+4. **sub_dollar** — Sharpe 6.51. YES+NO sub-$1 pure math arbitrage.
+
+All optimization and ML work should focus exclusively on these 4 strategies.
+
 ## Tech Stack
-- **Rust** (everything): All strategies, backtesting, ML, data pipeline, bot orchestrator, execution, WebSocket clients, market selection, optimization
+- **Rust** (everything): Strategies, backtesting, ML, data pipeline, bot orchestrator, execution, WebSocket clients
 - **Infra**: Docker Compose (Redis, ClickHouse, Prometheus, Grafana)
-- **LLM inference**: ONNX Runtime via `ort` crate, HTTP calls to Groq/Ollama/Cerebras via `reqwest`
-- **MCP**: caiovicento polymarket-mcp-server (45 tools) + custom polybot-mcp (execution)
-- **No GPU** — CPU-only ONNX, Ollama on CPU
+- **Frontend**: SvelteKit 5 + Lightweight Charts (Apple-style light theme)
+- **No GPU** — CPU-only
 
 ## Structure
 ```
@@ -21,14 +29,13 @@ crates/                  # Rust workspace (all active code)
   polybot-ws/            # WebSocket clients (Polymarket + Binance) with reconnection
   polybot-execution/     # Order engine (paper+live), EIP-712 signing, fees
   polybot-data/          # API clients, feature eng, collectors, loader, storage
-  polybot-strategy/      # 12 strategies, ML pipeline (BayesianStacker, MAB, Kalman, HMM, Hawkes), risk, optimization, market selection
-  polybot-backtest/      # Tick simulator (streaming + in-memory), 20 signal generators, metrics, Monte Carlo, walk-forward
+  polybot-strategy/      # 4 strategies, ML pipeline (BayesianStacker, MAB, ADWIN), risk, optimization
+  polybot-backtest/      # Tick simulator (streaming + in-memory), 4 signal generators, metrics, Monte Carlo, walk-forward
   polybot-bot/           # ML-gated orchestrator (signal_adapter, BayesianStacker gating, MAB), alerting, HTTP server, tournament
   polybot-mcp/           # Custom trading MCP server
+frontend/                # SvelteKit 5 dashboard (served by bot HTTP server)
 infra/                   # Docker Compose + Grafana dashboards + Dockerfiles
-config/                  # TOML configuration (base/paper/production)
-tests/                   # Rust integration tests (via cargo test)
-scripts/                 # Data collection, backtesting, backup utilities
+config/                  # TOML configuration (base/flb/production)
 ```
 
 ## Conventions
@@ -37,132 +44,92 @@ scripts/                 # Data collection, backtesting, backup utilities
 - Run `cargo test --workspace` before committing
 - Rust: clippy for linting, tracing for logging
 - Use `rust_decimal::Decimal` for prices (never f64)
-- Fee formula (crypto): `fee = quantity * 0.25 * (p * (1 - p))^2` — max 1.56% at p=0.50
+- Fee formula (crypto): `fee = qty * p * 0.25 * (p * (1 - p))^2` — max 1.56% effective rate at p=0.50
 - Collect ALL market data — never subset or filter unless specifically asked
-- Keep all documentation (CLAUDE.md, README.md, CONTRIBUTING.md, docs/) updated when making structural changes
 
 ## Build Commands
 ```bash
-# Build
-cargo build
-cargo build --release
-
-# Test
-cargo test --workspace
-
-# Lint and format
-cargo clippy --workspace
-cargo fmt --all -- --check
-
-# Infrastructure
-cd infra && docker compose up -d
-docker compose -f infra/docker-compose.yml ps
-
-# Full check
+cargo build --release2
 cargo test --workspace && cargo clippy --workspace
+cd frontend && npm run build
 ```
 
-## Data Pipeline
-Three-tier system for comprehensive market data:
+## ML Pipeline (Signal → Execution)
+1. **4 LiveSignalGenerators** run on every market each loop iteration
+2. **Signals grouped by market** — conflicting directions (long + short) are dropped
+3. **BayesianStacker** combines multi-strategy signals per market; gated at ML threshold
+4. **Thompson Sampling MAB** selects best strategy, boosts its signals 1.3x
+5. **ADWIN drift detection** monitors P&L; tightens ML gate +0.05 during drift
+6. **Regime-aware Kelly sizing** — WR≥50%: 15%, WR≥40%: 8%, else 5% max
+7. **Real P&L flows** through circuit breaker, tournament, MAB, BayesianStacker
+8. **Tournament system** evaluates strategies via Elo ratings
 
-**PRIMARY — HuggingFace SII-WANGZJ/Polymarket_data** (backtesting, real resolutions):
-- `data/hf_polymarket/markets.parquet` — 85MB, 538K markets with REAL resolution data
-- `data/hf_polymarket/quant.parquet` — 29GB, 418M YES-normalized trades
-- `data/hf_polymarket/trades.parquet` — 29GB, 418M raw trades (YES/NO distinct)
-- `data/hf_polymarket/users.parquet` — 29GB, wallet-level data for smart money analysis
-- All backtesting uses HF data by default. No synthetic/hash-based resolutions.
-
-**LEGACY — warproxxx/poly_data** (backward compatibility only):
-- `data/poly_data/` — warproxxx/poly_data on-chain trades
-- `data/backtest/trades.parquet` — processed legacy trades
-- Use `--legacy-trades` flag to use this data
-
-**Tier 2 — Smart REST collector** (daily refresh, streaming writes):
-- `crates/polybot-data/` — Bulk collector with streaming batch Parquet writes
-- Bulk `/prices` endpoint for current prices (~N/100 requests instead of N)
-- Collects ALL active tokens — no volume filtering
-
-**Tier 3 — Real-time WebSocket** (live trading):
-- `crates/polybot-ws/` — Rust WS clients for live orderbook/trades (Polymarket + Binance)
-
-**Unified data loader** (`crates/polybot-data/`):
-- Auto source selection: local parquet -> poly_data -> pmxt -> kaggle
-- Market, trade, orderbook, price, and resolution loading
+## Safety Features
+- Kill switch: `POST /api/kill` (with X-Kill-Token auth) or Ctrl+C
+- Circuit breaker: consecutive losses (5), daily loss limit (10%), weekly loss limit (25%) → HALT
+- ADWIN drift detection → tightens ML gate automatically
+- Stale position cleanup each loop, trades capped at 10K entries
+- Exposure limits: total portfolio caps, order validation (price [0,1], qty > 0)
 
 ## Environment Variables
 See `.env` for all variables (never commit this file).
-Required: POLYMARKET_PRIVATE_KEY, GROQ_API_KEY (free)
-Optional: CEREBRAS_API_KEY, FRED_API_KEY, DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKEN
+Required: POLYMARKET_PRIVATE_KEY (live only)
+Optional: GROQ_API_KEY, DISCORD_WEBHOOK_URL, TELEGRAM_BOT_TOKEN
 
 ## Key Files
-- `config/base.toml` — default configuration
-- `config/paper.toml` — paper trading overrides
+- `config/flb.toml` — FLB paper trading (primary config)
 - `config/production.toml` — live trading overrides
-- `crates/polybot-bot/` — main orchestrator (signals -> risk -> execution -> P&L)
-- `crates/polybot-strategy/` — 12 strategies, ML pipeline (BayesianStacker, Thompson MAB, Kalman, HMM, Hawkes, ADWIN), risk, optimization, market selection
-- `crates/polybot-backtest/src/signal_generator.rs` — 20 LiveSignalGenerator implementations (shared between backtest and live)
-- `crates/polybot-bot/src/signal_adapter.rs` — LiveStateAccumulator: rolling price/timestamp history bridging GammaMarket REST → LiveMarketState
-- `crates/polybot-backtest/` — vectorized backtesting, Monte Carlo, walk-forward
-- `crates/polybot-data/` — API clients, feature eng, collectors, loader, storage
+- `config/base.toml` — default configuration
+- `crates/polybot-bot/src/bot.rs` — main orchestrator (signals → ML gate → Kelly → execution → P&L)
+- `crates/polybot-bot/src/signal_adapter.rs` — LiveStateAccumulator (REST → rolling state)
+- `crates/polybot-backtest/src/signal_generator.rs` — 4 LiveSignalGenerator implementations
+- `crates/polybot-strategy/src/strategy/` — 4 strategy implementations
 - `crates/polybot-execution/src/engine.rs` — order execution (paper + live)
-- `crates/polybot-execution/src/signing.rs` — EIP-712 signing for Polymarket CLOB
-- `crates/polybot-mcp/src/server.rs` — MCP tool endpoints
-- `crates/polybot-ws/` — WebSocket clients (Polymarket + Binance)
+- `frontend/src/` — SvelteKit 5 dashboard
 
-## VPN / Split Routing
-- NordVPN always ON for Polymarket access (UK geoblocked)
-- Groq/Cerebras APIs block VPN IPs — need split routing
+## Autonomous Mode
+When running autonomously, follow this loop:
 
-**NordVPN Split Tunneling Setup (recommended):**
-1. Open NordVPN → Settings → Networking → Split Tunneling → Enable
-2. Add `api.groq.com` and `api.cerebras.ai` to **bypass VPN** list
-3. All other traffic (including Polymarket) goes through VPN
-4. Result: Groq/Cerebras work at full speed, Polymarket stays behind VPN
+### Workflow
+1. Run `cargo test --workspace` — fix any failures
+2. Run `cargo clippy --workspace` — fix any warnings
+3. Identify one improvement area (strategy logic, ML pipeline, execution engine, config, tests)
+4. Implement the improvement with minimal changes
+5. Run tests + clippy again to verify
+6. If all green, commit with descriptive message
+7. Repeat from step 1
 
-**Code-Level Proxy (fallback when split tunneling unavailable):**
-- `llm_ensemble.rs` has `ProxyConfig` per-provider: `Direct` (bypass VPN), `Proxy(url)`, `SystemDefault`
-- Groq and Cerebras default to `ProxyConfig::Direct` (no_proxy)
-- Ollama defaults to `ProxyConfig::SystemDefault` (localhost, no VPN needed)
-- See `.env` for `POLYMARKET_PROXY` and `LLM_BYPASS_VPN` config
+### Boundaries
+- NEVER push to remote — only commit locally
+- NEVER delete data files, parquet files, or backtest results
+- NEVER modify .env or production secrets
+- NEVER add new strategies beyond the 4 approved (longshot_bias, sub_dollar, negrisk_arb, correlation)
+- NEVER add Python or non-Rust code
+- Always run tests before and after changes
+- Keep commits small and focused (one improvement per commit)
 
-## ML Pipeline (Signal → Execution)
-1. **20 LiveSignalGenerators** run on every market each loop iteration
-2. **Signals grouped by market** — conflicting directions (long + short) are dropped
-3. **BayesianStacker** combines multi-strategy signals per market; gated at probability > 0.52
-4. **Position sizing** scaled by combined confidence (higher confidence → larger position)
-5. **Thompson Sampling MAB** tracks per-strategy win rates; updates after each trade
-6. **ADWIN drift detection** monitors P&L distribution shifts; alerts on concept drift
-7. **Tournament system** (shadow paper-trading) evaluates strategy performance via Elo ratings
+### Change Logging
+- After each commit, save a memory summarizing what was changed, why, and the test results
+- Use memory type `project` with a descriptive name (e.g., `autonomous_session_YYYY-MM-DD.md`)
+- Each memory entry should include: what was changed, why, files modified, test/clippy pass status, and commit hash
+- At the end of a session, update the memory with a summary of all changes made during that session
+- If a change is reverted or a different approach is taken, document why
 
-## Backtesting
+### Optimization Priorities (in order)
+1. Fix bugs that would affect live trading
+2. Improve strategy parameters for the degraded regime (post-Nov 2025)
+3. Harden the execution engine (fee accuracy, fill tracking, position reconciliation)
+4. Improve ML pipeline (BayesianStacker learning, MAB convergence, ADWIN calibration)
+5. Add missing tests for edge cases
+6. Remove dead code and obsolete references
+7. Improve frontend accuracy and UX
+
+## Deployment
 ```bash
-# In-memory tick simulator (≤50M ticks)
-cargo run --release --bin run-backtest -- --tick-sim --max-ticks 50000000
+# Paper trading (recommended first)
+cargo run --release --bin polybot -- -c config/flb.toml
+# Dashboard at http://localhost:8080
 
-# Streaming tick simulator (full 410M dataset, ~6-8 hours)
-cargo run --release --bin run-backtest -- --tick-sim-streaming
-
-# Batch backtest with optimization + walk-forward + Monte Carlo
-cargo run --release --bin run-backtest -- --strategy all --optimize --walk-forward --monte-carlo 1000
+# Live trading
+cargo run --release --bin polybot -- -c config/production.toml
 ```
-
-## Safety Features
-- Kill switch: `POST /kill` or Ctrl+C -> cancels all orders, logs positions, SHUTDOWN
-- Circuit breaker: consecutive losses, daily loss limit, weekly loss limit -> HALT
-- Stale position cleanup: zero-quantity positions automatically removed each loop
-- Exposure limits: total portfolio caps, order validation (price [0,1], qty > 0)
-- Order validation: price must be in [0,1], quantity > 0, market_id non-empty
-- HTTP timeout: 30s on all CLOB API calls
-
-## Security
-- NEVER commit .env or private keys
-- Use separate hot wallet with limited funds
-
-## Deployment Checklist
-1. Set `POLYMARKET_PRIVATE_KEY` and `GROQ_API_KEY` in `.env`
-2. Configure NordVPN split tunneling (bypass for api.groq.com, api.cerebras.ai)
-3. Start infrastructure: `docker compose -f infra/docker-compose.yml up -d`
-4. Paper test: `cargo run --release --bin polybot -- --config config/paper.toml`
-5. Verify health: `curl http://localhost:8080/health`
-6. Monitor: Grafana at http://localhost:3000 (admin/polybot)
-7. Live: `cargo run --release --bin polybot -- --config config/production.toml`

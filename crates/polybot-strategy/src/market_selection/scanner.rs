@@ -222,7 +222,7 @@ mod tests {
             MarketUniverse::new(100, 3600.0),
             MarketScorer::default(),
             MarketFilter::default(),
-            vec!["sub_dollar".to_string(), "market_maker".to_string()],
+            vec!["sub_dollar".to_string(), "longshot_bias".to_string()],
             None,
         )
     }
@@ -358,5 +358,161 @@ mod tests {
         scanner.scan_once(&[make_market("m2", "Q2?", "")], 100.0);
         assert!(!scanner.universe().contains("m1"));
         assert!(scanner.universe().contains("m2"));
+    }
+
+    // --- All 4 strategies get filtered/ranked markets ---
+
+    #[test]
+    fn test_all_four_strategies_get_markets() {
+        let config = HashMap::new();
+        let mut scanner = OpportunityScanner::new(
+            &config,
+            MarketUniverse::new(100, 3600.0),
+            MarketScorer::default(),
+            MarketFilter::default(),
+            vec![
+                "sub_dollar".to_string(),
+                "longshot_bias".to_string(),
+                "negrisk_arb".to_string(),
+                "correlation".to_string(),
+            ],
+            None,
+        );
+
+        let markets = vec![
+            make_market("m1", "Q1?", "crypto"),
+            make_market("m2", "Q2?", "politics"),
+            make_market("m3", "Q3?", "sports"),
+        ];
+        scanner.scan_once(&markets, 0.0);
+
+        // All strategies should have access to markets via the universe
+        // (MarketFilter::default has no criteria, so all markets pass)
+        for strategy in &["sub_dollar", "longshot_bias", "negrisk_arb", "correlation"] {
+            let strat_markets = scanner.universe().get_for_strategy(strategy);
+            assert!(
+                !strat_markets.is_empty(),
+                "strategy {} should have markets after scan",
+                strategy
+            );
+        }
+    }
+
+    // --- Discovery only runs when correlation strategy is enabled ---
+
+    #[test]
+    fn test_discovery_does_not_run_without_correlation() {
+        let mut scanner = default_scanner();
+        // default_scanner has no correlation_strategy (None)
+        let markets = vec![
+            make_market("m1", "Will team win?", "sports"),
+            make_market("m2", "Will team win division?", "sports"),
+        ];
+        scanner.scan_once(&markets, 0.0);
+        // If discovery ran it would have updated last_discovery.
+        // Since correlation_strategy is None, last_discovery should remain 0.0.
+        assert!(
+            scanner.scan_count == 1,
+            "scan should have completed"
+        );
+        // The scanner should still work without correlation strategy
+        assert_eq!(scanner.universe().size(), 2);
+    }
+
+    #[test]
+    fn test_discovery_runs_with_correlation_enabled() {
+        let config = HashMap::new();
+        let mut scanner = OpportunityScanner::new(
+            &config,
+            MarketUniverse::new(100, 3600.0),
+            MarketScorer::default(),
+            MarketFilter::default(),
+            vec!["correlation".to_string()],
+            Some(CorrelationStrategy::new()),
+        );
+
+        let markets = vec![
+            make_market("m1", "Team wins championship?", "sports"),
+            make_market("m2", "Team wins division?", "sports"),
+        ];
+        scanner.scan_once(&markets, 0.0);
+        assert_eq!(scanner.scan_count, 1);
+    }
+
+    // --- Discovery interval respected ---
+
+    #[test]
+    fn test_discovery_interval_respected() {
+        let mut config = HashMap::new();
+        config.insert(
+            "market_selection".to_string(),
+            serde_json::json!({
+                "auto_discovery": {
+                    "rescan_interval_seconds": 600.0
+                }
+            }),
+        );
+        let mut scanner = OpportunityScanner::new(
+            &config,
+            MarketUniverse::new(100, 3600.0),
+            MarketScorer::default(),
+            MarketFilter::default(),
+            vec!["correlation".to_string()],
+            Some(CorrelationStrategy::new()),
+        );
+
+        let markets = vec![
+            make_market("m1", "Q1?", "crypto"),
+            make_market("m2", "Q2?", "crypto"),
+        ];
+
+        // First scan at t=0 — discovery should run (last_discovery=0, 0-0 >= 600 is false
+        // but initial last_discovery is 0.0 and 0.0 - 0.0 = 0.0 >= 600.0 is false)
+        // Actually: now=0, last_discovery=0, 0-0=0 >= 600 -> false, so no discovery
+        scanner.scan_once(&markets, 0.0);
+        assert_eq!(scanner.scan_count, 1);
+
+        // Scan at t=300 — still too early (300 - 0 = 300 < 600)
+        scanner.scan_once(&markets, 300.0);
+        assert_eq!(scanner.scan_count, 2);
+
+        // Scan at t=700 — should run discovery (700 - 0 = 700 >= 600)
+        scanner.scan_once(&markets, 700.0);
+        assert_eq!(scanner.scan_count, 3);
+    }
+
+    // --- Prune happens every scan cycle ---
+
+    #[test]
+    fn test_prune_happens_every_scan_cycle() {
+        let config = HashMap::new();
+        let mut scanner = OpportunityScanner::new(
+            &config,
+            MarketUniverse::new(100, 50.0), // 50 second TTL
+            MarketScorer::default(),
+            MarketFilter::default(),
+            vec![],
+            None,
+        );
+
+        // Add market at t=0
+        scanner.scan_once(&[make_market("m1", "Q?", "")], 0.0);
+        assert!(scanner.universe().contains("m1"));
+
+        // Scan at t=60 with only m2 — m1 should be pruned (age 60 > 50)
+        scanner.scan_once(&[make_market("m2", "Q2?", "")], 60.0);
+        assert!(
+            !scanner.universe().contains("m1"),
+            "stale market m1 should be pruned during second scan"
+        );
+        assert!(scanner.universe().contains("m2"));
+
+        // Scan at t=120 with only m3 — m2 should be pruned (age 60 > 50)
+        scanner.scan_once(&[make_market("m3", "Q3?", "")], 120.0);
+        assert!(
+            !scanner.universe().contains("m2"),
+            "stale market m2 should be pruned during third scan"
+        );
+        assert!(scanner.universe().contains("m3"));
     }
 }

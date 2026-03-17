@@ -27,41 +27,12 @@ health_check_port = 8080
 
 [risk]
 circuit_breaker_consecutive_losses = 5
-circuit_breaker_daily_loss_pct = 20.0
+circuit_breaker_daily_loss_pct = 10.0
 circuit_breaker_weekly_loss_pct = 35.0
 half_kelly_window = 100
 inventory_limit_pct = 40.0
 inventory_warn_pct = 30.0
 inventory_force_reduce_pct = 50.0
-
-[strategies.market_maker]
-enabled = false  # Disabled: negative Sharpe in backtests; enable only if tuned
-spread_bps = 50
-min_spread_bps = 20
-inventory_limit = 0.3
-# Crypto epoch markets only — these have high frequency, tight spreads, zero maker fees + 25% rebate
-target_categories = ["Crypto"]
-requires_fee_enabled = true  # Only fee-enabled markets have epoch structure
-
-[strategies.late_window]
-enabled = true
-delta_threshold = 0.10
-high_confidence_delta = 0.15
-window_seconds = 30
-# Crypto epochs only — exploits Binance spot delta in final seconds before resolution
-target_categories = ["Crypto"]
-
-[strategies.ai_arb]
-enabled = false
-min_edge_pct = 15.0
-groq_model = "llama-3.3-70b-versatile"
-ollama_model = "mistral"
-ensemble_weights = [0.5, 0.3, 0.2]
-# All subjective/reasoning markets — LLMs estimate probability vs market price
-# EXCLUDE crypto epochs (resolve on price data, not reasoning — LLM has no edge)
-exclude_categories = ["Crypto"]
-# Best on fee-free markets: politics, economics, pop culture, world events
-prefer_fee_free = true
 
 [strategies.correlation]
 enabled = true
@@ -78,12 +49,6 @@ min_profit_bps = 10
 target_categories = []  # All
 prefer_fee_free = true
 
-[strategies.cross_platform]
-enabled = false
-# Best on politics/economics — both Polymarket and Kalshi list these
-# Kalshi doesn't have crypto epochs
-target_categories = ["Politics", "Economics"]
-
 [strategies.negrisk_arb]
 enabled = true
 min_edge_bps = 50
@@ -96,28 +61,9 @@ max_no_price = 0.85
 min_volume = 5000.0
 target_categories = ["Entertainment", "World Events", "Crypto"]
 
-[strategies.oracle_window]
-enabled = false
-window_hours = 2.0
-min_edge = 0.02
-emergency_exit_minutes = 15
-
-[strategies.smart_money]
-enabled = false
-min_wallet_pnl = 10000.0
-min_trade_size = 50
-consensus_threshold = 0.6
-staleness_hours = 24
-
 [ml]
-kalman_process_noise = 0.001
-kalman_measurement_noise = 0.01
-hawkes_mu = 0.1
-hawkes_alpha = 0.5
-hawkes_beta = 1.0
-hawkes_informed_threshold = 3.0
-adwin_delta = 0.002
-mab_discount_factor = 0.999
+adwin_delta = 0.01
+mab_discount_factor = 0.97
 signal_combiner_learning_rate = 0.01
 
 [tournament]
@@ -132,13 +78,14 @@ k_factor = 32.0
 # ---------------------------------------------------------------------------
 
 [market_selection]
-scan_interval_seconds = 300
+scan_interval_seconds = 5
 max_universe_size = 500
 market_ttl_seconds = 3600
 top_n_per_strategy = 50
 volume_threshold = 50000
 liquidity_threshold = 10000
 history_depth_target = 100
+max_days_to_resolution = 5
 
 [market_selection.defaults]
 min_volume = 1000
@@ -146,4 +93,4 @@ min_liquidity = 500
 
 [market_selection.auto_discovery]
 similarity_threshold = 0.50
-rescan_interval_seconds = 600
+rescan_interval_seconds = 30

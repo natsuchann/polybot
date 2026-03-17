@@ -74,21 +74,6 @@ fn default_weights() -> HashMap<String, HashMap<String, f64>> {
         .collect(),
     );
     weights.insert(
-        "market_maker".to_string(),
-        [
-            ("volume", 0.28),
-            ("spread", 0.28),
-            ("liquidity", 0.23),
-            ("fee", 0.05),
-            ("efficiency", 0.05),
-            ("history", 0.05),
-            ("bias", 0.06),
-        ]
-        .iter()
-        .map(|(k, v)| (k.to_string(), *v))
-        .collect(),
-    );
-    weights.insert(
         "correlation".to_string(),
         [
             ("volume", 0.14),
@@ -104,29 +89,29 @@ fn default_weights() -> HashMap<String, HashMap<String, f64>> {
         .collect(),
     );
     weights.insert(
-        "late_window".to_string(),
+        "longshot_bias".to_string(),
         [
-            ("volume", 0.23),
-            ("spread", 0.09),
-            ("liquidity", 0.14),
-            ("fee", 0.14),
-            ("efficiency", 0.09),
-            ("history", 0.23),
-            ("bias", 0.08),
+            ("volume", 0.10),
+            ("spread", 0.08),
+            ("liquidity", 0.10),
+            ("fee", 0.12),
+            ("efficiency", 0.15),
+            ("history", 0.05),
+            ("bias", 0.40),
         ]
         .iter()
         .map(|(k, v)| (k.to_string(), *v))
         .collect(),
     );
     weights.insert(
-        "ai_arb".to_string(),
+        "negrisk_arb".to_string(),
         [
-            ("volume", 0.09),
-            ("spread", 0.05),
-            ("liquidity", 0.09),
-            ("fee", 0.36),
-            ("efficiency", 0.09),
-            ("history", 0.22),
+            ("volume", 0.12),
+            ("spread", 0.08),
+            ("liquidity", 0.20),
+            ("fee", 0.30),
+            ("efficiency", 0.15),
+            ("history", 0.05),
             ("bias", 0.10),
         ]
         .iter()
@@ -229,7 +214,7 @@ impl MarketScorer {
         &self,
         market: &Market,
         orderbook: Option<&Orderbook>,
-        strategy: Option<&str>,
+        _strategy: Option<&str>,
     ) -> f64 {
         let spread = if let Some(ob) = orderbook {
             if !ob.bids.is_empty() && !ob.asks.is_empty() {
@@ -240,11 +225,6 @@ impl MarketScorer {
         } else {
             (1.0 - market.yes_price - market.no_price).abs()
         };
-
-        if strategy == Some("market_maker") {
-            let raw = 1.0 - (spread - 0.055).abs() / 0.055;
-            return raw.clamp(0.0, 1.0);
-        }
 
         (1.0 - spread * 10.0).max(0.0)
     }
@@ -353,6 +333,27 @@ impl MarketScorer {
         orderbook: Option<&Orderbook>,
         price_history_length: usize,
     ) -> MarketScore {
+        // Reject markets with invalid prices early
+        if !market.yes_price.is_finite()
+            || !market.no_price.is_finite()
+            || market.yes_price < 0.0
+            || market.yes_price > 1.0
+            || market.no_price < 0.0
+            || market.no_price > 1.0
+        {
+            return MarketScore {
+                market_id: market.market_id.clone(),
+                volume_score: 0.0,
+                spread_score: 0.0,
+                liquidity_score: 0.0,
+                fee_score: 0.0,
+                efficiency_score: 0.0,
+                history_depth_score: 0.0,
+                bias_score: 0.0,
+                composite: 0.0,
+            };
+        }
+
         let vol = self.score_volume(market);
         let spr = self.score_spread(market, orderbook, strategy);
         let liq = self.score_liquidity(market);
@@ -563,16 +564,6 @@ mod tests {
         assert!((score - 1.0).abs() < 1e-10);
     }
 
-    #[test]
-    fn test_spread_for_market_maker_optimal() {
-        let scorer = MarketScorer::default();
-        // yes=0.5, no=0.5, spread=0 from formula, but market_maker likes 5.5%
-        let m = make_market("m1", 0.0, 0.0, 0.5, 0.5);
-        let score = scorer.score_spread(&m, None, Some("market_maker"));
-        // spread=0.0, peak at 0.055, so raw = 1 - 0.055/0.055 = 0.0
-        assert!((score - 0.0).abs() < 1e-10);
-    }
-
     // --- Composite scoring ---
 
     #[test]
@@ -605,11 +596,11 @@ mod tests {
         let scorer = MarketScorer::default();
         let m = make_market("m1", 50_000.0, 10_000.0, 0.5, 0.5);
         let score_sub = scorer.score(&m, Some("sub_dollar"), None, 100);
-        let score_mm = scorer.score(&m, Some("market_maker"), None, 100);
+        let score_corr = scorer.score(&m, Some("correlation"), None, 100);
         // Different weights produce different composites
         assert!(
-            (score_sub.composite - score_mm.composite).abs() > 1e-6
-                || score_sub.composite == score_mm.composite
+            (score_sub.composite - score_corr.composite).abs() > 1e-6
+                || score_sub.composite == score_corr.composite
         );
     }
 
@@ -712,5 +703,164 @@ mod tests {
         let score = scorer.score(&m, None, None, 100);
         assert!(score.bias_score > 0.0, "bias should be non-zero for crypto");
         assert!(score.composite > 0.0, "composite should include bias");
+    }
+
+    // --- Invalid market prices produce composite = 0.0 ---
+
+    #[test]
+    fn test_invalid_price_nan_composite_zero() {
+        let scorer = MarketScorer::default();
+        let m = make_market("m1", 50_000.0, 10_000.0, f64::NAN, 0.5);
+        let score = scorer.score(&m, None, None, 100);
+        assert!(
+            (score.composite - 0.0).abs() < 1e-10,
+            "NaN yes_price must produce composite = 0.0"
+        );
+    }
+
+    #[test]
+    fn test_invalid_price_inf_composite_zero() {
+        let scorer = MarketScorer::default();
+        let m = make_market("m1", 50_000.0, 10_000.0, f64::INFINITY, 0.5);
+        let score = scorer.score(&m, None, None, 100);
+        assert!(
+            (score.composite - 0.0).abs() < 1e-10,
+            "Inf yes_price must produce composite = 0.0"
+        );
+    }
+
+    #[test]
+    fn test_invalid_price_negative_composite_zero() {
+        let scorer = MarketScorer::default();
+        let m = make_market("m1", 50_000.0, 10_000.0, -0.1, 0.5);
+        let score = scorer.score(&m, None, None, 100);
+        assert!(
+            (score.composite - 0.0).abs() < 1e-10,
+            "negative yes_price must produce composite = 0.0"
+        );
+    }
+
+    #[test]
+    fn test_invalid_price_above_one_composite_zero() {
+        let scorer = MarketScorer::default();
+        let m = make_market("m1", 50_000.0, 10_000.0, 1.1, 0.5);
+        let score = scorer.score(&m, None, None, 100);
+        assert!(
+            (score.composite - 0.0).abs() < 1e-10,
+            "yes_price > 1.0 must produce composite = 0.0"
+        );
+    }
+
+    #[test]
+    fn test_invalid_no_price_nan_composite_zero() {
+        let scorer = MarketScorer::default();
+        let m = make_market("m1", 50_000.0, 10_000.0, 0.5, f64::NAN);
+        let score = scorer.score(&m, None, None, 100);
+        assert!(
+            (score.composite - 0.0).abs() < 1e-10,
+            "NaN no_price must produce composite = 0.0"
+        );
+    }
+
+    // --- All 4 strategy-specific weights are defined and sum to 1.0 ---
+
+    #[test]
+    fn test_all_four_strategies_have_weights_summing_to_one() {
+        let scorer = MarketScorer::default();
+        for strategy in &["sub_dollar", "correlation", "longshot_bias", "negrisk_arb"] {
+            let weights = scorer.get_weights(Some(strategy));
+            let total: f64 = weights.values().sum();
+            assert!(
+                (total - 1.0).abs() < 1e-6,
+                "weights for {} should sum to 1.0, got {}",
+                strategy,
+                total
+            );
+            assert!(
+                weights.len() == 7,
+                "weights for {} should have 7 dimensions, got {}",
+                strategy,
+                weights.len()
+            );
+        }
+    }
+
+    // --- Score clamping: individual dimensions always in [0, 1] ---
+
+    #[test]
+    fn test_score_dimensions_clamped_0_to_1() {
+        let scorer = MarketScorer::default();
+        // Construct a market with extreme values to test clamping
+        let mut m = make_market("m1", 1_000_000.0, 1_000_000.0, 0.5, 0.5);
+        m.category = "Crypto".to_string();
+        let score = scorer.score(&m, None, None, 1000);
+
+        // Every dimension must be in [0, 1]
+        for (name, val) in [
+            ("volume", score.volume_score),
+            ("spread", score.spread_score),
+            ("liquidity", score.liquidity_score),
+            ("fee", score.fee_score),
+            ("efficiency", score.efficiency_score),
+            ("history", score.history_depth_score),
+            ("bias", score.bias_score),
+        ] {
+            assert!(
+                val >= 0.0 && val <= 1.0,
+                "{} score = {} is outside [0, 1]",
+                name,
+                val
+            );
+        }
+    }
+
+    // --- High volume market scores higher on volume dimension ---
+
+    #[test]
+    fn test_high_volume_scores_higher() {
+        let scorer = MarketScorer::default();
+        let m_low = make_market("low", 1_000.0, 0.0, 0.5, 0.5);
+        let m_high = make_market("high", 100_000.0, 0.0, 0.5, 0.5);
+        assert!(
+            scorer.score_volume(&m_high) > scorer.score_volume(&m_low),
+            "high volume market should score higher on volume dimension"
+        );
+    }
+
+    // --- Zero volume market scores 0 on volume dimension ---
+
+    #[test]
+    fn test_zero_volume_scores_zero() {
+        let scorer = MarketScorer::default();
+        let m = make_market("m1", 0.0, 0.0, 0.5, 0.5);
+        assert!(
+            (scorer.score_volume(&m) - 0.0).abs() < 1e-10,
+            "zero volume should score exactly 0.0"
+        );
+    }
+
+    // --- Fee-free market scores higher on fee dimension ---
+
+    #[test]
+    fn test_fee_free_scores_higher_than_fee_market() {
+        let scorer = MarketScorer::default();
+        let m_free = make_market("free", 0.0, 0.0, 0.5, 0.5);
+        let mut m_fee = make_market("fee", 0.0, 0.0, 0.5, 0.5);
+        m_fee
+            .metadata
+            .insert("fee_rate_bps".to_string(), serde_json::json!(200));
+
+        let score_free = scorer.score_fee(&m_free);
+        let score_fee = scorer.score_fee(&m_fee);
+        assert!(
+            score_free > score_fee,
+            "fee-free market (score={}) should score higher than fee market (score={})",
+            score_free,
+            score_fee
+        );
+        assert!(
+            (score_free - 1.0).abs() < 1e-10,
+            "fee-free market should score exactly 1.0"
+        );
     }
 }

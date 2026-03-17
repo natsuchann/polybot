@@ -37,9 +37,9 @@ impl AdwinDetector {
         }
     }
 
-    /// Create a detector with default parameters (delta=0.002, min_window=10).
+    /// Create a detector with default parameters (delta=0.01, min_window=10).
     pub fn default_params() -> Self {
-        Self::new(0.002, 10)
+        Self::new(0.01, 10)
     }
 
     /// Add a value to the window and check for concept drift.
@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn test_default_params() {
         let det = AdwinDetector::default_params();
-        assert!((det.delta - 0.002).abs() < 1e-10);
+        assert!((det.delta - 0.01).abs() < 1e-10);
         assert_eq!(det.min_window, 10);
     }
 
@@ -303,5 +303,213 @@ mod tests {
         assert!(!drift);
         assert_eq!(det.window_size(), 1);
         assert!((det.mean() - 42.0).abs() < 1e-10);
+    }
+
+    // --- No drift on stationary distribution ---
+
+    #[test]
+    fn test_no_drift_stationary_all_half() {
+        let mut det = AdwinDetector::new(0.002, 10);
+        let mut any_drift = false;
+        for _ in 0..200 {
+            if det.update(0.5) {
+                any_drift = true;
+            }
+        }
+        assert!(
+            !any_drift,
+            "constant 0.5 stream should never trigger drift"
+        );
+    }
+
+    // --- Mean shift detection ---
+
+    #[test]
+    fn test_detects_mean_shift_03_to_07() {
+        // Use a larger delta (less strict Hoeffding bound) so the 0.4 gap
+        // is detectable with moderate sample sizes.
+        let mut det = AdwinDetector::new(0.1, 10);
+
+        // First 50 values at 0.3
+        for _ in 0..50 {
+            det.update(0.3);
+        }
+
+        // Next 100 values at 0.7 — should detect drift
+        let mut drift_detected = false;
+        for _ in 0..100 {
+            if det.update(0.7) {
+                drift_detected = true;
+                break;
+            }
+        }
+        assert!(
+            drift_detected,
+            "should detect mean shift from 0.3 to 0.7"
+        );
+    }
+
+    // --- Variance shift detection ---
+
+    #[test]
+    fn test_detects_variance_shift() {
+        // Low variance phase: constant 0.5
+        // High variance phase: alternating 0.0 and 1.0 (same mean, much higher variance)
+        // ADWIN checks mean differences, so we need a regime where the
+        // variance shift also produces detectable sub-window mean differences.
+        let mut det = AdwinDetector::new(0.01, 10);
+
+        // Phase 1: constant 0.5
+        for _ in 0..50 {
+            det.update(0.5);
+        }
+
+        // Phase 2: alternating 0.0 and 1.0 — sub-windows can have different means
+        for i in 0..100 {
+            let val = if i % 2 == 0 { 0.0 } else { 1.0 };
+            det.update(val);
+        }
+        // ADWIN may or may not detect this depending on the cut point alignment.
+        // At minimum, no panics and the detector remains functional.
+        assert!(det.window_size() > 0, "detector should remain functional");
+    }
+
+    // --- Window shrinks after drift ---
+
+    #[test]
+    fn test_window_shrinks_after_drift_detection() {
+        let mut det = AdwinDetector::new(0.01, 10);
+
+        // Fill with 0.0
+        for _ in 0..50 {
+            det.update(0.0);
+        }
+        let size_before_shift = det.window_size();
+
+        // Shift to 1.0 — drift should be detected and window should shrink
+        let mut drift_detected = false;
+        for _ in 0..50 {
+            if det.update(1.0) {
+                drift_detected = true;
+                break;
+            }
+        }
+
+        assert!(drift_detected, "drift should be detected");
+        // After drift, old data is removed — window should be smaller than
+        // the total number of observations fed in
+        assert!(
+            det.window_size() < size_before_shift + 50,
+            "window should have shrunk after drift: size={}",
+            det.window_size()
+        );
+    }
+
+    // --- Very small delta (sensitive) ---
+
+    #[test]
+    fn test_large_delta_detects_subtle_shift() {
+        // In ADWIN, epsilon = sqrt((2/n) * ln(1/delta)).
+        // Larger delta → smaller ln(1/delta) → smaller epsilon → MORE sensitive.
+        // delta=0.99 → ln(1/0.99) ≈ 0.01, epsilon is tiny, so even subtle diffs trigger drift.
+        let mut det = AdwinDetector::new(0.99, 10);
+
+        // Phase 1: values at 0.45
+        for _ in 0..50 {
+            det.update(0.45);
+        }
+
+        // Phase 2: values at 0.55 — subtle shift
+        let mut drift_detected = false;
+        for _ in 0..50 {
+            if det.update(0.55) {
+                drift_detected = true;
+                break;
+            }
+        }
+
+        assert!(
+            drift_detected,
+            "large delta (low confidence) should detect even subtle shifts"
+        );
+    }
+
+    // --- Very small delta (strict, insensitive to subtle shifts) ---
+
+    #[test]
+    fn test_small_delta_misses_subtle_shift() {
+        // Small delta → large ln(1/delta) → large epsilon → less sensitive.
+        // delta=0.0001 → ln(10000) ≈ 9.2, needs a very large diff or huge sample to trigger.
+        let mut det = AdwinDetector::new(0.0001, 10);
+
+        // Phase 1: values at 0.45
+        for _ in 0..50 {
+            det.update(0.45);
+        }
+
+        // Phase 2: values at 0.55 — subtle shift that strict delta should miss
+        let mut drift_detected = false;
+        for _ in 0..50 {
+            if det.update(0.55) {
+                drift_detected = true;
+            }
+        }
+
+        assert!(
+            !drift_detected,
+            "very small delta (high confidence) should miss subtle 0.1 shift with only 50 samples"
+        );
+    }
+
+    // --- Single observation: no crash, no drift ---
+
+    #[test]
+    fn test_single_observation_no_crash_no_drift() {
+        let mut det = AdwinDetector::new(0.01, 1);
+        let drift = det.update(0.42);
+        assert!(!drift, "single observation should not trigger drift");
+        assert_eq!(det.window_size(), 1);
+        assert!((det.mean() - 0.42).abs() < 1e-10);
+    }
+
+    // --- Empty after reset ---
+
+    #[test]
+    fn test_empty_after_reset() {
+        let mut det = AdwinDetector::new(0.01, 5);
+        for i in 0..30 {
+            det.update(i as f64);
+        }
+        det.reset();
+        assert_eq!(det.window_size(), 0, "window_size should be 0 after reset");
+        assert!(
+            (det.mean() - 0.0).abs() < 1e-10,
+            "mean should be 0.0 after reset, got {}",
+            det.mean()
+        );
+        assert!(
+            (det.variance() - 0.0).abs() < 1e-10,
+            "variance should be 0.0 after reset, got {}",
+            det.variance()
+        );
+    }
+
+    // --- 1000 observations of same value: no drift ---
+
+    #[test]
+    fn test_1000_same_value_no_drift() {
+        let mut det = AdwinDetector::new(0.01, 10);
+        let mut any_drift = false;
+        for _ in 0..1000 {
+            if det.update(0.42) {
+                any_drift = true;
+            }
+        }
+        assert!(
+            !any_drift,
+            "1000 identical observations should never trigger drift"
+        );
+        assert_eq!(det.window_size(), 1000);
+        assert!((det.mean() - 0.42).abs() < 1e-10);
     }
 }

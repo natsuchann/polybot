@@ -272,12 +272,12 @@ mod tests {
             "price": "0.75",
             "quantity": "5",
             "order_type": "market",
-            "strategy": "market_maker",
+            "strategy": "longshot_bias",
             "timestamp": "2025-06-15T12:00:00Z"
         }"#;
         let order: OrderPayload = serde_json::from_str(json).unwrap();
         assert_eq!(order.side, "sell");
-        assert_eq!(order.strategy, "market_maker");
+        assert_eq!(order.strategy, "longshot_bias");
     }
 
     #[test]

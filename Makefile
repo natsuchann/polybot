@@ -1,4 +1,4 @@
-.PHONY: setup build test test-integration test-all lint fmt fmt-check check docker-up docker-down docker-logs paper live backtest prepare-data download-data collect backtest-full backtest-quick backtest-strategy paper-optimized clean help
+.PHONY: setup build test test-integration test-all lint fmt fmt-check check docker-up docker-down docker-logs paper live backtest prepare-data download-data collect backtest-full backtest-quick backtest-strategy paper-optimized frontend-build flb flb-dev clean help
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
@@ -43,6 +43,16 @@ paper: ## Start paper trading
 
 live: ## Start live trading (use with caution)
 	cargo run --release --bin polybot -- --config config/production.toml
+
+frontend-build: ## Build frontend assets
+	cd frontend && npm install && npm run build
+
+flb: frontend-build ## FLB paper trading (with frontend)
+	cargo run --release --bin polybot -- --config config/flb.toml
+
+flb-dev: ## FLB paper trading (frontend dev server)
+	cd frontend && npm run dev &
+	cargo run --release --bin polybot -- --config config/flb.toml
 
 backtest: ## Run backtest suite
 	cargo test -p polybot-backtest

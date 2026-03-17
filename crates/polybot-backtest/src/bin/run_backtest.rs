@@ -125,11 +125,6 @@ struct Cli {
     #[arg(long)]
     exit_mode: bool,
 
-    /// Path to HuggingFace users.parquet for smart money wallet consensus data.
-    /// Pre-computes per-market wallet consensus and injects into SmartMoney strategy.
-    #[arg(long)]
-    hf_users: Option<PathBuf>,
-
     /// Path to pre-computed LLM probability cache (from precompute_llm binary).
     /// Injects LLM probabilities into the AI Arb strategy.
     #[arg(long)]
@@ -781,64 +776,6 @@ fn parse_outcome_price(raw: &str) -> f64 {
     -1.0 // ambiguous
 }
 
-// ---------------------------------------------------------------------------
-// Smart money wallet consensus loading
-// ---------------------------------------------------------------------------
-
-/// Load pre-computed smart money wallet consensus from users.parquet.
-/// Returns a map of condition_id -> consensus probability (0.0 to 1.0).
-fn load_wallet_consensus(path: &std::path::Path) -> Result<HashMap<String, f64>> {
-    info!(path = %path.display(), "loading wallet consensus from users.parquet");
-
-    let file = std::fs::File::open(path).context("failed to open users.parquet")?;
-    let df = ParquetReader::new(file)
-        .with_columns(Some(vec![
-            "condition_id".to_string(),
-            "pnl".to_string(),
-            "position".to_string(),
-        ]))
-        .finish()
-        .context("failed to read users.parquet")?;
-
-    let cids = df.column("condition_id")?.str()?;
-    let pnls = df.column("pnl")?.f64()?;
-    let positions = df.column("position")?.f64()?;
-
-    // Aggregate: for each market, compute average position of profitable wallets
-    let mut market_yes_weight: HashMap<String, (f64, f64)> = HashMap::new(); // (total_yes_pnl, total_pnl)
-    for i in 0..df.height() {
-        let cid = match cids.get(i) {
-            Some(c) if !c.is_empty() => c,
-            _ => continue,
-        };
-        let pnl = pnls.get(i).unwrap_or(0.0);
-        let position = positions.get(i).unwrap_or(0.0);
-
-        // Only consider profitable wallets (smart money)
-        if pnl > 0.0 {
-            let entry = market_yes_weight
-                .entry(cid.to_string())
-                .or_insert((0.0, 0.0));
-            // Position > 0 = long YES, < 0 = long NO
-            let yes_weight = if position > 0.0 { pnl } else { 0.0 };
-            entry.0 += yes_weight;
-            entry.1 += pnl;
-        }
-    }
-
-    let consensus: HashMap<String, f64> = market_yes_weight
-        .into_iter()
-        .filter(|(_, (_, total))| *total > 0.0)
-        .map(|(cid, (yes_pnl, total_pnl))| (cid, (yes_pnl / total_pnl).clamp(0.05, 0.95)))
-        .collect();
-
-    info!(
-        n_markets = consensus.len(),
-        "wallet consensus computed from profitable wallets"
-    );
-    Ok(consensus)
-}
-
 /// Load pre-computed LLM probabilities from a cache parquet file.
 fn load_llm_cache(path: &std::path::Path) -> Result<HashMap<String, f64>> {
     info!(path = %path.display(), "loading LLM probability cache");
@@ -1348,27 +1285,6 @@ fn main() -> Result<()> {
     // Inject capital into params so strategies can use capital-fraction sizing
     let mut base_params: HashMap<String, serde_json::Value> = HashMap::new();
     base_params.insert("_capital".to_string(), serde_json::Value::from(cli.capital));
-
-    // Load and inject smart money wallet consensus if --hf-users provided
-    if let Some(ref users_path) = cli.hf_users {
-        if users_path.exists() {
-            match load_wallet_consensus(users_path) {
-                Ok(consensus) => {
-                    info!(
-                        n_markets = consensus.len(),
-                        "injecting wallet consensus into SmartMoney strategy"
-                    );
-                    base_params.insert(
-                        "_smart_money_consensus".to_string(),
-                        serde_json::to_value(&consensus).unwrap_or_default(),
-                    );
-                }
-                Err(e) => warn!("failed to load wallet consensus: {}", e),
-            }
-        } else {
-            warn!(path = %users_path.display(), "users.parquet not found, SmartMoney uses volume proxy");
-        }
-    }
 
     // Load and inject LLM probability cache if --llm-cache provided
     if let Some(ref llm_path) = cli.llm_cache {

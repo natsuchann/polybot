@@ -67,12 +67,12 @@ mod tests {
             max_exposure_usd = 5000.0
             redis_url = "redis://redis:6379"
             clickhouse_url = "http://clickhouse:8123"
-            strategies = ["sub_dollar", "market_maker"]
+            strategies = ["sub_dollar", "longshot_bias"]
         "#;
         let config = Config::parse(toml).unwrap();
         assert_eq!(config.trading_mode, "live");
         assert_eq!(config.max_exposure_usd, 5000.0);
-        assert_eq!(config.strategies, vec!["sub_dollar", "market_maker"]);
+        assert_eq!(config.strategies, vec!["sub_dollar", "longshot_bias"]);
     }
 
     #[test]

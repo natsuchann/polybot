@@ -1,5 +1,4 @@
 # Production overrides
-# Inherits all defaults from base.toml
 # Strategy params from optimizer (2026-03-15 walk-forward validated)
 
 [trading]
@@ -11,92 +10,28 @@ loop_interval_ms = 1000
 
 [risk]
 circuit_breaker_consecutive_losses = 5
-circuit_breaker_daily_loss_pct = 15.0
+circuit_breaker_daily_loss_pct = 10.0
 circuit_breaker_weekly_loss_pct = 25.0
 half_kelly_window = 200
-inventory_limit_pct = 35.0
-inventory_warn_pct = 25.0
-inventory_force_reduce_pct = 45.0
-
-[strategies.market_maker]
-enabled = false  # Disabled: negative Sharpe (-0.77) in tick sim backtests
-
-# --- Top-tier strategies (Sharpe > 7) ---
-
-[strategies.correlation]
-enabled = true
-divergence_threshold = 0.29  # Optimized (was 0.10)
-min_volume = 17896.0         # Optimized — Sharpe 17.25
-
-[strategies.smart_money]
-enabled = true
-consensus_threshold = 0.37   # Optimized (was 0.55) — Sharpe 15.44
-min_volume = 32072.0         # Optimized
-min_trade_size = 30
-
-[strategies.kalman_edge]
-edge_threshold = 0.149       # Optimized — Sharpe 9.42
-measurement_noise = 0.158
-process_noise = 0.033
-min_volume = 6469.0
-
-[strategies.negrisk_arb]
-enabled = true
-min_edge = 198.0             # Optimized (was 30) — Sharpe 9.34
-
-[strategies.volatility]
-vol_threshold = 0.114        # Optimized — Sharpe 9.18
-min_volume = 9833.0
-
-[strategies.vwap_divergence]
-divergence_pct = 0.039       # Optimized — Sharpe 8.46
-min_trades = 90
-min_volume = 19407.0
-
-[strategies.hawkes_informed]
-alpha = 1.163                # Optimized — Sharpe 8.18
-beta = 2.086
-mu = 0.536
-threshold_multiplier = 3.369
-min_volume = 1601.0
 
 [strategies.longshot_bias]
 enabled = true
-min_bias_bps = 326.0         # Optimized (was 75) — more selective, Sharpe 7.67
-max_no_price = 0.946         # Optimized (was 0.85)
-min_volume = 4087.0          # Optimized (was 3000)
-
-[strategies.mean_reversion_exit]
-entry_deviation = 0.076      # Optimized — Sharpe 7.67
-min_trades = 50
-min_volume = 9615.0
-
-# --- Mid-tier strategies ---
-
-[strategies.late_window]
-enabled = true
-min_trades = 3               # Optimized — Sharpe 1.52
-reversion_threshold = 0.256
+min_bias_bps = 326.0
+max_no_price = 0.946
+min_volume = 4087.0
 
 [strategies.sub_dollar]
 enabled = true
 min_profit_bps = 15
 
-[strategies.ai_arb]
+[strategies.negrisk_arb]
 enabled = true
-mispricing_threshold = 0.263 # Optimized — Sharpe 3.01
-confidence_weight = 0.379
-min_volume = 36730.0
-groq_model = "llama-3.3-70b-versatile"
-ollama_model = "mistral"
-ensemble_weights = [0.5, 0.3, 0.2]
+min_edge = 198.0
 
-[strategies.oracle_window]
+[strategies.correlation]
 enabled = true
-window_hours = 4.0
-
-[strategies.cross_platform]
-enabled = false  # Enable when Kalshi data is loaded
+divergence_threshold = 0.29
+min_volume = 17896.0
 
 [tournament]
 enabled = true

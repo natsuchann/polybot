@@ -1,53 +1,179 @@
+/* ──────────────────────────────────────────────────────────
+   Polybot — Apple-inspired Light Theme
+   ────────────────────────────────────────────────────────── */
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;450;500;550;600;700&display=swap');
+
 :root {
-  --bg-primary: #0f1117;
-  --bg-secondary: #1a1d29;
-  --bg-card: #21242f;
-  --text-primary: #e1e4ea;
-  --text-secondary: #8b8fa3;
-  --accent-green: #00c853;
-  --accent-red: #ff1744;
-  --accent-blue: #2196f3;
-  --border: #2a2d3a;
+  /* ── Surfaces ──────────────────────────────────────────── */
+  --bg-page:       #F5F5F7;
+  --bg-surface:    #FFFFFF;
+  --bg-subtle:     #FBFBFD;
+  --bg-tinted:     #F0EFFA;
+  --bg-nav:        rgba(255, 255, 255, 0.80);
+
+  /* ── Text ──────────────────────────────────────────────── */
+  --text-primary:   #1D1D1F;
+  --text-secondary: #6E6E73;
+  --text-tertiary:  #AEAEB2;
+  --text-disabled:  #C7C7CC;
+
+  /* ── Borders ───────────────────────────────────────────── */
+  --border:         rgba(0, 0, 0, 0.06);
+  --border-hover:   rgba(0, 0, 0, 0.12);
+  --border-active:  rgba(0, 0, 0, 0.18);
+
+  /* ── Accent (indigo-purple) ────────────────────────────── */
+  --accent:         #6366F1;
+  --accent-hover:   #4F46E5;
+  --accent-soft:    #EEF2FF;
+  --accent-muted:   #C7D2FE;
+
+  /* ── Semantic ──────────────────────────────────────────── */
+  --green:          #10B981;
+  --green-soft:     rgba(16, 185, 129, 0.10);
+  --red:            #EF4444;
+  --red-soft:       rgba(239, 68, 68, 0.10);
+  --blue:           #3B82F6;
+  --blue-soft:      rgba(59, 130, 246, 0.10);
+  --orange:         #F59E0B;
+  --orange-soft:    rgba(245, 158, 11, 0.10);
+
+  /* ── Shadows (layered, blue-tinted) ────────────────────── */
+  --shadow-sm:  0 1px 2px rgba(0, 0, 0, 0.03), 0 1px 3px rgba(0, 0, 0, 0.02);
+  --shadow-md:  0 1px 2px rgba(0, 0, 0, 0.03), 0 4px 8px rgba(0, 0, 0, 0.04), 0 12px 24px rgba(0, 0, 0, 0.03);
+  --shadow-lg:  0 2px 4px rgba(0, 0, 0, 0.02), 0 8px 16px rgba(0, 0, 0, 0.04), 0 24px 48px rgba(0, 0, 0, 0.06);
+  --shadow-xl:  0 4px 8px rgba(0, 0, 0, 0.03), 0 16px 32px rgba(0, 0, 0, 0.06), 0 48px 64px rgba(0, 0, 0, 0.08);
+
+  /* ── Radii ─────────────────────────────────────────────── */
+  --radius-sm: 10px;
+  --radius-md: 16px;
+  --radius-lg: 22px;
+  --radius-xl: 28px;
+  --radius-full: 999px;
+
+  /* ── Motion ────────────────────────────────────────────── */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --duration-fast: 0.15s;
+  --duration: 0.25s;
+  --duration-slow: 0.4s;
+
+  /* ── Spacing ───────────────────────────────────────────── */
+  --gap: 16px;
+  --gap-lg: 24px;
+  --gap-xl: 32px;
+
+  /* ── Typography ────────────────────────────────────────── */
+  --font: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif;
+  --mono: 'SF Mono', 'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
-}
+/* ── Reset ─────────────────────────────────────────────── */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 html {
   font-size: 16px;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  scroll-behavior: smooth;
 }
 
 body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
-    Oxygen, Ubuntu, Cantarell, sans-serif;
-  background-color: var(--bg-primary);
+  font-family: var(--font);
+  background: var(--bg-page);
   color: var(--text-primary);
   line-height: 1.5;
   min-height: 100vh;
+  overflow-x: hidden;
 }
 
-a {
-  color: inherit;
-  text-decoration: none;
+a { color: inherit; text-decoration: none; }
+button { font-family: inherit; cursor: pointer; border: none; background: none; }
+table { border-collapse: collapse; width: 100%; }
+h1, h2, h3, h4, h5, h6 { font-weight: 600; letter-spacing: -0.02em; }
+
+/* ── Scrollbar ─────────────────────────────────────────── */
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, 0.12); border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.2); }
+
+/* ── Selection ─────────────────────────────────────────── */
+
+::selection { background: rgba(99, 102, 241, 0.2); color: #1D1D1F; }
+
+/* ── Animations ────────────────────────────────────────── */
+
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(24px); }
+  to   { opacity: 1; transform: translateY(0); }
 }
 
-table {
-  border-collapse: collapse;
-  width: 100%;
+@keyframes fadeInScale {
+  from { opacity: 0; transform: scale(0.95); }
+  to   { opacity: 1; transform: scale(1); }
 }
 
-button {
-  font-family: inherit;
-  cursor: pointer;
+@keyframes shimmer {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
-h1, h2, h3, h4, h5, h6 {
-  font-weight: 600;
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.5; }
+}
+
+@keyframes float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-8px); }
+}
+
+@keyframes blink {
+  0%, 94%, 100% { transform: scaleY(1); }
+  97%           { transform: scaleY(0.1); }
+}
+
+@keyframes gradient-shift {
+  0%   { background-position: 0% 50%; }
+  50%  { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+/* ── Scroll reveal ─────────────────────────────────────── */
+
+.reveal {
+  opacity: 0;
+  transform: translateY(24px);
+  transition: opacity 0.6s var(--ease-out), transform 0.6s var(--ease-out);
+}
+
+.reveal.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Stagger children */
+.stagger > .reveal:nth-child(1) { transition-delay: 0s; }
+.stagger > .reveal:nth-child(2) { transition-delay: 0.06s; }
+.stagger > .reveal:nth-child(3) { transition-delay: 0.12s; }
+.stagger > .reveal:nth-child(4) { transition-delay: 0.18s; }
+.stagger > .reveal:nth-child(5) { transition-delay: 0.24s; }
+.stagger > .reveal:nth-child(6) { transition-delay: 0.30s; }
+.stagger > .reveal:nth-child(7) { transition-delay: 0.36s; }
+.stagger > .reveal:nth-child(8) { transition-delay: 0.42s; }
+
+/* ── Reduced motion ────────────────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .reveal { opacity: 1; transform: none; }
 }

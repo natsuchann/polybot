@@ -229,7 +229,7 @@ impl NegRiskArbStrategy {
         let direction = match opp.arb_type {
             ArbType::SumBelow => SignalDirection::Long,
             ArbType::SumAbove => SignalDirection::Short,
-            ArbType::PairwiseConversion => SignalDirection::Long,
+            ArbType::PairwiseConversion => SignalDirection::Short,
         };
 
         let quantity = self.config.max_position.min(

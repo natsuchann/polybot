@@ -1511,4 +1511,195 @@ mod tests {
         );
         assert_eq!(order_obj["side"], "SELL");
     }
+
+    // ====================================================================
+    // Additional order validation boundary tests
+    // ====================================================================
+
+    #[tokio::test]
+    async fn test_reject_price_zero() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.0),
+                dec!(10),
+            )
+            .await;
+        assert!(result.is_err(), "price = 0.0 must be rejected");
+        assert!(result.unwrap_err().to_string().contains("price must be"));
+    }
+
+    #[tokio::test]
+    async fn test_accept_price_exactly_one() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(1.0),
+                dec!(10),
+            )
+            .await;
+        assert!(result.is_ok(), "price = 1.0 must be accepted");
+        let order = result.unwrap();
+        assert_eq!(order.price, dec!(1.0));
+        assert_eq!(order.status, OrderStatus::Filled);
+    }
+
+    #[tokio::test]
+    async fn test_reject_price_1_01() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(1.01),
+                dec!(10),
+            )
+            .await;
+        assert!(result.is_err(), "price = 1.01 must be rejected");
+        assert!(result.unwrap_err().to_string().contains("price must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_price_negative_0_01() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(-0.01),
+                dec!(10),
+            )
+            .await;
+        assert!(result.is_err(), "price = -0.01 must be rejected");
+        assert!(result.unwrap_err().to_string().contains("price must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_quantity_zero() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.50),
+                dec!(0),
+            )
+            .await;
+        assert!(result.is_err(), "quantity = 0 must be rejected");
+        assert!(result.unwrap_err().to_string().contains("quantity must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_quantity_negative() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.50),
+                dec!(-1),
+            )
+            .await;
+        assert!(result.is_err(), "quantity = -1 must be rejected");
+        assert!(result.unwrap_err().to_string().contains("quantity must be"));
+    }
+
+    #[tokio::test]
+    async fn test_reject_empty_market_id_explicit() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order("", OrderSide::Buy, OrderType::Limit, dec!(0.50), dec!(10))
+            .await;
+        assert!(result.is_err(), "empty market_id must be rejected");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("market_id must not be empty")
+        );
+    }
+
+    // ====================================================================
+    // Paper fill: price and quantity preserved correctly
+    // ====================================================================
+
+    #[tokio::test]
+    async fn test_paper_fill_preserves_price_and_quantity() {
+        let engine = paper_engine();
+        let order = engine
+            .place_order(
+                "mkt-fill",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.73),
+                dec!(42),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(order.price, dec!(0.73), "fill must preserve requested price");
+        assert_eq!(
+            order.quantity,
+            dec!(42),
+            "fill must preserve requested quantity"
+        );
+        assert_eq!(order.market_id, "mkt-fill");
+        assert_eq!(order.status, OrderStatus::Filled);
+    }
+
+    // ====================================================================
+    // Paper fill: fee calculated correctly using crypto formula
+    // ====================================================================
+
+    #[tokio::test]
+    async fn test_paper_fill_fee_matches_core_calculate_fee() {
+        // Verify that polybot_core::types::calculate_fee produces the expected
+        // value for a paper trade. The engine itself doesn't deduct fees from
+        // position tracking, but the fee formula must be available and correct.
+        use polybot_core::types::calculate_fee;
+
+        let price = dec!(0.50);
+        let quantity = dec!(100);
+        let fee = calculate_fee(price, quantity);
+
+        // fee = 100 * 0.5 * 0.25 * (0.5 * 0.5)^2 = 100 * 0.5 * 0.25 * 0.0625 = 0.78125
+        assert_eq!(fee, dec!(0.78125));
+    }
+
+    #[test]
+    fn test_fee_calculation_matches_core_exactly() {
+        use polybot_core::types::{calculate_fee, calculate_fee_for_category, FeeCategory};
+
+        // Verify the crypto fee formula at multiple price points
+        for (price_cents, expected_nonzero) in [(25, true), (50, true), (75, true), (0, false), (100, false)] {
+            let price = Decimal::new(price_cents, 2);
+            let quantity = dec!(100);
+            let fee_default = calculate_fee(price, quantity);
+            let fee_explicit = calculate_fee_for_category(price, quantity, FeeCategory::Crypto);
+
+            assert_eq!(
+                fee_default, fee_explicit,
+                "calculate_fee and calculate_fee_for_category(Crypto) must match at price={}",
+                price
+            );
+
+            if expected_nonzero {
+                assert!(
+                    fee_default > Decimal::ZERO,
+                    "fee should be > 0 at price={}",
+                    price
+                );
+            }
+        }
+    }
 }

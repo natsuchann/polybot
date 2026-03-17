@@ -505,4 +505,209 @@ mod tests {
         sampler.update("a", 1.5);
         assert!(sampler.arms["a"].total_reward <= 2.0);
     }
+
+    // --- Explore vs exploit ---
+
+    #[test]
+    fn test_explore_uniform_with_no_data() {
+        // With no prior data (uniform Beta(1,1)), selections should be roughly uniform
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        let mut sampler = ThompsonSampler::new(0.999, 12345);
+        sampler.add_arm("a");
+        sampler.add_arm("b");
+        sampler.add_arm("c");
+
+        for _ in 0..300 {
+            let selected = sampler.select().unwrap();
+            *counts.entry(selected).or_insert(0) += 1;
+        }
+
+        // Each arm should be selected at least 30 times out of 300 (>10%)
+        for (arm, count) in &counts {
+            assert!(
+                *count > 30,
+                "arm {} selected only {} times out of 300 — not exploring enough",
+                arm,
+                count
+            );
+        }
+    }
+
+    // --- Exploit after many wins ---
+
+    #[test]
+    fn test_exploit_after_many_wins() {
+        let mut sampler = ThompsonSampler::new(0.999, 42);
+        sampler.add_arm("winner");
+        sampler.add_arm("loser");
+
+        // Give "winner" 50 wins, "loser" 50 losses
+        for _ in 0..50 {
+            sampler.update("winner", 1.0);
+            sampler.update("loser", 0.0);
+        }
+
+        let mut winner_count = 0;
+        for _ in 0..100 {
+            if sampler.select().unwrap() == "winner" {
+                winner_count += 1;
+            }
+        }
+
+        assert!(
+            winner_count > 80,
+            "winner should be selected most of the time, got {}/100",
+            winner_count
+        );
+    }
+
+    // --- Discount factor ---
+
+    #[test]
+    fn test_discount_recent_wins_dominate() {
+        let mut sampler = ThompsonSampler::new(0.5, 42); // heavy discount
+        sampler.add_arm("old_winner");
+        sampler.add_arm("new_winner");
+
+        // "old_winner" gets early wins
+        for _ in 0..20 {
+            sampler.update("old_winner", 1.0);
+            sampler.update("new_winner", 0.0);
+        }
+
+        // Now "new_winner" gets recent wins
+        for _ in 0..20 {
+            sampler.update("old_winner", 0.0);
+            sampler.update("new_winner", 1.0);
+        }
+
+        let best = sampler.best_arm().unwrap();
+        assert_eq!(
+            best, "new_winner",
+            "with heavy discount, arm with recent wins should dominate"
+        );
+    }
+
+    // --- Alpha/beta floor ---
+
+    #[test]
+    fn test_alpha_beta_floor_after_many_losses() {
+        let mut sampler = ThompsonSampler::new(0.5, 42); // heavy discount
+        sampler.add_arm("a");
+
+        for _ in 0..100 {
+            sampler.update("a", 0.0);
+        }
+
+        let arm = &sampler.arms["a"];
+        assert!(
+            arm.alpha >= 0.05,
+            "alpha should not drop below 0.05, got {}",
+            arm.alpha
+        );
+        assert!(
+            arm.beta_param >= 0.05,
+            "beta should not drop below 0.05, got {}",
+            arm.beta_param
+        );
+    }
+
+    // --- New arm added mid-experiment ---
+
+    #[test]
+    fn test_add_arm_mid_experiment() {
+        let mut sampler = ThompsonSampler::new(0.999, 42);
+        sampler.add_arm("a");
+
+        for _ in 0..20 {
+            sampler.update("a", 1.0);
+        }
+
+        // Add new arm mid-experiment
+        sampler.add_arm("b");
+        assert_eq!(sampler.arms.len(), 2);
+
+        // Should still be able to select and update
+        let selected = sampler.select().unwrap();
+        assert!(selected == "a" || selected == "b");
+
+        sampler.update("b", 1.0);
+        assert_eq!(sampler.arms["b"].pulls, 1);
+    }
+
+    // --- Single arm ---
+
+    #[test]
+    fn test_single_arm_always_selected() {
+        let mut sampler = ThompsonSampler::new(0.999, 42);
+        sampler.add_arm("only");
+
+        for _ in 0..50 {
+            let selected = sampler.select().unwrap();
+            assert_eq!(selected, "only");
+        }
+    }
+
+    // --- All arms equal ---
+
+    #[test]
+    fn test_all_arms_equal_roughly_uniform() {
+        let mut sampler = ThompsonSampler::new(0.999, 42);
+        sampler.add_arm("a");
+        sampler.add_arm("b");
+        sampler.add_arm("c");
+
+        // Give all arms identical rewards
+        for _ in 0..30 {
+            sampler.update("a", 0.5);
+            sampler.update("b", 0.5);
+            sampler.update("c", 0.5);
+        }
+
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for _ in 0..300 {
+            let selected = sampler.select().unwrap();
+            *counts.entry(selected).or_insert(0) += 1;
+        }
+
+        // Each arm should be selected at least 40 times (>13%)
+        for (arm, count) in &counts {
+            assert!(
+                *count > 40,
+                "arm {} selected only {} times — should be roughly uniform",
+                arm,
+                count
+            );
+        }
+    }
+
+    // --- Reward boundary cases ---
+
+    #[test]
+    fn test_reward_boundary_zero() {
+        let mut sampler = ThompsonSampler::new(0.999, 42);
+        sampler.add_arm("a");
+
+        sampler.update("a", 0.0);
+
+        let arm = &sampler.arms["a"];
+        // reward=0.0: alpha gets +0.0 (after discount), beta gets +1.0
+        assert!(arm.beta_param > arm.alpha, "beta should be larger after 0.0 reward");
+        assert_eq!(arm.pulls, 1);
+        assert!((arm.total_reward - 0.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_reward_boundary_one() {
+        let mut sampler = ThompsonSampler::new(0.999, 42);
+        sampler.add_arm("a");
+
+        sampler.update("a", 1.0);
+
+        let arm = &sampler.arms["a"];
+        // reward=1.0: alpha gets +1.0, beta gets +0.0 (after discount)
+        assert!(arm.alpha > arm.beta_param, "alpha should be larger after 1.0 reward");
+        assert_eq!(arm.pulls, 1);
+        assert!((arm.total_reward - 1.0).abs() < 1e-10);
+    }
 }

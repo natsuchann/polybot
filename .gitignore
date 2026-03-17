@@ -43,3 +43,12 @@ models/
 *.pt
 *.onnx
 *.pkl
+
+# Trade history
+**/trades.jsonl
+
+# Reports (local analysis output)
+reports/
+
+# Claude Code settings
+.claude/

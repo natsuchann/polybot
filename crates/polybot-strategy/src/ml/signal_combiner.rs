@@ -416,4 +416,185 @@ mod tests {
             "probability should be clamped"
         );
     }
+
+    // --- Numerical stability tests ---
+
+    #[test]
+    fn test_numerical_stability_boundary_probabilities() {
+        // Weight updates with probability = 0.0, 0.5, 1.0
+        let mut stacker = BayesianStacker::with_params(1.0, 1.0);
+
+        let signals_zero = vec![SignalSource::new("src", 1.0, 0.0, 0.8)];
+        stacker.update_weights(&signals_zero, 1.0);
+        let w = stacker.weights["src"];
+        assert!(w.is_finite(), "weight should be finite after prob=0.0 update: {}", w);
+
+        let mut stacker = BayesianStacker::with_params(1.0, 1.0);
+        let signals_half = vec![SignalSource::new("src", 1.0, 0.5, 0.8)];
+        stacker.update_weights(&signals_half, 1.0);
+        let w = stacker.weights["src"];
+        assert!(w.is_finite(), "weight should be finite after prob=0.5 update: {}", w);
+
+        let mut stacker = BayesianStacker::with_params(1.0, 1.0);
+        let signals_one = vec![SignalSource::new("src", 1.0, 1.0, 0.8)];
+        stacker.update_weights(&signals_one, 0.0);
+        let w = stacker.weights["src"];
+        assert!(w.is_finite(), "weight should be finite after prob=1.0 update: {}", w);
+    }
+
+    #[test]
+    fn test_numerical_stability_1000_consecutive_updates() {
+        let mut stacker = BayesianStacker::with_params(0.1, 1.0);
+        let signals = vec![
+            SignalSource::new("a", 0.5, 0.7, 0.8),
+            SignalSource::new("b", 0.5, 0.3, 0.6),
+        ];
+
+        for i in 0..1000 {
+            let outcome = if i % 3 == 0 { 0.0 } else { 1.0 };
+            stacker.update_weights(&signals, outcome);
+
+            for (name, &w) in &stacker.weights {
+                assert!(
+                    w.is_finite() && !w.is_nan(),
+                    "weight for {} is NaN/Inf after {} updates: {}",
+                    name,
+                    i + 1,
+                    w
+                );
+            }
+        }
+    }
+
+    // --- Weight convergence tests ---
+
+    #[test]
+    fn test_weight_convergence_correct_source_increases() {
+        let mut stacker = BayesianStacker::with_params(1.0, 1.0);
+        let signals = vec![
+            SignalSource::new("good", 0.5, 0.9, 0.8),
+            SignalSource::new("bad", 0.5, 0.1, 0.8),
+        ];
+
+        // Outcome is always 1.0, so "good" (predicting 0.9) should gain weight
+        for _ in 0..50 {
+            stacker.update_weights(&signals, 1.0);
+        }
+
+        let good_w = stacker.weights["good"];
+        let bad_w = stacker.weights["bad"];
+        assert!(
+            good_w > bad_w * 5.0,
+            "after many correct predictions, good source should dominate: good={}, bad={}",
+            good_w,
+            bad_w
+        );
+    }
+
+    // --- Weight normalization tests ---
+
+    #[test]
+    fn test_weight_normalization_always_sums_to_one() {
+        let mut stacker = BayesianStacker::with_params(0.5, 1.0);
+        let signals = vec![
+            SignalSource::new("a", 0.33, 0.8, 0.7),
+            SignalSource::new("b", 0.33, 0.3, 0.5),
+            SignalSource::new("c", 0.34, 0.6, 0.9),
+        ];
+
+        for outcome in &[0.0, 0.2, 0.5, 0.8, 1.0] {
+            stacker.update_weights(&signals, *outcome);
+            let total: f64 = stacker.weights.values().sum();
+            assert!(
+                (total - 1.0).abs() < 1e-6,
+                "weights should sum to 1.0 after outcome={}, got {}",
+                outcome,
+                total
+            );
+        }
+    }
+
+    // --- Combine edge cases ---
+
+    #[test]
+    fn test_combine_empty_returns_half() {
+        let stacker = BayesianStacker::new();
+        let result = stacker.combine(&[]);
+        assert!(
+            (result.probability - 0.5).abs() < 1e-10,
+            "empty signals should return 0.5, got {}",
+            result.probability
+        );
+    }
+
+    #[test]
+    fn test_combine_single_signal_returns_that_probability() {
+        let stacker = BayesianStacker::new();
+        let signals = vec![SignalSource::new("only", 1.0, 0.73, 0.85)];
+        let result = stacker.combine(&signals);
+        assert!(
+            (result.probability - 0.73).abs() < 1e-10,
+            "single signal should return its probability, got {}",
+            result.probability
+        );
+    }
+
+    #[test]
+    fn test_combine_all_signals_agree_high() {
+        let stacker = BayesianStacker::new();
+        let signals = vec![
+            SignalSource::new("a", 0.25, 0.9, 0.8),
+            SignalSource::new("b", 0.25, 0.9, 0.8),
+            SignalSource::new("c", 0.25, 0.9, 0.8),
+            SignalSource::new("d", 0.25, 0.9, 0.8),
+        ];
+        let result = stacker.combine(&signals);
+        assert!(
+            result.probability > 0.85,
+            "all signals at 0.9 should produce combined > 0.85, got {}",
+            result.probability
+        );
+    }
+
+    #[test]
+    fn test_combine_all_signals_disagree() {
+        let stacker = BayesianStacker::new();
+        let signals = vec![
+            SignalSource::new("a", 0.25, 0.1, 0.8),
+            SignalSource::new("b", 0.25, 0.9, 0.8),
+            SignalSource::new("c", 0.25, 0.1, 0.8),
+            SignalSource::new("d", 0.25, 0.9, 0.8),
+        ];
+        let result = stacker.combine(&signals);
+        assert!(
+            (result.probability - 0.5).abs() < 0.05,
+            "disagreeing signals should produce ~0.5, got {}",
+            result.probability
+        );
+    }
+
+    // --- Adversarial source test ---
+
+    #[test]
+    fn test_adversarial_source_weight_decreases() {
+        let mut stacker = BayesianStacker::with_params(1.0, 1.0);
+
+        // "wrong" always predicts the opposite of the outcome
+        for _ in 0..100 {
+            let signals = vec![
+                SignalSource::new("right", 0.5, 0.9, 0.8),
+                SignalSource::new("wrong", 0.5, 0.1, 0.8),
+            ];
+            stacker.update_weights(&signals, 1.0);
+        }
+
+        let right_w = stacker.weights["right"];
+        let wrong_w = stacker.weights["wrong"];
+        assert!(
+            wrong_w < 0.01,
+            "adversarial source weight should decrease toward minimum: right={}, wrong={}",
+            right_w,
+            wrong_w
+        );
+    }
 }

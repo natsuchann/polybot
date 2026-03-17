@@ -788,6 +788,51 @@ impl Bot {
             return true;
         }
 
+        // Check inventory concentration: aggregate exposure per market
+        let market_exposure: f64 = self
+            .positions
+            .iter()
+            .filter(|entry| entry.key().ends_with(&format!(":{}", signal.market_id)))
+            .map(|entry| {
+                let pos = entry.value();
+                rust_decimal::prelude::ToPrimitive::to_f64(
+                    &(pos.avg_entry_price * pos.quantity.abs()),
+                )
+                .unwrap_or(0.0)
+            })
+            .sum();
+        let market_concentration_pct =
+            ((market_exposure + signal_exposure) / self.config.trading.max_exposure_usd) * 100.0;
+        if market_concentration_pct > self.config.risk.inventory_limit_pct {
+            warn!(
+                market_id = %signal.market_id,
+                concentration_pct = market_concentration_pct,
+                limit = self.config.risk.inventory_limit_pct,
+                "bot.would_exceed_inventory_limit"
+            );
+            return true;
+        }
+        if market_concentration_pct > self.config.risk.inventory_warn_pct {
+            warn!(
+                market_id = %signal.market_id,
+                concentration_pct = market_concentration_pct,
+                warn_threshold = self.config.risk.inventory_warn_pct,
+                "bot.inventory_concentration_warning"
+            );
+        }
+
+        // Check max position size as % of portfolio
+        let position_pct = (signal_exposure / self.config.trading.max_exposure_usd) * 100.0;
+        if position_pct > self.config.trading.max_position_pct {
+            warn!(
+                position_pct = position_pct,
+                limit = self.config.trading.max_position_pct,
+                market_id = %signal.market_id,
+                "bot.would_exceed_max_position_pct"
+            );
+            return true;
+        }
+
         // Check max positions
         if self.positions.len() as u32 >= self.config.trading.max_positions {
             // Only block if this is a new position key
@@ -807,8 +852,23 @@ impl Bot {
 
     /// Execute a signal in paper mode: immediate fill at signal price.
     fn execute_paper_trade(&self, signal: &StrategySignal) -> BotTrade {
-        let price = Decimal::try_from(signal.price).unwrap_or(Decimal::ZERO);
-        let quantity = Decimal::try_from(signal.quantity).unwrap_or(Decimal::ONE);
+        let price = match Decimal::try_from(signal.price) {
+            Ok(p) if p > Decimal::ZERO && p <= Decimal::ONE => p,
+            _ => {
+                warn!(
+                    price = signal.price,
+                    market_id = %signal.market_id,
+                    "bot.paper_trade_invalid_price, using signal price clamped"
+                );
+                // Clamp to valid range rather than using ZERO which breaks P&L
+                Decimal::try_from(signal.price.clamp(0.01, 0.99))
+                    .unwrap_or(Decimal::new(50, 2)) // 0.50 as last resort
+            }
+        };
+        let quantity = match Decimal::try_from(signal.quantity) {
+            Ok(q) if q > Decimal::ZERO => q,
+            _ => Decimal::ONE,
+        };
 
         // Conservative: uses crypto fee model (exponent=2) for all markets.
         // Sports markets have lower fees (exponent=1) but overstating is safer for risk management.
@@ -991,12 +1051,39 @@ impl Bot {
                         // Filter out low-quality markets: require minimum volume and
                         // valid prices (not 0 or 1 extremes which indicate resolved/dead markets)
                         let min_vol = self.config.trading.max_exposure_usd * 5.0; // 5x exposure as min volume
+                        let max_resolution_days = self
+                            .config
+                            .market_selection
+                            .as_ref()
+                            .and_then(|v| v.get("max_days_to_resolution"))
+                            .and_then(|v| v.as_float());
+                        let now = Utc::now();
                         gms.into_iter()
                             .filter(|m| {
                                 m.volume >= min_vol
                                     && m.yes_price > 0.02
                                     && m.yes_price < 0.98
                                     && m.liquidity > 500.0
+                            })
+                            .filter(|m| {
+                                // Filter by max resolution time if configured
+                                let Some(max_days) = max_resolution_days else {
+                                    return true;
+                                };
+                                let expiry = chrono::DateTime::parse_from_rfc3339(&m.end_date)
+                                    .map(|dt| dt.with_timezone(&Utc))
+                                    .or_else(|_| {
+                                        chrono::NaiveDate::parse_from_str(&m.end_date, "%Y-%m-%d")
+                                            .map(|d| d.and_hms_opt(23, 59, 59).unwrap().and_utc())
+                                    })
+                                    .ok();
+                                match expiry {
+                                    Some(exp) => {
+                                        let days_until = (exp - now).num_seconds() as f64 / 86400.0;
+                                        days_until <= max_days && days_until > 0.0
+                                    }
+                                    None => false, // skip markets with no parseable end date
+                                }
                             })
                             .collect::<Vec<_>>()
                     }
@@ -1024,7 +1111,13 @@ impl Bot {
                     no_price: gm.no_price,
                     volume: gm.volume,
                     liquidity: gm.liquidity,
-                    expiry: None,
+                    expiry: chrono::DateTime::parse_from_rfc3339(&gm.end_date)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .or_else(|_| {
+                            chrono::NaiveDate::parse_from_str(&gm.end_date, "%Y-%m-%d")
+                                .map(|d| d.and_hms_opt(23, 59, 59).unwrap().and_utc())
+                        })
+                        .ok(),
                     category: gm.category.clone(),
                     platform: gm.platform.clone(),
                     fee_category: polybot_core::types::FeeCategory::default(),
@@ -1305,8 +1398,18 @@ impl Bot {
 
                 // Apply Kelly sizing: scale quantity by Kelly fraction
                 let mut sized_signal = signal.clone();
+                // Kelly sizing: exposure = price * qty, so qty = (exposure * kelly) / price
+                // Guard: skip signals with sub-penny prices (likely data errors)
+                if signal.price < 0.01 {
+                    debug!(
+                        price = signal.price,
+                        market_id = %signal.market_id,
+                        "bot.signal_skipped_sub_penny_price"
+                    );
+                    continue;
+                }
                 let base_qty =
-                    self.config.trading.max_exposure_usd * kelly_scale / signal.price.max(0.01);
+                    self.config.trading.max_exposure_usd * kelly_scale / signal.price;
                 sized_signal.quantity = base_qty.max(1.0);
 
                 // Execute based on mode
@@ -1385,7 +1488,7 @@ impl Bot {
                                         side: side_str.to_string(),
                                         price: order.price,
                                         quantity: order.quantity,
-                                        fee: Decimal::ZERO,
+                                        fee: polybot_core::types::calculate_fee(order.price, order.quantity),
                                         pnl: 0.0,
                                         predicted_probability: sized_signal.strength,
                                         timestamp: Utc::now(),
@@ -1737,15 +1840,23 @@ impl Bot {
             }
         }
 
-        // Reset drift flag after 10 consecutive non-drift observations
-        if self.drift_active.load(Ordering::SeqCst) {
-            let trades = self.trades.read().await;
-            if trades.len() >= 10 {
-                let recent_ok = trades.iter().rev().take(10).all(|t| t.pnl.abs() < self.config.trading.max_exposure_usd * 0.1);
-                if recent_ok {
-                    self.drift_active.store(false, Ordering::SeqCst);
-                    info!("bot.drift_cleared — resuming normal gate threshold");
-                }
+        // Reset drift flag: consult ADWIN's own state rather than an arbitrary heuristic.
+        // Only clear drift if ADWIN no longer detects a distribution shift.
+        if self.drift_active.load(Ordering::SeqCst)
+            && let Some(ref drift_lock) = self.drift_monitor
+        {
+            let drift = drift_lock.read().await;
+            // ADWIN's window mean near 0.5 (neutral) and sufficient window size
+            // indicate the distribution has stabilized.
+            let mean = drift.mean();
+            let stable = (mean - 0.5).abs() < 0.1 && drift.window_size() >= 10;
+            if stable {
+                self.drift_active.store(false, Ordering::SeqCst);
+                info!(
+                    window_mean = format!("{:.4}", mean).as_str(),
+                    window_size = drift.window_size(),
+                    "bot.drift_cleared — ADWIN stable, resuming normal gate threshold"
+                );
             }
         }
 

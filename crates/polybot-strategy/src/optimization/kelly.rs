@@ -288,4 +288,153 @@ mod tests {
         // avg_win = 0 -> half_kelly returns 0
         assert_eq!(frac, 0.0);
     }
+
+    // --- All wins: Kelly = high fraction ---
+
+    #[test]
+    fn test_dynamic_kelly_all_wins_high_fraction() {
+        let trades = vec![10.0, 8.0, 12.0, 9.0, 11.0, 7.0, 13.0];
+        let frac = dynamic_kelly(&trades, 100);
+        // 100% win rate with positive avg_win → Kelly should be high
+        assert!(
+            frac > 0.3,
+            "all wins should produce a high Kelly fraction, got {}",
+            frac
+        );
+    }
+
+    // --- All losses: Kelly = 0 ---
+
+    #[test]
+    fn test_dynamic_kelly_all_losses_zero() {
+        let trades = vec![-5.0, -3.0, -7.0, -2.0, -4.0, -6.0];
+        let frac = dynamic_kelly(&trades, 100);
+        assert_eq!(
+            frac, 0.0,
+            "all losses should produce Kelly = 0, got {}",
+            frac
+        );
+    }
+
+    // --- 50/50 near zero ---
+
+    #[test]
+    fn test_dynamic_kelly_fifty_fifty_near_zero() {
+        // 50% win rate, equal avg_win and avg_loss → edge is zero
+        let trades = vec![1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
+        let frac = dynamic_kelly(&trades, 100);
+        assert!(
+            frac < 0.01,
+            "50/50 with equal win/loss should produce Kelly near 0, got {}",
+            frac
+        );
+    }
+
+    // --- Single trade: handles gracefully ---
+
+    #[test]
+    fn test_dynamic_kelly_single_trade() {
+        let trades = vec![5.0];
+        let frac = dynamic_kelly(&trades, 100);
+        // Less than 5 trades → returns 0.0
+        assert_eq!(
+            frac, 0.0,
+            "single trade should return 0 (too few), got {}",
+            frac
+        );
+    }
+
+    // --- Empty trades: returns fallback ---
+
+    #[test]
+    fn test_dynamic_kelly_empty_trades_fallback() {
+        let frac = dynamic_kelly(&[], 100);
+        assert_eq!(frac, 0.0, "empty trades should return 0.0");
+    }
+
+    // --- Large win / small loss: positive Kelly ---
+
+    #[test]
+    fn test_dynamic_kelly_large_win_small_loss() {
+        // 50% win rate, but wins are much larger than losses
+        let trades = vec![10.0, -1.0, 10.0, -1.0, 10.0, -1.0, 10.0, -1.0, 10.0, -1.0];
+        let frac = dynamic_kelly(&trades, 100);
+        assert!(
+            frac > 0.1,
+            "large win / small loss should produce positive Kelly, got {}",
+            frac
+        );
+    }
+
+    // --- Small win / large loss: Kelly near 0 ---
+
+    #[test]
+    fn test_dynamic_kelly_small_win_large_loss() {
+        // 50% win rate, but losses are much larger than wins
+        let trades = vec![1.0, -10.0, 1.0, -10.0, 1.0, -10.0, 1.0, -10.0, 1.0, -10.0];
+        let frac = dynamic_kelly(&trades, 100);
+        assert!(
+            frac < 0.01,
+            "small win / large loss should produce Kelly near 0, got {}",
+            frac
+        );
+    }
+
+    // --- Window sliding: exactly 100 trades ---
+
+    #[test]
+    fn test_dynamic_kelly_window_sliding() {
+        // 200 trades: first 100 are all losses, last 100 are all wins.
+        // With window=100, only the last 100 (all wins) should be used.
+        let mut trades: Vec<f64> = vec![-5.0; 100];
+        trades.extend(vec![5.0; 100]);
+
+        let frac = dynamic_kelly(&trades, 100);
+        assert!(
+            frac > 0.3,
+            "window=100 should only see the recent wins, Kelly should be high, got {}",
+            frac
+        );
+
+        // Compare with full window — should be lower (diluted by old losses)
+        let frac_full = dynamic_kelly(&trades, 200);
+        assert!(
+            frac > frac_full,
+            "windowed Kelly ({}) should be higher than full-window Kelly ({})",
+            frac,
+            frac_full
+        );
+    }
+
+    // --- Negative prices in P&L array ---
+
+    #[test]
+    fn test_dynamic_kelly_negative_pnl_values() {
+        // All negative P&L values (all losses) should not panic
+        let trades = vec![-100.0, -50.0, -200.0, -10.0, -75.0, -30.0];
+        let frac = dynamic_kelly(&trades, 100);
+        assert_eq!(frac, 0.0, "all negative P&L should produce Kelly = 0");
+        assert!(frac.is_finite(), "should produce finite value");
+    }
+
+    #[test]
+    fn test_half_kelly_all_wins_high() {
+        // Perfect win rate, good ratio → high Kelly
+        let frac = half_kelly(1.0, 5.0, 1.0);
+        assert!(
+            frac > 0.3,
+            "perfect win rate should produce high Kelly, got {}",
+            frac
+        );
+    }
+
+    #[test]
+    fn test_dynamic_kelly_mixed_with_zeros() {
+        // Some zero P&L trades (breakeven) — counted as losses by the filter (t <= 0.0)
+        let trades = vec![5.0, 0.0, 3.0, 0.0, 4.0, 0.0, 2.0];
+        let frac = dynamic_kelly(&trades, 100);
+        // 4 wins, 3 "losses" (zeros). win_rate ~ 0.57
+        assert!(frac >= 0.0, "should handle zero P&L gracefully, got {}", frac);
+        assert!(frac.is_finite());
+    }
 }

@@ -155,7 +155,7 @@ impl PolymarketWsClient {
                             "failed to connect after {MAX_RECONNECT_ATTEMPTS} attempts"
                         ));
                     }
-                    let delay = RECONNECT_BASE_DELAY_MS * 2u64.pow(attempt - 1);
+                    let delay = (RECONNECT_BASE_DELAY_MS * 2u64.pow((attempt - 1).min(5))).min(30_000);
                     warn!(
                         attempt,
                         max = MAX_RECONNECT_ATTEMPTS,

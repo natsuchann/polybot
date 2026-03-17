@@ -180,8 +180,8 @@ mod tests {
         assert_eq!(trade.side, OrderSide::Buy);
         assert_eq!(trade.price, dec!(0.65));
         assert_eq!(trade.quantity, dec!(50));
-        // fee = 50 * 0.25 * (0.65 * 0.35)^2 = 50 * 0.25 * 0.05175625 = 0.646953125
-        assert_eq!(trade.fee, dec!(0.646953125));
+        // fee = 50 * 0.65 * 0.25 * (0.65 * 0.35)^2 = 32.5 * 0.25 * 0.05175625 = 0.420519531250
+        assert_eq!(trade.fee, dec!(0.420519531250));
     }
 
     #[test]

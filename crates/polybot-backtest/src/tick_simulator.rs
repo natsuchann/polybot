@@ -12,7 +12,7 @@
 //! happen at specific points in time based on the state at that moment,
 //! and exits happen when conditions are met on subsequent ticks.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde::Serialize;
 use tracing::info;
@@ -155,11 +155,11 @@ fn update_state_with_tick(state: &mut LiveMarketState, tick: &TradeTick, yes_nor
     state.last_trade_ts = tick.timestamp;
 
     if state.recent_trade_timestamps.len() >= MAX_RECENT_TS {
-        state.recent_trade_timestamps.remove(0);
+        state.recent_trade_timestamps.pop_front();
     }
     state
         .recent_trade_timestamps
-        .push(tick.timestamp as f64 / 1000.0);
+        .push_back(tick.timestamp as f64 / 1000.0);
 
     if tick.side == "BUY" {
         state.buy_volume_usd += tick.usd_amount;
@@ -178,9 +178,9 @@ fn update_state_with_tick(state: &mut LiveMarketState, tick: &TradeTick, yes_nor
             }
             state.yes_trade_count += 1;
             if state.recent_yes_prices.len() >= MAX_RECENT_PRICES {
-                state.recent_yes_prices.remove(0);
+                state.recent_yes_prices.pop_front();
             }
-            state.recent_yes_prices.push(tick.price);
+            state.recent_yes_prices.push_back(tick.price);
 
             if yes_normalized && tick.price > 0.0 && tick.price < 1.0 {
                 let no_price = 1.0 - tick.price;
@@ -227,8 +227,8 @@ fn new_empty_state(tick: &TradeTick) -> LiveMarketState {
         n_trades: 0,
         first_trade_ts: tick.timestamp,
         last_trade_ts: tick.timestamp,
-        recent_yes_prices: Vec::new(),
-        recent_trade_timestamps: Vec::new(),
+        recent_yes_prices: VecDeque::new(),
+        recent_trade_timestamps: VecDeque::new(),
         question: String::new(),
     }
 }

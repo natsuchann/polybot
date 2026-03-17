@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -27,6 +28,9 @@ pub struct FilterCriteria {
     pub min_liquidity: f64,
     #[serde(default)]
     pub min_composite_score: f64,
+    /// Maximum days until market resolution. Markets resolving later are excluded.
+    #[serde(default)]
+    pub max_days_to_resolution: Option<f64>,
 }
 
 /// Enforces strategy-level config filters at runtime.
@@ -107,6 +111,16 @@ impl MarketFilter {
                             .get("min_composite_score")
                             .and_then(|v| v.as_f64())
                             .unwrap_or(0.0),
+                        max_days_to_resolution: strat_obj
+                            .get("max_days_to_resolution")
+                            .and_then(|v| v.as_f64())
+                            .or_else(|| {
+                                // Fall back to global market_selection default
+                                config
+                                    .get("market_selection")
+                                    .and_then(|v| v.get("max_days_to_resolution"))
+                                    .and_then(|v| v.as_f64())
+                            }),
                     },
                 );
             }
@@ -201,6 +215,35 @@ impl MarketFilter {
                 "market_filtered"
             );
             return false;
+        }
+
+        // Max days to resolution
+        if let Some(max_days) = criteria.max_days_to_resolution {
+            match market.expiry {
+                Some(exp) => {
+                    let days_until = (exp - Utc::now()).num_seconds() as f64 / 86400.0;
+                    if days_until > max_days || days_until <= 0.0 {
+                        debug!(
+                            market_id = market.market_id.as_str(),
+                            strategy = strategy,
+                            days_until = days_until,
+                            max_days = max_days,
+                            reason = "resolution_too_far",
+                            "market_filtered"
+                        );
+                        return false;
+                    }
+                }
+                None => {
+                    debug!(
+                        market_id = market.market_id.as_str(),
+                        strategy = strategy,
+                        reason = "no_expiry_date",
+                        "market_filtered"
+                    );
+                    return false;
+                }
+            }
         }
 
         true
@@ -481,6 +524,98 @@ mod tests {
         assert!(!MarketFilter::is_fee_free(&m));
     }
 
+    // --- Resolution time filtering ---
+
+    fn make_market_with_expiry(
+        market_id: &str,
+        category: &str,
+        volume: f64,
+        liquidity: f64,
+        expiry: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Market {
+        Market {
+            market_id: market_id.to_string(),
+            question: "Test?".to_string(),
+            yes_price: 0.5,
+            no_price: 0.5,
+            volume,
+            liquidity,
+            expiry,
+            category: category.to_string(),
+            platform: "polymarket".to_string(),
+            fee_category: polybot_core::types::FeeCategory::default(),
+            metadata: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_max_days_to_resolution_passes() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "max_days_to_resolution": 7.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+        // Market resolves in 3 days — should pass
+        let expiry = chrono::Utc::now() + chrono::Duration::days(3);
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry));
+        assert!(filter.passes(&m, "test_strat", None));
+    }
+
+    #[test]
+    fn test_max_days_to_resolution_fails_too_far() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "max_days_to_resolution": 7.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+        // Market resolves in 30 days — should fail
+        let expiry = chrono::Utc::now() + chrono::Duration::days(30);
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry));
+        assert!(!filter.passes(&m, "test_strat", None));
+    }
+
+    #[test]
+    fn test_max_days_to_resolution_fails_already_expired() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "max_days_to_resolution": 7.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+        // Market already expired yesterday — should fail
+        let expiry = chrono::Utc::now() - chrono::Duration::days(1);
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry));
+        assert!(!filter.passes(&m, "test_strat", None));
+    }
+
+    #[test]
+    fn test_max_days_to_resolution_fails_no_expiry() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "max_days_to_resolution": 7.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+        // No expiry date — should fail when filter is active
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, None);
+        assert!(!filter.passes(&m, "test_strat", None));
+    }
+
+    #[test]
+    fn test_no_max_days_config_allows_no_expiry() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "min_volume": 0.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+        // No max_days_to_resolution configured — should pass regardless
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, None);
+        assert!(filter.passes(&m, "test_strat", None));
+    }
+
     // --- filter_and_rank ---
 
     #[test]
@@ -572,5 +707,178 @@ mod tests {
         let filter = MarketFilter::new(&config);
         assert!(filter.get_criteria("test_strat").is_some());
         assert!(filter.get_criteria("unknown").is_none());
+    }
+
+    // --- max_days_to_resolution: exact boundary ---
+
+    #[test]
+    fn test_max_days_to_resolution_exact_boundary() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "max_days_to_resolution": 7.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+        // Market resolves in exactly 7 days — 7.0 days vs 7.0 max
+        // The check is `days_until > max_days`, so exactly 7.0 should pass.
+        // Use 7 days + a small buffer to account for test execution time.
+        let expiry = chrono::Utc::now() + chrono::Duration::days(7);
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry));
+        // days_until will be ~7.0 (slightly under due to execution time),
+        // which is <= 7.0, so it should pass.
+        assert!(
+            filter.passes(&m, "test_strat", None),
+            "market at exactly max_days boundary should pass"
+        );
+    }
+
+    // --- Combined filters: category + volume + resolution ---
+
+    #[test]
+    fn test_combined_filters_all_applied() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "target_categories": ["crypto"],
+                "min_volume": 1000.0,
+                "max_days_to_resolution": 30.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+
+        // Passes all: right category, enough volume, within resolution window
+        let expiry = chrono::Utc::now() + chrono::Duration::days(10);
+        let m_pass = make_market_with_expiry("m1", "crypto", 5000.0, 0.0, Some(expiry));
+        assert!(filter.passes(&m_pass, "test_strat", None));
+
+        // Fails category
+        let m_wrong_cat = make_market_with_expiry("m2", "politics", 5000.0, 0.0, Some(expiry));
+        assert!(!filter.passes(&m_wrong_cat, "test_strat", None));
+
+        // Fails volume
+        let m_low_vol = make_market_with_expiry("m3", "crypto", 500.0, 0.0, Some(expiry));
+        assert!(!filter.passes(&m_low_vol, "test_strat", None));
+
+        // Fails resolution (too far)
+        let far_expiry = chrono::Utc::now() + chrono::Duration::days(60);
+        let m_too_far = make_market_with_expiry("m4", "crypto", 5000.0, 0.0, Some(far_expiry));
+        assert!(!filter.passes(&m_too_far, "test_strat", None));
+    }
+
+    // --- Global max_days_to_resolution inherited by strategy ---
+
+    #[test]
+    fn test_global_max_days_inherited_when_not_overridden() {
+        let mut config = HashMap::new();
+        config.insert(
+            "strategies".to_string(),
+            serde_json::json!({
+                "test_strat": {
+                    "min_volume": 0.0
+                }
+            }),
+        );
+        config.insert(
+            "market_selection".to_string(),
+            serde_json::json!({
+                "max_days_to_resolution": 14.0
+            }),
+        );
+        let filter = MarketFilter::new(&config);
+
+        // Strategy doesn't set max_days_to_resolution, so global 14.0 is inherited
+        let criteria = filter.get_criteria("test_strat").unwrap();
+        assert!(
+            (criteria.max_days_to_resolution.unwrap() - 14.0).abs() < 1e-10,
+            "strategy should inherit global max_days_to_resolution"
+        );
+
+        // Market within 14 days passes
+        let expiry = chrono::Utc::now() + chrono::Duration::days(10);
+        let m_pass = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry));
+        assert!(filter.passes(&m_pass, "test_strat", None));
+
+        // Market beyond 14 days fails
+        let far_expiry = chrono::Utc::now() + chrono::Duration::days(20);
+        let m_fail = make_market_with_expiry("m2", "", 0.0, 0.0, Some(far_expiry));
+        assert!(!filter.passes(&m_fail, "test_strat", None));
+    }
+
+    // --- Per-strategy max_days_to_resolution overrides global ---
+
+    #[test]
+    fn test_per_strategy_max_days_overrides_global() {
+        let mut config = HashMap::new();
+        config.insert(
+            "strategies".to_string(),
+            serde_json::json!({
+                "test_strat": {
+                    "max_days_to_resolution": 5.0
+                }
+            }),
+        );
+        config.insert(
+            "market_selection".to_string(),
+            serde_json::json!({
+                "max_days_to_resolution": 30.0
+            }),
+        );
+        let filter = MarketFilter::new(&config);
+
+        // Strategy overrides global: should use 5.0, not 30.0
+        let criteria = filter.get_criteria("test_strat").unwrap();
+        assert!(
+            (criteria.max_days_to_resolution.unwrap() - 5.0).abs() < 1e-10,
+            "per-strategy max_days should override global"
+        );
+
+        // Market at 4 days passes (within 5)
+        let expiry_4d = chrono::Utc::now() + chrono::Duration::days(4);
+        let m_pass = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry_4d));
+        assert!(filter.passes(&m_pass, "test_strat", None));
+
+        // Market at 10 days fails (beyond per-strategy 5, even though global is 30)
+        let expiry_10d = chrono::Utc::now() + chrono::Duration::days(10);
+        let m_fail = make_market_with_expiry("m2", "", 0.0, 0.0, Some(expiry_10d));
+        assert!(!filter.passes(&m_fail, "test_strat", None));
+    }
+
+    // --- Market with expiry exactly now (days_until = 0) -> filtered out ---
+
+    #[test]
+    fn test_expiry_exactly_now_filtered_out() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "max_days_to_resolution": 7.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+
+        // Expiry is exactly now — days_until ~ 0, which is <= 0 -> filtered out
+        let expiry = chrono::Utc::now();
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry));
+        assert!(
+            !filter.passes(&m, "test_strat", None),
+            "market expiring exactly now should be filtered out (days_until <= 0)"
+        );
+    }
+
+    // --- Market with expiry 0.5 days from now -> passes within 7 days ---
+
+    #[test]
+    fn test_expiry_half_day_from_now_passes() {
+        let config = make_config(serde_json::json!({
+            "test_strat": {
+                "max_days_to_resolution": 7.0
+            }
+        }));
+        let filter = MarketFilter::new(&config);
+
+        // Expiry is 12 hours from now — days_until ~ 0.5, within (0, 7]
+        let expiry = chrono::Utc::now() + chrono::Duration::hours(12);
+        let m = make_market_with_expiry("m1", "", 0.0, 0.0, Some(expiry));
+        assert!(
+            filter.passes(&m, "test_strat", None),
+            "market expiring in 0.5 days should pass (within 7 days, > 0)"
+        );
     }
 }

@@ -1,198 +1,200 @@
 # Polybot
 
-<!-- CI badge placeholder: [![CI](https://github.com/teren/polybot/actions/workflows/ci.yml/badge.svg)](https://github.com/teren/polybot/actions) -->
+[![CI](https://github.com/teren/polybot/actions/workflows/ci.yml/badge.svg)](https://github.com/teren/polybot/actions/workflows/ci.yml)
 ![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange)
-![License MIT](https://img.shields.io/badge/license-MIT-green)
+![Tests](https://img.shields.io/badge/tests-1435%20passing-brightgreen)
+![License MIT](https://img.shields.io/badge/license-MIT-blue)
 
-> Autonomous trading bot for Polymarket prediction markets. Fully written in Rust -- strategies, backtesting, ML pipeline, data collection, execution, and WebSocket clients.
+Autonomous prediction market trading bot for [Polymarket](https://polymarket.com). Written entirely in Rust — strategies, backtesting, ML pipeline, data ingestion, order execution, and real-time WebSocket clients.
 
-## Features
+<br>
 
-- **20 signal generators** -- sub-dollar arb, longshot bias, neg-risk arb, correlation, smart money, volatility, VWAP divergence, Kalman edge, Hawkes informed, HMM regime, and more
-- **ML-gated execution** -- BayesianStacker combines multi-strategy signals per market, Thompson Sampling MAB learns strategy win rates, Kelly criterion sizes positions dynamically
-- **Backtesting** -- streaming tick simulator (handles 410M trades without OOM), walk-forward validation, Monte Carlo, parameter optimization
-- **3-tier data pipeline** -- pre-built historical datasets, REST bulk collector, live WebSocket
-- **Production infrastructure** -- Docker Compose with Redis, ClickHouse, Prometheus, and Grafana
-- **Risk management** -- kill switch, circuit breakers, exposure limits, inventory management, position reconciliation
-- **Zero-cost LLM inference** -- Groq (free API), Ollama (local), Cerebras (free API), ONNX Runtime (local)
-- **No GPU required** -- CPU-only ONNX and Ollama
+## Strategies
+
+Four validated, production-ready strategies with ML-gated signal execution:
+
+| Strategy | Mechanism | Sharpe | Edge Source |
+|---|---|---|---|
+| **Longshot Bias** | Sells NO on overpriced longshot outcomes | 12.14 | Behavioral mispricing in low-probability events |
+| **Correlation Arb** | Exploits implication violations across related markets | 17.25 | Logical pricing inconsistencies between correlated outcomes |
+| **NegRisk Arb** | Multi-outcome sum arbitrage (Σ outcomes ≠ $1.00) | 9.34 | Structural mispricing in NegRisk adapter markets |
+| **Sub-Dollar Arb** | YES + NO < $1.00 after fees | 6.51 | Pure mathematical arbitrage |
+
+<br>
 
 ## Architecture
 
 ```mermaid
 graph LR
-    subgraph External
-        PMW[Polymarket WebSocket]
-        BW[Binance WebSocket]
-        CLOB[Polymarket CLOB API]
+    subgraph Data Sources
+        PM[Polymarket API]
+        WS[Polymarket WebSocket]
+        BN[Binance WebSocket]
     end
 
-    subgraph Rust Workspace
-        WS[polybot-ws]
-        EX[polybot-execution]
+    subgraph polybot &ensp;·&ensp; Rust Workspace
         DATA[polybot-data]
         STRAT[polybot-strategy]
-        BT[polybot-backtest]
+        ML[ML Pipeline]
         BOT[polybot-bot]
+        EX[polybot-execution]
+        BT[polybot-backtest]
     end
 
-    subgraph Storage & Monitoring
-        CH[(ClickHouse)]
+    subgraph Infrastructure
         R[(Redis)]
-        PROM[Prometheus]
+        CH[(ClickHouse)]
+        PR[Prometheus]
         GF[Grafana]
     end
 
-    PMW -->|live orderbook/trades| WS
-    BW -->|spot delta reference| WS
-    WS --> DATA --> R
+    PM --> DATA
+    WS --> DATA
+    BN --> DATA
+    DATA --> R
     DATA --> CH
-    R --> STRAT --> BOT
-    BOT --> EX -->|EIP-712 signed orders| CLOB
-    BOT --> PROM --> GF
+    R --> STRAT
+    STRAT --> ML
+    ML --> BOT
+    BOT --> EX
+    EX -->|EIP-712 signed| PM
+    BOT --> PR --> GF
 ```
+
+<br>
+
+## Signal Pipeline
+
+Every loop iteration (1–2 seconds):
+
+```
+Market Data → 4 Signal Generators → Conflict Resolution → BayesianStacker
+→ ML Gate (threshold 0.50) → Thompson Sampling MAB → Kelly Sizing
+→ Risk Checks → Order Execution → P&L → Circuit Breaker / ADWIN Drift
+```
+
+- **BayesianStacker** — combines multi-strategy signals with online Bayesian weight updates
+- **Thompson Sampling MAB** — learns per-strategy win rates, boosts best-performing arm 1.3×
+- **ADWIN drift detection** — monitors P&L distribution, tightens ML gate +0.05 during regime shifts
+- **Kelly criterion** — regime-aware position sizing (5–15% of capital based on win rate)
+
+<br>
 
 ## Quick Start
 
 ```bash
 git clone https://github.com/teren/polybot.git && cd polybot
-cp .env.example .env          # fill in API keys (POLYMARKET_PRIVATE_KEY, GROQ_API_KEY)
+cp .env.example .env                    # configure API keys
 
-# Build
-cargo build
+cargo build --release                   # build workspace
+cd infra && docker compose up -d        # start Redis, ClickHouse, Prometheus, Grafana
 
-# Infrastructure
-cd infra && docker compose up -d && cd ..
-
-# Run
-make paper                    # start paper trading
-make backtest                 # run backtest suite
+cargo run --release --bin polybot \
+  -- -c config/flb.toml                 # start paper trading
 ```
 
-## Strategies
+Dashboard available at `http://localhost:8080`.
 
-| Strategy | Type | Data Source | Target Markets |
-|---|---|---|---|
-| Market Maker | Liquidity provision (Avellaneda-Stoikov) | Live orderbook | Crypto epochs |
-| Sub-Dollar Arb | YES+NO < $1 | Market prices | All (prefer fee-free) |
-| Correlation | Implication graph | Market prices | All categories |
-| Late Window | Epoch timing | Binance spot delta | Crypto epochs |
-| AI Arb | LLM ensemble | Groq/Ollama/Cerebras | Non-crypto (subjective) |
-| Cross-Platform | Polymarket vs Kalshi | Both APIs | Politics, Economics |
-| NegRisk Arb | Multi-outcome sum arbitrage | Market prices | NegRisk markets |
-| Longshot Bias | Favorite-longshot exploitation | Market prices, category data | Entertainment, World Events |
-| Oracle Window | UMA resolution window | Resolution state | Markets with UMA oracle |
-| Smart Money | On-chain wallet tracking | Blockchain data | All markets |
+<br>
 
-**Fee formula:** `fee = quantity * 0.25 * p * (1 - p)^2`
+## Backtesting
 
-## Configuration
+Tick-level simulator processes 410M+ trades from [HuggingFace datasets](https://huggingface.co/datasets/SII-WANGZJ/Polymarket_data):
 
-Three-tier TOML configuration:
+```bash
+# Streaming tick simulator (full dataset, constant memory)
+cargo run --release --bin run-backtest -- --tick-sim-streaming
 
-| File | Purpose |
-|---|---|
-| `config/base.toml` | Default settings for all modes |
-| `config/paper.toml` | Paper trading overrides |
-| `config/production.toml` | Live trading overrides |
+# Batch optimization + walk-forward + Monte Carlo
+cargo run --release --bin run-backtest -- --strategy all --optimize --walk-forward --monte-carlo 1000
+```
 
-Per-strategy configuration lives in `config/strategies/`.
+Download historical data:
+```bash
+huggingface-cli download SII-WANGZJ/Polymarket_data --local-dir data/hf_polymarket/
+```
 
-See the config files for the full reference of available options.
-
-## Data Pipeline
-
-Three-tier system for comprehensive market data:
-
-**Tier 1 -- HuggingFace datasets** (backtesting, primary source):
-- `data/hf_polymarket/markets.parquet` -- 538K markets with real resolution data (85MB)
-- `data/hf_polymarket/quant.parquet` -- 418M YES-normalized trades (29GB)
-- `data/hf_polymarket/trades.parquet` -- 418M raw trades with YES/NO distinction (29GB)
-- `data/hf_polymarket/users.parquet` -- wallet-level data for smart money analysis (29GB)
-- Download: `huggingface-cli download SII-WANGZJ/Polymarket_data --local-dir data/hf_polymarket/`
-
-**Tier 2 -- Smart REST collector** (daily refresh, streaming writes):
-- `crates/polybot-data/` -- Bulk collector with streaming batch Parquet writes
-- Bulk `/prices` endpoint for current prices (~N/100 requests instead of N)
-- Collects ALL active tokens with no volume filtering
-
-**Tier 3 -- Real-time WebSocket** (live trading):
-- `crates/polybot-ws/` -- Rust WebSocket clients for live Polymarket orderbook/trades and Binance spot data
-
-**Unified data loader** (`crates/polybot-data/`):
-- Auto source selection: local Parquet -> poly_data -> pmxt -> kaggle
-- Market, trade, orderbook, price, and resolution loading
+<br>
 
 ## Project Structure
 
 ```
-crates/                  # Rust workspace (all active code)
-  polybot-core/          # Shared types, config, errors, fee formula
-  polybot-ws/            # WebSocket clients (Polymarket + Binance) with reconnection
-  polybot-execution/     # Order engine (paper+live), EIP-712 signing, fees
-  polybot-data/          # API clients, feature eng, collectors, loader, storage
-  polybot-strategy/      # 12 strategies, ML pipeline (BayesianStacker, MAB, Kalman, HMM, Hawkes), risk, optimization
-  polybot-backtest/      # Streaming tick simulator, 20 signal generators, metrics, Monte Carlo, walk-forward
-  polybot-bot/           # ML-gated orchestrator, signal adapter, alerting, HTTP server, tournament
-  polybot-mcp/           # Custom trading MCP server
-infra/                   # Docker Compose + Grafana dashboards + Dockerfiles
-config/                  # TOML configuration (base/paper/production)
-scripts/                 # Data collection, backtesting, backup utilities
+crates/
+  polybot-core/          Shared types, config, errors, fee formula
+  polybot-ws/            WebSocket clients (Polymarket + Binance) with reconnection
+  polybot-execution/     Order engine (paper + live), EIP-712 signing
+  polybot-data/          API clients, data pipeline, collectors, loaders
+  polybot-strategy/      4 strategies, ML pipeline, market selection, optimization
+  polybot-backtest/      Tick simulator, signal generators, metrics, Monte Carlo
+  polybot-bot/           Orchestrator, signal adapter, alerting, HTTP server, tournament
+  polybot-mcp/           MCP server with trading tools
+frontend/                SvelteKit 5 dashboard (Apple-style light theme)
+infra/                   Docker Compose, Grafana dashboards, Dockerfiles
+config/                  TOML configuration (base → flb / production)
 ```
+
+<br>
+
+## Configuration
+
+Three-layer TOML with deep-merge inheritance:
+
+| File | Purpose |
+|---|---|
+| `config/base.toml` | Defaults — risk limits, fees, market selection, all 4 strategies |
+| `config/flb.toml` | Paper trading — relaxed thresholds for signal volume |
+| `config/production.toml` | Live trading — optimizer-calibrated parameters |
+
+Key parameters:
+```toml
+[market_selection]
+scan_interval_seconds = 5              # near-realtime opportunity scoring
+max_days_to_resolution = 5             # only trade short-horizon markets
+
+[strategies.longshot_bias]
+min_bias_bps = 200                     # minimum 2% mispricing to trade
+target_categories = ["Entertainment", "Crypto", "World Events", "Sports", "Science"]
+```
+
+<br>
+
+## Safety
+
+| System | Description |
+|---|---|
+| **Kill switch** | `POST /api/kill` — cancels all orders, halts execution |
+| **Circuit breaker** | Halts on: 5 consecutive losses, 10% daily loss, or 25% weekly loss |
+| **ML gate** | BayesianStacker probability must exceed threshold; conflicting signals dropped |
+| **ADWIN drift** | Detects P&L distribution shifts, auto-tightens gate during regime changes |
+| **Inventory limits** | Per-market concentration capped at 30% of portfolio |
+| **Kelly sizing** | Win rate ≥ 50% → max 15%; ≥ 40% → 8%; else → 5% |
+| **Order validation** | Price ∈ (0, 1], quantity > 0, market_id non-empty |
+
+<br>
+
+## API
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/health` | GET | Uptime, mode, position count |
+| `/status` | GET | Daily/weekly P&L, circuit breaker, trade count |
+| `/positions` | GET | Open positions |
+| `/trades` | GET | Recent trades |
+| `/metrics` | GET | Prometheus metrics |
+| `/api/kill` | POST | Emergency shutdown (auth required) |
+
+<br>
 
 ## Development
 
 ```bash
-# Build
-cargo build
-
-# Test
-cargo test --workspace
-
-# Lint and format
-cargo clippy --workspace
-cargo fmt --all -- --check
-
-# Infrastructure
-cd infra && docker compose up -d
-
-# Full check
-cargo test --workspace && cargo clippy --workspace
+cargo test --workspace                  # 1,435 tests
+cargo clippy --workspace                # zero warnings
+cargo fmt --all -- --check              # format check
+cd frontend && npm run build            # build dashboard
 ```
 
-## Safety
-
-- **Kill switch** -- `POST /kill` (requires `POLYBOT_KILL_TOKEN` or localhost) cancels all orders and triggers SHUTDOWN
-- **Circuit breaker** -- consecutive losses, daily loss limit, or weekly loss limit triggers HALT with Discord/Telegram alert
-- **ML gating** -- conflicting signals dropped, BayesianStacker probability must exceed 0.52 threshold
-- **Kelly sizing** -- positions sized dynamically from rolling trade P&L (1-15% of capital)
-- **Order validation** -- price must be (0, 1], quantity > 0, market_id non-empty
-- **Market quality filter** -- rejects low-volume, extreme-price, and low-liquidity markets
-- **Stale position cleanup** -- zero-quantity positions automatically removed each loop iteration
-
-## HTTP API
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/health` | GET | Uptime, mode, position count |
-| `/status` | GET | Daily/weekly P&L, circuit breaker state, trade count |
-| `/positions` | GET | Current open positions |
-| `/trades` | GET | Last 100 trades |
-| `/metrics` | GET | Prometheus metrics |
-| `/kill` | POST | Emergency shutdown (requires auth) |
-
-## Backtesting
-
-```bash
-# Streaming tick simulator (full 410M dataset, memory-safe)
-cargo run --release --bin run-backtest -- --tick-sim-streaming
-
-# In-memory tick simulator (up to 50M ticks)
-cargo run --release --bin run-backtest -- --tick-sim --max-ticks 50000000
-
-# Batch backtest with optimization + walk-forward + Monte Carlo
-cargo run --release --bin run-backtest -- --strategy all --optimize --walk-forward --monte-carlo 1000
-```
+<br>
 
 ## License
 

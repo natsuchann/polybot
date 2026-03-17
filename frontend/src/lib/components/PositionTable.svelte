@@ -1,118 +1,139 @@
 <script lang="ts">
-  import type { Position } from '$lib/api';
+    import type { PositionSnapshot } from '$lib/api';
+    import Mascot from './Mascot.svelte';
 
-  let { positions = [] }: { positions: Position[] } = $props();
+    let { positions = [] }: { positions: PositionSnapshot[] } = $props();
 
-  function formatPnl(value: number): string {
-    const sign = value >= 0 ? '+' : '';
-    return `${sign}${value.toFixed(2)}`;
-  }
+    function formatCurrency(value: number): string {
+        const abs = Math.abs(value);
+        const formatted = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(abs);
+        return value < 0 ? `-${formatted}` : `+${formatted}`;
+    }
 
-  function pnlColor(value: number): string {
-    if (value > 0) return 'var(--accent-green)';
-    if (value < 0) return 'var(--accent-red)';
-    return 'var(--text-secondary)';
-  }
-
-  function sideColor(side: string): string {
-    return side === 'long' ? 'var(--accent-green)' : 'var(--accent-red)';
-  }
+    function shortId(id: string): string {
+        return id.length > 24 ? id.slice(0, 10) + '\u2026' + id.slice(-8) : id;
+    }
 </script>
 
-<div class="table-wrapper">
-  {#if positions.length === 0}
-    <div class="empty">No open positions</div>
-  {:else}
-    <table>
-      <thead>
-        <tr>
-          <th>Market</th>
-          <th>Side</th>
-          <th class="num">Qty</th>
-          <th class="num">Entry</th>
-          <th class="num">Unrealized P&L</th>
-          <th class="num">Realized P&L</th>
-        </tr>
-      </thead>
-      <tbody>
-        {#each positions as pos}
-          <tr>
-            <td class="market">{pos.market}</td>
-            <td style="color: {sideColor(pos.side)}">{pos.side.toUpperCase()}</td>
-            <td class="num mono">{pos.quantity.toFixed(4)}</td>
-            <td class="num mono">${pos.entry_price.toFixed(2)}</td>
-            <td class="num mono" style="color: {pnlColor(pos.unrealized_pnl)}">
-              {formatPnl(pos.unrealized_pnl)}
-            </td>
-            <td class="num mono" style="color: {pnlColor(pos.realized_pnl)}">
-              {formatPnl(pos.realized_pnl)}
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
-  {/if}
-</div>
+{#if positions.length > 0}
+    <div class="table-wrap reveal">
+        <table>
+            <thead>
+                <tr>
+                    <th>Market</th>
+                    <th>Strategy</th>
+                    <th>Side</th>
+                    <th class="num">Qty</th>
+                    <th class="num">Entry</th>
+                    <th class="num">Unrealized</th>
+                    <th class="num">Realized</th>
+                </tr>
+            </thead>
+            <tbody>
+                {#each positions as pos}
+                    <tr>
+                        <td class="market">{shortId(pos.market_id)}</td>
+                        <td><span class="badge">{pos.strategy}</span></td>
+                        <td>
+                            <span class="side" class:long={pos.side === 'buy' || pos.side === 'long'} class:short={pos.side === 'sell' || pos.side === 'short'}>
+                                {pos.side.toUpperCase()}
+                            </span>
+                        </td>
+                        <td class="num mono">{pos.quantity}</td>
+                        <td class="num mono">{pos.avg_entry_price}</td>
+                        <td class="num mono" class:positive={pos.unrealized_pnl > 0} class:negative={pos.unrealized_pnl < 0}>
+                            {formatCurrency(pos.unrealized_pnl)}
+                        </td>
+                        <td class="num mono" class:positive={pos.realized_pnl > 0} class:negative={pos.realized_pnl < 0}>
+                            {formatCurrency(pos.realized_pnl)}
+                        </td>
+                    </tr>
+                {/each}
+            </tbody>
+        </table>
+    </div>
+{:else}
+    <div class="empty reveal">
+        <Mascot size={72} mood="thinking" />
+        <span>No open positions</span>
+    </div>
+{/if}
 
 <style>
-  .table-wrapper {
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    overflow: hidden;
-  }
+    .table-wrap {
+        overflow-x: auto;
+        border-radius: var(--radius-md);
+        background: var(--bg-surface);
+        border: 1px solid var(--border);
+        box-shadow: var(--shadow-sm);
+    }
 
-  .empty {
-    padding: 32px;
-    text-align: center;
-    color: var(--text-secondary);
-    font-size: 0.9rem;
-  }
+    table { width: 100%; border-collapse: collapse; }
 
-  table {
-    width: 100%;
-  }
+    th {
+        padding: 13px 18px;
+        text-align: left;
+        font-size: 0.7rem;
+        font-weight: 520;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--text-tertiary);
+        border-bottom: 1px solid var(--border);
+    }
 
-  th {
-    padding: 10px 16px;
-    font-size: 0.7rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--text-secondary);
-    text-align: left;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-secondary);
-  }
+    td {
+        padding: 13px 18px;
+        font-size: 0.85rem;
+        color: var(--text-primary);
+        border-bottom: 1px solid var(--border);
+    }
 
-  th.num {
-    text-align: right;
-  }
+    tr:last-child td { border-bottom: none; }
+    tbody tr { transition: background var(--duration) var(--ease-out); }
+    tbody tr:hover { background: rgba(0, 0, 0, 0.015); }
 
-  td {
-    padding: 10px 16px;
-    font-size: 0.875rem;
-    border-bottom: 1px solid var(--border);
-  }
+    .num { text-align: right; }
+    th.num { text-align: right; }
 
-  td.num {
-    text-align: right;
-  }
+    .mono {
+        font-family: var(--mono);
+        font-size: 0.82rem;
+        font-variant-numeric: tabular-nums;
+    }
 
-  td.mono {
-    font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
-    font-variant-numeric: tabular-nums;
-  }
+    .market {
+        max-width: 180px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--text-secondary);
+        font-family: var(--mono);
+        font-size: 0.8rem;
+    }
 
-  .market {
-    font-weight: 600;
-  }
+    .badge {
+        background: var(--bg-tinted);
+        padding: 3px 10px;
+        border-radius: 7px;
+        font-size: 0.75rem;
+        font-weight: 520;
+        color: var(--accent);
+    }
 
-  tr:last-child td {
-    border-bottom: none;
-  }
+    .side { font-weight: 600; font-size: 0.75rem; letter-spacing: 0.04em; }
+    .side.long { color: var(--green); }
+    .side.short { color: var(--red); }
 
-  tr:hover {
-    background: rgba(255, 255, 255, 0.02);
-  }
+    .positive { color: var(--green); }
+    .negative { color: var(--red); }
+
+    .empty {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 16px;
+        padding: 60px 24px;
+        color: var(--text-tertiary);
+        font-size: 0.88rem;
+    }
 </style>

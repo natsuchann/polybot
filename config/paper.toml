@@ -6,34 +6,24 @@ mode = "paper"
 max_exposure_usd = 1000
 max_positions = 25
 max_position_pct = 15.0
+loop_interval_ms = 2000
 
 [risk]
-circuit_breaker_consecutive_losses = 7
-circuit_breaker_daily_loss_pct = 25.0
-circuit_breaker_weekly_loss_pct = 40.0
+circuit_breaker_consecutive_losses = 5
+circuit_breaker_daily_loss_pct = 10.0
+circuit_breaker_weekly_loss_pct = 25.0
 
-[strategies.ai_arb]
+[strategies.longshot_bias]
 enabled = true
-min_edge_pct = 10.0
 
-[strategies.cross_platform]
+[strategies.sub_dollar]
 enabled = true
 
 [strategies.negrisk_arb]
 enabled = true
 
-[strategies.longshot_bias]
-enabled = true
-
-[strategies.oracle_window]
-enabled = true
-
-[strategies.smart_money]
+[strategies.correlation]
 enabled = true
 
 [tournament]
 enabled = true
-
-[market_selection]
-scan_interval_seconds = 120
-max_universe_size = 200

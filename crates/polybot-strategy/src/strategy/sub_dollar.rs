@@ -92,17 +92,20 @@ impl SubDollarStrategy {
     /// Per-unit (quantity=1) fees for both the YES and NO legs.
     /// `Profit = 1.00 - yes_price - no_price - fee_yes - fee_no`
     pub fn calculate_profit(yes_price: Decimal, no_price: Decimal, fee_rate_bps: u32) -> Decimal {
-        use polybot_core::types::calculate_fee;
+        use polybot_core::types::{calculate_fee_for_category, FeeCategory};
 
-        let (fee_yes, fee_no) = if fee_rate_bps == 0 {
-            (Decimal::ZERO, Decimal::ZERO)
+        let category = if fee_rate_bps == 0 {
+            FeeCategory::FeeFree
+        } else if fee_rate_bps <= 175 {
+            // Sports: 0.0175 = 175 bps
+            FeeCategory::Sports
         } else {
-            // Per-unit (quantity=1) crypto fees for each leg
-            (
-                calculate_fee(yes_price, Decimal::ONE),
-                calculate_fee(no_price, Decimal::ONE),
-            )
+            // Crypto: 0.25 = 2500 bps (stored as 200 in legacy config)
+            FeeCategory::Crypto
         };
+
+        let fee_yes = calculate_fee_for_category(yes_price, Decimal::ONE, category);
+        let fee_no = calculate_fee_for_category(no_price, Decimal::ONE, category);
 
         let total_cost = yes_price + no_price + fee_yes + fee_no;
         let profit = Decimal::ONE - total_cost;

@@ -520,10 +520,10 @@ mod tests {
         let signal = buy_signal("m1", 0.5, 100.0, 1.0);
         let trade = tracker.process_trade(&signal, &FeeModel::Crypto, 0);
 
-        // fee = 100 * 0.25 * (0.5 * 0.5)^2 = 100 * 0.25 * 0.0625 = 1.5625
-        assert!((trade.fee - 1.5625).abs() < 1e-10);
-        // pnl = 100 * 1.0 - 100 * 0.5 - 1.5625 = 48.4375
-        assert!((trade.pnl - 48.4375).abs() < 1e-10);
+        // fee = 100 * 0.5 * 0.25 * (0.5 * 0.5)^2 = 0.78125
+        assert!((trade.fee - 0.78125).abs() < 1e-10);
+        // pnl = 100 * 1.0 - 100 * 0.5 - 0.78125 = 49.21875
+        assert!((trade.pnl - 49.21875).abs() < 1e-10);
     }
 
     #[test]
@@ -762,12 +762,12 @@ mod tests {
         };
         let trade = tracker.process_trade(&signal, &FeeModel::Crypto, 0);
         // Gross PnL = (0.60 - 0.40) * 100 = 20.0
-        // Entry fee = 100 * 0.25 * (0.4 * 0.6)^2 = 100 * 0.25 * 0.0576 = 1.44
-        // Exit fee = 100 * 0.25 * (0.6 * 0.4)^2 = 100 * 0.25 * 0.0576 = 1.44
-        // Net PnL = 20.0 - 1.44 - 1.44 = 17.12
+        // Entry fee = 100 * 0.40 * 0.25 * (0.4*0.6)^2 = 40 * 0.25 * 0.0576 = 0.576
+        // Exit fee = 100 * 0.60 * 0.25 * (0.6*0.4)^2 = 60 * 0.25 * 0.0576 = 0.864
+        // Net PnL = 20.0 - 0.576 - 0.864 = 18.56
         assert!(trade.pnl > 0.0);
         assert!(trade.pnl < 20.0); // fees reduce it
-        assert!((trade.pnl - 17.12).abs() < 1e-10);
+        assert!((trade.pnl - 18.56).abs() < 1e-10);
     }
 
     #[test]

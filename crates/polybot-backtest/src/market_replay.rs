@@ -5,7 +5,7 @@
 //! Contains ONLY data observable at the current point in time — no
 //! resolution or future information — preventing lookahead bias by design.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 // ---------------------------------------------------------------------------
 // Resolution map (unchanged — only used for P&L after signal generation)
@@ -92,10 +92,10 @@ pub struct LiveMarketState {
     pub last_trade_ts: i64,
 
     // Recent price history for momentum detection (last 20 YES trades)
-    pub recent_yes_prices: Vec<f64>,
+    pub recent_yes_prices: VecDeque<f64>,
 
     // Recent trade timestamps in seconds for Hawkes process (capped at 100)
-    pub recent_trade_timestamps: Vec<f64>,
+    pub recent_trade_timestamps: VecDeque<f64>,
 
     // Market question text for sentiment analysis
     pub question: String,
@@ -200,8 +200,8 @@ fn process_ticks_into(
                 n_trades: 0,
                 first_trade_ts: tick.timestamp,
                 last_trade_ts: tick.timestamp,
-                recent_yes_prices: Vec::new(),
-                recent_trade_timestamps: Vec::new(),
+                recent_yes_prices: VecDeque::new(),
+                recent_trade_timestamps: VecDeque::new(),
                 question: String::new(),
             });
 
@@ -211,11 +211,11 @@ fn process_ticks_into(
 
         // Recent trade timestamps ring buffer (capped at 100) for Hawkes process
         if state.recent_trade_timestamps.len() >= MAX_RECENT_TS {
-            state.recent_trade_timestamps.remove(0);
+            state.recent_trade_timestamps.pop_front();
         }
         state
             .recent_trade_timestamps
-            .push(tick.timestamp as f64 / 1000.0);
+            .push_back(tick.timestamp as f64 / 1000.0);
 
         if tick.side == "BUY" {
             state.buy_volume_usd += tick.usd_amount;
@@ -236,9 +236,9 @@ fn process_ticks_into(
                 state.yes_trade_count += 1;
                 // Recent prices ring buffer
                 if state.recent_yes_prices.len() >= MAX_RECENT {
-                    state.recent_yes_prices.remove(0);
+                    state.recent_yes_prices.pop_front();
                 }
-                state.recent_yes_prices.push(tick.price);
+                state.recent_yes_prices.push_back(tick.price);
 
                 // For YES-normalized data, derive NO price as complement
                 if yes_only && tick.price > 0.0 && tick.price < 1.0 {
@@ -466,10 +466,10 @@ mod tests {
         let uniform = &states2["c2"];
 
         // Clustered timestamps should have smaller spread than uniform
-        let clustered_range = clustered.recent_trade_timestamps.last().unwrap()
-            - clustered.recent_trade_timestamps.first().unwrap();
-        let uniform_range = uniform.recent_trade_timestamps.last().unwrap()
-            - uniform.recent_trade_timestamps.first().unwrap();
+        let clustered_range = clustered.recent_trade_timestamps.back().unwrap()
+            - clustered.recent_trade_timestamps.front().unwrap();
+        let uniform_range = uniform.recent_trade_timestamps.back().unwrap()
+            - uniform.recent_trade_timestamps.front().unwrap();
         assert!(clustered_range < uniform_range);
     }
 }

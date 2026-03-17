@@ -61,7 +61,6 @@ pub fn write_optimized_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn test_write_optimized_config_basic() {
@@ -74,11 +73,11 @@ mod tests {
         params.insert("lookback".to_string(), serde_json::json!(30));
         params.insert("enabled".to_string(), serde_json::json!(true));
 
-        let strategies = vec![("market_maker".to_string(), params, 1.5)];
+        let strategies = vec![("longshot_bias".to_string(), params, 1.5)];
         write_optimized_config(&strategies, &path).unwrap();
 
         let content = std::fs::read_to_string(&path).unwrap();
-        assert!(content.contains("[strategies.market_maker]"));
+        assert!(content.contains("[strategies.longshot_bias]"));
         assert!(content.contains("spread_bps = 15.0"));
         assert!(content.contains("lookback = 30"));
         assert!(content.contains("Sharpe: 1.5000"));

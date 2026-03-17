@@ -1,0 +1,46 @@
+# FLB (Favorite-Longshot Bias) Paper Trading
+# Inherits all defaults from base.toml
+# Focus: longshot_bias as primary signal, complementary strategies enabled
+
+[trading]
+mode = "paper"
+max_exposure_usd = 1000
+max_positions = 15
+loop_interval_ms = 2000
+
+[risk]
+circuit_breaker_consecutive_losses = 5
+circuit_breaker_daily_loss_pct = 15.0
+circuit_breaker_weekly_loss_pct = 25.0
+
+# --- Primary strategy: Favorite-Longshot Bias ---
+
+[strategies.longshot_bias]
+enabled = true
+min_bias_bps = 200               # Paper-friendly: wider than production (326) for more signals
+max_no_price = 0.946             # Production-validated
+min_volume = 2000.0              # Relaxed from production (4087) for paper signal volume
+target_categories = ["Entertainment", "Crypto", "World Events", "Sports", "Science"]
+
+# --- Complementary strategies (production-validated params) ---
+
+[strategies.sub_dollar]
+enabled = true
+min_profit_bps = 15              # Production-validated
+
+[strategies.negrisk_arb]
+enabled = true
+min_edge = 198.0                 # Production-validated — Sharpe 9.34
+
+[strategies.correlation]
+enabled = true
+divergence_threshold = 0.29      # Production-validated — Sharpe 17.25
+min_volume = 17896.0             # Production-validated
+
+# --- ML gate (slightly relaxed for paper signal volume) ---
+
+[ml]
+ml_gate_threshold = 0.50
+
+[tournament]
+enabled = true

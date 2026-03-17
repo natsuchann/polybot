@@ -33,6 +33,8 @@ axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 clap = { version = "4", features = ["derive"] }
 mimalloc = { workspace = true }
+tokio-stream = { workspace = true }
+tower-http = { workspace = true }
 
 [dev-dependencies]
 rust_decimal_macros = "1"

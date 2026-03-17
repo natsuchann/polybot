@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::market_selection::scorer::MarketScore;
 use crate::models::Market;
@@ -163,7 +163,14 @@ impl MarketUniverse {
 
         let count = to_remove.len();
         for mid in &to_remove {
-            self.entries.remove(mid);
+            if let Some(entry) = self.entries.remove(mid) {
+                debug!(
+                    market_id = mid.as_str(),
+                    age_secs = now - entry.last_updated,
+                    category = entry.market.category.as_str(),
+                    "universe_entry_pruned"
+                );
+            }
         }
 
         if count > 0 {
@@ -464,5 +471,130 @@ mod tests {
         let u = MarketUniverse::default();
         assert_eq!(u.max_size, 500);
         assert!((u.ttl_seconds - 3600.0).abs() < 1e-10);
+    }
+
+    // --- Pruning logs market details (market_id, age) ---
+
+    #[test]
+    fn test_prune_returns_correct_count_with_market_details() {
+        let mut u = MarketUniverse::new(10, 100.0);
+        u.upsert(make_market("mkt-abc"), None, 0.0);
+        u.upsert(make_market("mkt-def"), None, 50.0);
+        u.upsert(make_market("mkt-ghi"), None, 110.0); // still fresh at now=200
+
+        let pruned = u.prune(200.0);
+        // mkt-abc: age=200 > 100 -> pruned
+        // mkt-def: age=150 > 100 -> pruned
+        // mkt-ghi: age=90 <= 100 -> kept
+        assert_eq!(pruned, 2);
+        assert!(!u.contains("mkt-abc"));
+        assert!(!u.contains("mkt-def"));
+        assert!(u.contains("mkt-ghi"));
+    }
+
+    // --- Protected markets (with positions) never pruned ---
+
+    #[test]
+    fn test_protected_with_position_never_pruned() {
+        let mut u = MarketUniverse::new(10, 100.0);
+        u.upsert(make_market("pos-market"), None, 0.0);
+        u.set_has_position("pos-market", true);
+
+        // Even at extreme age, position-protected markets survive pruning
+        let pruned = u.prune(999_999.0);
+        assert_eq!(pruned, 0);
+        assert!(
+            u.contains("pos-market"),
+            "market with position must never be pruned"
+        );
+    }
+
+    // --- Protected markets (with subscriptions) never pruned ---
+
+    #[test]
+    fn test_protected_with_subscription_never_pruned() {
+        let mut u = MarketUniverse::new(10, 100.0);
+        u.upsert(make_market("sub-market"), None, 0.0);
+        u.subscribe("sub-market", "longshot_bias");
+
+        let pruned = u.prune(999_999.0);
+        assert_eq!(pruned, 0);
+        assert!(
+            u.contains("sub-market"),
+            "market with subscription must never be pruned"
+        );
+    }
+
+    // --- Capacity eviction: lowest-score market evicted first ---
+
+    #[test]
+    fn test_capacity_eviction_lowest_score_first() {
+        let mut u = MarketUniverse::new(3, 3600.0);
+        u.upsert(make_market("low"), Some(make_score("low", 0.1)), 0.0);
+        u.upsert(make_market("mid"), Some(make_score("mid", 0.5)), 0.0);
+        u.upsert(make_market("high"), Some(make_score("high", 0.9)), 0.0);
+
+        // Universe is at capacity (3). Adding a new market should evict the lowest.
+        u.upsert(make_market("new"), Some(make_score("new", 0.6)), 0.0);
+        assert_eq!(u.size(), 3);
+        assert!(
+            !u.contains("low"),
+            "lowest-scored market should be evicted"
+        );
+        assert!(u.contains("mid"));
+        assert!(u.contains("high"));
+        assert!(u.contains("new"));
+    }
+
+    // --- Capacity with all protected: new market dropped with warning ---
+
+    #[test]
+    fn test_capacity_all_protected_new_market_dropped() {
+        let mut u = MarketUniverse::new(2, 3600.0);
+        u.upsert(make_market("p1"), Some(make_score("p1", 0.1)), 0.0);
+        u.set_has_position("p1", true);
+        u.upsert(make_market("p2"), Some(make_score("p2", 0.2)), 0.0);
+        u.subscribe("p2", "sub_dollar");
+
+        // Both markets are protected. New market should be dropped.
+        u.upsert(make_market("rejected"), Some(make_score("rejected", 0.9)), 0.0);
+        assert_eq!(u.size(), 2);
+        assert!(
+            !u.contains("rejected"),
+            "new market must be dropped when all existing are protected"
+        );
+        assert!(u.contains("p1"));
+        assert!(u.contains("p2"));
+    }
+
+    // --- TTL boundary: market at exactly TTL -> not pruned; at TTL+1 -> pruned ---
+
+    #[test]
+    fn test_ttl_boundary_exact_not_pruned() {
+        let mut u = MarketUniverse::new(10, 100.0);
+        u.upsert(make_market("boundary"), None, 0.0);
+
+        // At exactly TTL: age = 100.0, condition is `now - last_updated > ttl`
+        // 100.0 > 100.0 is false, so should NOT be pruned
+        let pruned = u.prune(100.0);
+        assert_eq!(pruned, 0);
+        assert!(
+            u.contains("boundary"),
+            "market at exactly TTL boundary should not be pruned"
+        );
+    }
+
+    #[test]
+    fn test_ttl_boundary_plus_one_pruned() {
+        let mut u = MarketUniverse::new(10, 100.0);
+        u.upsert(make_market("expired"), None, 0.0);
+
+        // At TTL+1: age = 101.0, 101.0 > 100.0 is true, so should be pruned
+        let pruned = u.prune(101.0);
+        assert_eq!(pruned, 1);
+        assert!(
+            !u.contains("expired"),
+            "market past TTL boundary should be pruned"
+        );
     }
 }

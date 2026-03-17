@@ -15,6 +15,7 @@ use tracing::{error, info};
 use polybot_bot::bot::Bot;
 use polybot_bot::config::BotConfig;
 use polybot_bot::http;
+use polybot_bot::tournament::TournamentConfig;
 
 /// Polybot — autonomous Polymarket trading bot.
 #[derive(Parser, Debug)]
@@ -80,7 +81,20 @@ async fn main() -> Result<()> {
     );
 
     // Create the bot
-    let bot = Arc::new(Bot::new(config.clone()));
+    let bot = if config.tournament.enabled {
+        Arc::new(Bot::with_tournament_and_drift(
+            config.clone(),
+            TournamentConfig {
+                evaluation_window: config.tournament.evaluation_window,
+                promotion_threshold: config.tournament.promotion_threshold,
+                initial_elo: config.tournament.initial_elo,
+                k_factor: config.tournament.k_factor,
+            },
+            config.ml.adwin_delta,
+        ))
+    } else {
+        Arc::new(Bot::new(config.clone()))
+    };
 
     // Spawn HTTP server
     let http_bot = bot.clone();
