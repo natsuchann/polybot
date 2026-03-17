@@ -1309,6 +1309,179 @@ mod tests {
         assert_eq!(order_obj["side"], "BUY");
     }
 
+    // ====================================================================
+    // Edge case tests: extreme prices, quantities, position tracking
+    // ====================================================================
+
+    #[tokio::test]
+    async fn test_accept_extreme_low_price() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.001),
+                dec!(100),
+            )
+            .await;
+        assert!(result.is_ok(), "price 0.001 should be accepted");
+        let order = result.unwrap();
+        assert_eq!(order.price, dec!(0.001));
+    }
+
+    #[tokio::test]
+    async fn test_accept_extreme_high_price() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.999),
+                dec!(100),
+            )
+            .await;
+        assert!(result.is_ok(), "price 0.999 should be accepted");
+        assert_eq!(result.unwrap().price, dec!(0.999));
+    }
+
+    #[tokio::test]
+    async fn test_very_large_quantity() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.50),
+                dec!(1000000),
+            )
+            .await;
+        assert!(result.is_ok(), "large quantity should be accepted");
+        let positions = engine.get_positions();
+        assert_eq!(positions[0].quantity, dec!(1000000));
+    }
+
+    #[tokio::test]
+    async fn test_very_small_quantity() {
+        let engine = paper_engine();
+        let result = engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.50),
+                dec!(0.001),
+            )
+            .await;
+        assert!(result.is_ok(), "small quantity should be accepted");
+        assert_eq!(result.unwrap().quantity, dec!(0.001));
+    }
+
+    #[tokio::test]
+    async fn test_sell_more_than_position_flips_side() {
+        let engine = paper_engine();
+        // Buy 10
+        engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.50),
+                dec!(10),
+            )
+            .await
+            .unwrap();
+        // Sell 15 — should close long and open short (or close completely depending on impl)
+        engine
+            .place_order(
+                "mkt-1",
+                OrderSide::Sell,
+                OrderType::Limit,
+                dec!(0.60),
+                dec!(15),
+            )
+            .await
+            .unwrap();
+
+        let positions = engine.get_positions();
+        // Position should reflect the net: sold 5 more than held
+        assert_eq!(positions.len(), 1);
+        let pos = &positions[0];
+        assert_eq!(pos.side, OrderSide::Sell);
+        // Engine stores net quantity as negative for short positions
+        assert_eq!(pos.quantity, dec!(-5));
+    }
+
+    #[tokio::test]
+    async fn test_multiple_markets_independent_positions() {
+        let engine = paper_engine();
+        engine
+            .place_order(
+                "mkt-a",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.30),
+                dec!(10),
+            )
+            .await
+            .unwrap();
+        engine
+            .place_order(
+                "mkt-b",
+                OrderSide::Buy,
+                OrderType::Limit,
+                dec!(0.70),
+                dec!(20),
+            )
+            .await
+            .unwrap();
+
+        let positions = engine.get_positions();
+        assert_eq!(positions.len(), 2);
+        let a = positions.iter().find(|p| p.market_id == "mkt-a").unwrap();
+        let b = positions.iter().find(|p| p.market_id == "mkt-b").unwrap();
+        assert_eq!(a.quantity, dec!(10));
+        assert_eq!(a.avg_entry_price, dec!(0.30));
+        assert_eq!(b.quantity, dec!(20));
+        assert_eq!(b.avg_entry_price, dec!(0.70));
+    }
+
+    #[test]
+    fn test_fill_prob_extreme_distance() {
+        // Very far away buy — should be near 0
+        let p = estimate_fill_probability(0.01, 0.50, 0.01, true);
+        assert!(p < 0.01, "extreme distance should give near-zero fill prob");
+
+        // Very aggressive buy above mid — should be near 1
+        let p = estimate_fill_probability(0.99, 0.50, 0.01, true);
+        assert!(p > 0.99, "extreme cross should give near-one fill prob");
+    }
+
+    #[test]
+    fn test_fill_prob_nan_safe() {
+        // Ensure no NaN with edge inputs
+        let p = estimate_fill_probability(0.0, 0.0, 0.0, true);
+        assert!(!p.is_nan(), "should not produce NaN");
+        assert!((p - 0.5).abs() < 1e-9); // zero spread → 0.5
+
+        let p = estimate_fill_probability(1.0, 1.0, 0.0, false);
+        assert!(!p.is_nan());
+    }
+
+    #[test]
+    fn test_select_order_type_negrisk_arb_exact_boundary() {
+        // Exactly at 0.8 boundary
+        assert_eq!(select_order_type("negrisk_arb", 0.8), OrderType::Limit);
+    }
+
+    #[test]
+    fn test_select_order_type_default_exact_boundary() {
+        // Exactly at 0.9 boundary
+        assert_eq!(select_order_type("longshot_bias", 0.9), OrderType::Limit);
+    }
+
     #[test]
     fn test_clob_payload_maker_taker_sell() {
         let price = dec!(0.60);

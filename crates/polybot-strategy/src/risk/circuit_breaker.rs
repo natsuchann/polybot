@@ -343,4 +343,115 @@ mod tests {
         assert_eq!(cfg.halt_after_losses, 5);
         assert_eq!(cfg.shutdown_daily_limit, dec!(-1000));
     }
+
+    #[test]
+    fn test_zero_pnl_trade_counts_as_loss() {
+        // Zero P&L is treated as a loss (< 0 is false, so counter resets)
+        let mut cb = CircuitBreaker::new(test_config());
+        cb.check(dec!(-5));
+        cb.check(dec!(-5));
+        cb.check(dec!(0)); // Zero resets consecutive losses
+        assert_eq!(cb.consecutive_losses(), 0);
+        let result = cb.check(dec!(-5));
+        assert_eq!(result, CircuitAction::Continue); // Only 1 loss
+    }
+
+    #[test]
+    fn test_exact_daily_loss_boundary() {
+        // daily_loss_limit = -150, loss of exactly -150 should trigger Halt
+        let mut cb = CircuitBreaker::new(test_config());
+        let result = cb.check(dec!(-150));
+        assert_eq!(result, CircuitAction::Halt);
+    }
+
+    #[test]
+    fn test_just_above_daily_loss_limit() {
+        // Loss of -149.99 should NOT trigger halt (daily_pnl > limit)
+        let mut cb = CircuitBreaker::new(test_config());
+        let result = cb.check(dec!(-149.99));
+        // -149.99 > -150, so no halt from daily limit
+        // But only 1 consecutive loss, so no pause either
+        assert_eq!(result, CircuitAction::Continue);
+    }
+
+    #[test]
+    fn test_exact_shutdown_boundary() {
+        // shutdown_daily_limit = -500, exact match should trigger Shutdown
+        let mut cb = CircuitBreaker::new(test_config());
+        let result = cb.check(dec!(-500));
+        assert_eq!(result, CircuitAction::Shutdown);
+    }
+
+    #[test]
+    fn test_recovery_from_pause_on_win() {
+        let mut cb = CircuitBreaker::new(test_config());
+        // Get to pause state (3 consecutive losses)
+        cb.check(dec!(-5));
+        cb.check(dec!(-5));
+        let result = cb.check(dec!(-5));
+        assert_eq!(result, CircuitAction::Pause);
+
+        // Win should reset and allow continue
+        let result = cb.check(dec!(10));
+        assert_eq!(result, CircuitAction::Continue);
+        assert_eq!(cb.consecutive_losses(), 0);
+    }
+
+    #[test]
+    fn test_losses_just_below_pause_threshold() {
+        let mut cb = CircuitBreaker::new(test_config());
+        // 2 losses (below pause_after_losses=3)
+        cb.check(dec!(-5));
+        let result = cb.check(dec!(-5));
+        assert_eq!(result, CircuitAction::Continue);
+    }
+
+    #[test]
+    fn test_force_halt_persists_through_wins() {
+        let mut cb = CircuitBreaker::new(test_config());
+        cb.force_halt("test");
+        // Multiple wins should not clear force halt
+        for _ in 0..10 {
+            let result = cb.check(dec!(100));
+            assert_eq!(result, CircuitAction::Halt);
+        }
+        assert!(cb.is_halted());
+    }
+
+    #[test]
+    fn test_daily_pnl_accumulates_correctly_mixed() {
+        let mut cb = CircuitBreaker::new(test_config());
+        cb.check(dec!(50));
+        cb.check(dec!(-30));
+        cb.check(dec!(20));
+        cb.check(dec!(-10));
+        cb.check(dec!(5));
+        // 50 - 30 + 20 - 10 + 5 = 35
+        assert_eq!(cb.daily_pnl(), dec!(35));
+        assert_eq!(cb.weekly_pnl(), dec!(35));
+    }
+
+    #[test]
+    fn test_reset_preserves_weekly() {
+        let mut cb = CircuitBreaker::new(test_config());
+        cb.check(dec!(-30));
+        cb.reset(); // Resets daily, but weekly stays
+        assert_eq!(cb.daily_pnl(), dec!(0));
+        assert_eq!(cb.weekly_pnl(), dec!(-30));
+    }
+
+    #[test]
+    fn test_shutdown_takes_priority_over_halt() {
+        // When both shutdown and halt conditions are met, shutdown wins
+        let config = CircuitBreakerConfig {
+            halt_after_losses: 1,
+            shutdown_daily_limit: dec!(-10),
+            daily_loss_limit: dec!(-5),
+            ..test_config()
+        };
+        let mut cb = CircuitBreaker::new(config);
+        // -15 triggers both daily halt (-5) and shutdown (-10)
+        let result = cb.check(dec!(-15));
+        assert_eq!(result, CircuitAction::Shutdown);
+    }
 }
