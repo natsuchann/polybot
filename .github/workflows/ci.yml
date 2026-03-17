@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.94.0
         with:
           components: clippy, rustfmt
 
@@ -43,7 +43,7 @@ jobs:
       (github.event_name == 'pull_request' && contains(github.event.pull_request.title, '[backtest]'))
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
       - name: Run backtests
         run: cargo test -p polybot-backtest --lib
