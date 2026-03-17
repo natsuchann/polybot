@@ -298,17 +298,62 @@ impl NegRiskArbStrategy {
 
     /// Estimate profit after Polymarket fees.
     ///
-    /// Fee formula: `fee = quantity * 0.25 * price * (1 - price)^2`
-    pub fn estimated_profit(opportunity: &NegRiskOpportunity, size: Decimal) -> Decimal {
+    /// Fee formula per leg: `fee = qty * price * 0.25 * (price * (1 - price))^2`
+    pub fn estimated_profit(
+        opportunity: &NegRiskOpportunity,
+        size: Decimal,
+        market: &NegRiskMarket,
+    ) -> Decimal {
         let raw_profit = opportunity.edge * size;
         let quarter = Decimal::new(25, 2);
         let one = Decimal::ONE;
 
-        // Estimate average price for fee calc as midpoint.
-        let avg_price = Decimal::new(50, 2);
-        let fee = size * quarter * avg_price * (one - avg_price) * (one - avg_price);
+        // Sum fees across all legs using actual prices
+        let total_fee: Decimal = match opportunity.arb_type {
+            ArbType::SumBelow => {
+                // Buying YES on every outcome
+                market
+                    .outcomes
+                    .iter()
+                    .map(|o| {
+                        let p = o.yes_price;
+                        let p_comp = p * (one - p);
+                        size * p * quarter * p_comp * p_comp
+                    })
+                    .sum()
+            }
+            ArbType::SumAbove => {
+                // Buying NO on cheapest outcome
+                let cheapest_no = market
+                    .outcomes
+                    .iter()
+                    .map(|o| o.no_price)
+                    .min()
+                    .unwrap_or(Decimal::new(50, 2));
+                let p_comp = cheapest_no * (one - cheapest_no);
+                size * cheapest_no * quarter * p_comp * p_comp
+            }
+            ArbType::PairwiseConversion => {
+                // Single NO purchase on the mispriced outcome
+                let price = market
+                    .outcomes
+                    .iter()
+                    .filter(|o| {
+                        opportunity
+                            .actions
+                            .first()
+                            .map(|a| a.contains(&o.description))
+                            .unwrap_or(false)
+                    })
+                    .map(|o| o.no_price)
+                    .next()
+                    .unwrap_or(Decimal::new(50, 2));
+                let p_comp = price * (one - price);
+                size * price * quarter * p_comp * p_comp
+            }
+        };
 
-        (raw_profit - fee).round_dp(6)
+        (raw_profit - total_fee).round_dp(6)
     }
 }
 
@@ -537,13 +582,21 @@ mod tests {
 
     #[test]
     fn test_estimated_profit_positive() {
+        let market = make_market(
+            "mkt-13",
+            vec![
+                make_outcome("t1", "A", dec!(0.30), dec!(0.70)),
+                make_outcome("t2", "B", dec!(0.30), dec!(0.70)),
+                make_outcome("t3", "C", dec!(0.30), dec!(0.70)),
+            ],
+        );
         let opp = NegRiskOpportunity {
             market_id: "mkt-13".to_string(),
             arb_type: ArbType::SumBelow,
             edge: dec!(0.05),
             actions: vec![],
         };
-        let profit = NegRiskArbStrategy::estimated_profit(&opp, dec!(100));
+        let profit = NegRiskArbStrategy::estimated_profit(&opp, dec!(100), &market);
         // raw = 5.0, fee reduces it
         assert!(profit > Decimal::ZERO);
         assert!(profit < dec!(5.0));
@@ -551,13 +604,20 @@ mod tests {
 
     #[test]
     fn test_estimated_profit_small_edge_may_be_negative() {
+        let market = make_market(
+            "mkt-14",
+            vec![
+                make_outcome("t1", "A", dec!(0.50), dec!(0.50)),
+                make_outcome("t2", "B", dec!(0.50), dec!(0.50)),
+            ],
+        );
         let opp = NegRiskOpportunity {
             market_id: "mkt-14".to_string(),
             arb_type: ArbType::SumBelow,
             edge: dec!(0.001),
             actions: vec![],
         };
-        let profit = NegRiskArbStrategy::estimated_profit(&opp, dec!(10));
+        let profit = NegRiskArbStrategy::estimated_profit(&opp, dec!(10), &market);
         // raw = 0.01, fee likely eats it
         let _ = profit; // just verify it runs
     }
