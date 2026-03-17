@@ -1218,14 +1218,16 @@ impl Bot {
                         }
 
                         // Pick the best signal by strength
-                        let best = market_signals
+                        let Some(best) = market_signals
                             .iter()
                             .max_by(|a, b| {
                                 a.strength
                                     .partial_cmp(&b.strength)
                                     .unwrap_or(std::cmp::Ordering::Equal)
                             })
-                            .unwrap();
+                        else {
+                            continue;
+                        };
 
                         let mut selected = (*best).clone();
                         // Scale quantity by combined confidence

@@ -264,7 +264,7 @@ pub fn match_markets(
 
         for (cid, question) in polymarket_questions {
             let sim = title_similarity(kalshi_title, question);
-            if sim >= min_similarity && (best_match.is_none() || sim > best_match.unwrap().1) {
+            if sim >= min_similarity && best_match.is_none_or(|(_, s)| sim > s) {
                 best_match = Some((cid.as_str(), sim));
             }
         }

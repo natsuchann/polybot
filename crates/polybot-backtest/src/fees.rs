@@ -8,7 +8,8 @@
 //! | Sports   | 0.0175   | 1        | 25%         |
 //! | FeeFree  | 0        | —        | 0%          |
 //!
-//! Fee formula: `fee = quantity * fee_rate * (p * (1 - p))^exponent`
+//! Fee formula (per Polymarket docs):
+//! `fee = quantity * price * fee_rate * (p * (1 - p))^exponent`
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,7 @@ pub struct FeeParams {
     /// Multiplicative rate (e.g. 0.25 for crypto).
     pub fee_rate: f64,
     /// Exponent on the p*(1-p) term (2 for crypto, 1 for sports).
+    /// Full formula: `fee = qty * p * fee_rate * (p*(1-p))^exponent`
     pub exponent: u32,
     /// Fraction of the taker fee rebated to the maker (0.20 = 20%).
     pub maker_rebate_rate: f64,
@@ -29,6 +31,7 @@ pub struct FeeParams {
 
 impl FeeParams {
     /// Crypto market fee parameters (fee_rate=0.25, exponent=2, rebate=20%).
+    /// Formula: `fee = qty * p * 0.25 * (p*(1-p))^2`
     pub const CRYPTO: Self = Self {
         fee_rate: 0.25,
         exponent: 2,
@@ -60,11 +63,11 @@ impl FeeParams {
 #[derive(Default)]
 pub enum FeeModel {
     /// Crypto markets: fee_rate=0.25, exponent=2, maker rebate=20%.
-    /// Max effective rate is 1.56% at p=0.50.
+    /// Max effective rate is 1.56% at p=0.50 (fee/trade_value).
     #[default]
     Crypto,
     /// Sports markets: fee_rate=0.0175, exponent=1, maker rebate=25%.
-    /// Max effective rate is 0.4375% at p=0.50.
+    /// Max effective rate is 0.44% at p=0.50.
     Sports,
     /// No fees (politics, economics, pop culture, etc.).
     FeeFree,
@@ -137,23 +140,12 @@ impl FeeModel {
 }
 
 // ---------------------------------------------------------------------------
-// Backward compatibility alias
-// ---------------------------------------------------------------------------
-
-/// Alias: the old `Polymarket` variant now maps to `Crypto`.
-/// Kept for deserialization compatibility.
-impl FeeModel {
-    /// Legacy alias for `FeeModel::Crypto`.
-    pub const POLYMARKET: Self = Self::Crypto;
-}
-
-// ---------------------------------------------------------------------------
 // Scalar fee computation (f64, for backtest inner loop)
 // ---------------------------------------------------------------------------
 
 /// Compute taker fee using f64 with explicit fee parameters.
 ///
-/// `fee = quantity * fee_rate * (price * (1 - price))^exponent`
+/// `fee = quantity * price * fee_rate * (price * (1 - price))^exponent`
 #[inline]
 pub fn scalar_fee_with_params(price: f64, quantity: f64, params: &FeeParams) -> f64 {
     if params.fee_rate == 0.0 {
@@ -165,12 +157,12 @@ pub fn scalar_fee_with_params(price: f64, quantity: f64, params: &FeeParams) -> 
         2 => p_comp * p_comp,
         n => p_comp.powi(n as i32),
     };
-    quantity * params.fee_rate * base
+    quantity * price * params.fee_rate * base
 }
 
 /// Compute taker fee for crypto markets (legacy convenience function).
 ///
-/// `fee = quantity * 0.25 * (price * (1 - price))^2`
+/// `fee = quantity * price * 0.25 * (price * (1 - price))^2`
 #[inline]
 pub fn scalar_fee(price: f64, quantity: f64) -> f64 {
     scalar_fee_with_params(price, quantity, &FeeParams::CRYPTO)
@@ -204,6 +196,8 @@ use rust_decimal::Decimal;
 /// Polymarket fee calculator using Decimal (for execution-layer precision).
 ///
 /// Supports per-market fee parameters via `calculate_fee_with_params`.
+///
+/// Formula: `fee = qty * price * fee_rate * (p * (1 - p))^exponent`
 #[derive(Debug, Clone)]
 pub struct PolymarketFeeModel;
 
@@ -237,7 +231,7 @@ impl PolymarketFeeModel {
             }
         };
 
-        let fee = quantity * fee_rate * base;
+        let fee = quantity * price * fee_rate * base;
         fee.round_dp(6)
     }
 
@@ -339,11 +333,13 @@ mod tests {
     }
 
     // --- scalar_fee (crypto, legacy) ---
+    // Formula: fee = qty * p * 0.25 * (p*(1-p))^2
 
     #[test]
     fn test_scalar_fee_at_half() {
+        // fee = 100 * 0.5 * 0.25 * (0.25)^2 = 0.78125
         let fee = scalar_fee(0.5, 100.0);
-        assert!((fee - 1.5625).abs() < 1e-10);
+        assert!((fee - 0.78125).abs() < 1e-10);
     }
 
     #[test]
@@ -360,16 +356,16 @@ mod tests {
 
     #[test]
     fn test_sports_fee_at_half() {
-        // fee = 100 * 0.0175 * (0.5 * 0.5)^1 = 100 * 0.0175 * 0.25 = 0.4375
+        // fee = 100 * 0.5 * 0.0175 * (0.5*0.5) = 0.21875
         let fee = scalar_fee_with_params(0.5, 100.0, &FeeParams::SPORTS);
-        assert!((fee - 0.4375).abs() < 1e-10);
+        assert!((fee - 0.21875).abs() < 1e-10);
     }
 
     #[test]
     fn test_sports_fee_at_quarter() {
-        // fee = 100 * 0.0175 * (0.25 * 0.75)^1 = 100 * 0.0175 * 0.1875 = 0.328125
+        // fee = 100 * 0.25 * 0.0175 * (0.25*0.75) = 0.08203125
         let fee = scalar_fee_with_params(0.25, 100.0, &FeeParams::SPORTS);
-        assert!((fee - 0.328125).abs() < 1e-10);
+        assert!((fee - 0.08203125).abs() < 1e-10);
     }
 
     #[test]
@@ -389,14 +385,16 @@ mod tests {
 
     #[test]
     fn test_maker_rebate_crypto() {
-        let rebate = maker_rebate(1.5625, &FeeParams::CRYPTO);
-        assert!((rebate - 0.3125).abs() < 1e-10);
+        // 20% of 0.78125 = 0.15625
+        let rebate = maker_rebate(0.78125, &FeeParams::CRYPTO);
+        assert!((rebate - 0.15625).abs() < 1e-10);
     }
 
     #[test]
     fn test_maker_rebate_sports() {
-        let rebate = maker_rebate(0.4375, &FeeParams::SPORTS);
-        assert!((rebate - 0.109375).abs() < 1e-10);
+        // 25% of 0.21875 = 0.05468750
+        let rebate = maker_rebate(0.21875, &FeeParams::SPORTS);
+        assert!((rebate - 0.0546875).abs() < 1e-10);
     }
 
     // --- compute_fee ---
@@ -404,13 +402,13 @@ mod tests {
     #[test]
     fn test_compute_fee_crypto() {
         let fee = compute_fee(&FeeModel::Crypto, 0.5, 100.0);
-        assert!((fee - 1.5625).abs() < 1e-10);
+        assert!((fee - 0.78125).abs() < 1e-10);
     }
 
     #[test]
     fn test_compute_fee_sports() {
         let fee = compute_fee(&FeeModel::Sports, 0.5, 100.0);
-        assert!((fee - 0.4375).abs() < 1e-10);
+        assert!((fee - 0.21875).abs() < 1e-10);
     }
 
     #[test]
@@ -437,17 +435,13 @@ mod tests {
         assert_eq!(FeeModel::default(), FeeModel::Crypto);
     }
 
-    #[test]
-    fn test_polymarket_alias() {
-        assert_eq!(FeeModel::POLYMARKET, FeeModel::Crypto);
-    }
-
     // --- PolymarketFeeModel (Decimal) ---
 
     #[test]
     fn test_decimal_taker_fee_at_half() {
+        // fee = 100 * 0.5 * 0.25 * 0.0625 = 0.78125
         let fee = PolymarketFeeModel::calculate_fee(dec!(0.5), dec!(100), false);
-        assert_eq!(fee, dec!(1.5625));
+        assert_eq!(fee, dec!(0.78125));
     }
 
     #[test]
@@ -470,27 +464,28 @@ mod tests {
 
     #[test]
     fn test_decimal_maker_rebate() {
-        let rebate = PolymarketFeeModel::maker_rebate(dec!(1.5625));
-        assert_eq!(rebate, dec!(0.3125));
+        // 20% of 0.78125 = 0.156250
+        let rebate = PolymarketFeeModel::maker_rebate(dec!(0.78125));
+        assert_eq!(rebate, dec!(0.15625));
     }
 
     #[test]
     fn test_decimal_sports_fee() {
-        // fee = 100 * 0.0175 * (0.5 * 0.5)^1 = 0.4375
+        // fee = 100 * 0.5 * 0.0175 * (0.5*0.5) = 0.21875
         let fee = PolymarketFeeModel::calculate_fee_with_params(
             dec!(0.5),
             dec!(100),
             false,
             &FeeParams::SPORTS,
         );
-        assert_eq!(fee, dec!(0.4375));
+        assert_eq!(fee, dec!(0.21875));
     }
 
     #[test]
     fn test_decimal_sports_maker_rebate() {
-        // 25% of 0.4375 = 0.109375
-        let rebate = PolymarketFeeModel::maker_rebate_with_rate(dec!(0.4375), 0.25);
-        assert_eq!(rebate, dec!(0.109375));
+        // 25% of 0.21875 = 0.054688 (rounded to 6dp)
+        let rebate = PolymarketFeeModel::maker_rebate_with_rate(dec!(0.21875), 0.25);
+        assert_eq!(rebate, dec!(0.054688));
     }
 
     #[test]
@@ -506,26 +501,30 @@ mod tests {
 
     #[test]
     fn test_fee_near_zero_price() {
+        // fee = 100 * 0.01 * 0.25 * (0.0099)^2 = 0.0000245025 → rounds to 0.000025
         let fee = PolymarketFeeModel::calculate_fee(dec!(0.01), dec!(100), false);
-        assert_eq!(fee, dec!(0.00245));
+        assert_eq!(fee, dec!(0.000025));
     }
 
     #[test]
     fn test_fee_near_one_price() {
+        // fee = 100 * 0.99 * 0.25 * (0.0099)^2 = 0.002426 (rounded)
         let fee = PolymarketFeeModel::calculate_fee(dec!(0.99), dec!(100), false);
-        assert_eq!(fee, dec!(0.00245));
+        assert_eq!(fee, dec!(0.002426));
     }
 
     #[test]
     fn test_fee_at_quarter() {
+        // fee = 100 * 0.25 * 0.25 * (0.1875)^2 = 0.219727 (rounded)
         let fee = PolymarketFeeModel::calculate_fee(dec!(0.25), dec!(100), false);
-        assert_eq!(fee, dec!(0.878906));
+        assert_eq!(fee, dec!(0.219727));
     }
 
     #[test]
     fn test_fee_at_three_quarters() {
+        // fee = 100 * 0.75 * 0.25 * (0.1875)^2 = 0.65918 (rounded)
         let fee = PolymarketFeeModel::calculate_fee(dec!(0.75), dec!(100), false);
-        assert_eq!(fee, dec!(0.878906));
+        assert_eq!(fee, dec!(0.65918));
     }
 
     #[test]
@@ -536,8 +535,9 @@ mod tests {
 
     #[test]
     fn test_fee_large_quantity() {
+        // fee = 1000000 * 0.5 * 0.25 * 0.0625 = 7812.5
         let fee = PolymarketFeeModel::calculate_fee(dec!(0.5), dec!(1000000), false);
-        assert_eq!(fee, dec!(15625));
+        assert_eq!(fee, dec!(7812.5));
     }
 
     #[test]
@@ -562,7 +562,6 @@ mod tests {
 
     #[test]
     fn test_mixed_market_fees() {
-        // Simulate trading the same position across different market types
         let price = 0.5;
         let qty = 100.0;
 
@@ -575,15 +574,16 @@ mod tests {
         assert!(sports_fee > free_fee);
         assert_eq!(free_fee, 0.0);
 
-        // Verify relative magnitudes
-        assert!((crypto_fee - 1.5625).abs() < 1e-10);
-        assert!((sports_fee - 0.4375).abs() < 1e-10);
+        // Verify magnitudes with corrected formula
+        assert!((crypto_fee - 0.78125).abs() < 1e-10);
+        assert!((sports_fee - 0.21875).abs() < 1e-10);
     }
 
     #[test]
-    fn test_sports_fee_symmetric() {
+    fn test_fee_not_symmetric() {
+        // With the price factor, fees are NOT symmetric: fee(0.25) < fee(0.75)
         let fee_25 = scalar_fee_with_params(0.25, 100.0, &FeeParams::SPORTS);
         let fee_75 = scalar_fee_with_params(0.75, 100.0, &FeeParams::SPORTS);
-        assert!((fee_25 - fee_75).abs() < 1e-10);
+        assert!(fee_25 < fee_75, "fee at 0.25 should be less than at 0.75");
     }
 }
