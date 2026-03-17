@@ -202,21 +202,6 @@ pub struct Orderbook {
     pub timestamp: DateTime<Utc>,
 }
 
-/// A single executed trade.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Trade {
-    pub market_id: String,
-    pub side: Side,
-    pub price: Decimal,
-    pub quantity: Decimal,
-    #[serde(default)]
-    pub fee: Decimal,
-    #[serde(default = "Utc::now")]
-    pub timestamp: DateTime<Utc>,
-    #[serde(default)]
-    pub strategy: String,
-}
-
 /// Current position in a market.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Position {
@@ -237,36 +222,6 @@ fn default_side() -> Side {
     Side::Buy
 }
 
-/// Data for the late-window strategy evaluation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WindowData {
-    pub current_price: f64,
-    pub open_price: f64,
-    pub remaining_seconds: f64,
-    #[serde(default = "default_epoch_duration")]
-    pub epoch_duration_seconds: f64,
-    #[serde(default)]
-    pub volume: f64,
-    #[serde(default)]
-    pub market_id: String,
-}
-
-fn default_epoch_duration() -> f64 {
-    60.0
-}
-
-/// Result from the AI / LLM analysis.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AIPrediction {
-    /// Probability in [0.0, 1.0].
-    pub probability: f64,
-    /// Confidence in [0.0, 1.0].
-    pub confidence: f64,
-    #[serde(default)]
-    pub reasoning: String,
-    #[serde(default)]
-    pub sources: Vec<String>,
-}
 
 /// Aggregated result from multiple LLM providers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,127 +253,6 @@ pub struct ArbOpportunity {
 
 fn default_confidence_f64() -> f64 {
     1.0
-}
-
-/// A market matched across platforms.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MatchedMarket {
-    pub polymarket: Market,
-    pub kalshi: Market,
-    /// Similarity in [0.0, 1.0].
-    pub similarity: f64,
-}
-
-/// A news item relevant to market analysis.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NewsItem {
-    pub title: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default = "Utc::now")]
-    pub published: DateTime<Utc>,
-    #[serde(default)]
-    pub relevance_score: f64,
-}
-
-/// Generic strategy configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StrategyConfig {
-    pub name: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_max_position")]
-    pub max_position: Decimal,
-    #[serde(default)]
-    pub params: HashMap<String, serde_json::Value>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_max_position() -> Decimal {
-    Decimal::new(1000, 0)
-}
-
-/// Results from a backtest run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BacktestResult {
-    #[serde(default)]
-    pub strategy: String,
-    #[serde(default)]
-    pub trades: Vec<Trade>,
-    #[serde(default)]
-    pub pnl: Decimal,
-    #[serde(default)]
-    pub sharpe: f64,
-    #[serde(default)]
-    pub sortino: f64,
-    #[serde(default)]
-    pub max_drawdown: f64,
-    #[serde(default)]
-    pub win_rate: f64,
-    #[serde(default)]
-    pub profit_factor: f64,
-    #[serde(default)]
-    pub calmar: f64,
-    #[serde(default)]
-    pub total_fees: Decimal,
-    #[serde(default)]
-    pub equity_curve: Vec<f64>,
-    #[serde(default)]
-    pub metadata: HashMap<String, serde_json::Value>,
-}
-
-/// Best parameters found by optimizer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BestParams {
-    #[serde(default)]
-    pub params: HashMap<String, serde_json::Value>,
-    #[serde(default)]
-    pub score: f64,
-    #[serde(default)]
-    pub n_trials: u32,
-}
-
-/// Result from one walk-forward fold.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WalkForwardResult {
-    pub train_start: DateTime<Utc>,
-    pub train_end: DateTime<Utc>,
-    pub test_start: DateTime<Utc>,
-    pub test_end: DateTime<Utc>,
-    #[serde(default)]
-    pub in_sample_sharpe: f64,
-    #[serde(default)]
-    pub out_of_sample_sharpe: f64,
-    #[serde(default)]
-    pub best_params: HashMap<String, serde_json::Value>,
-}
-
-/// Result from a time-series price forecast.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ForecastResult {
-    pub median: Vec<f64>,
-    pub low: Vec<f64>,
-    pub high: Vec<f64>,
-    pub prediction_length: usize,
-}
-
-/// Open-High-Low-Close bar.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OHLC {
-    pub timestamp: DateTime<Utc>,
-    pub open: f64,
-    pub high: f64,
-    pub low: f64,
-    pub close: f64,
-    #[serde(default)]
-    pub volume: f64,
 }
 
 // ---------------------------------------------------------------------------
@@ -603,52 +437,6 @@ mod tests {
         assert_eq!(pos.side, Side::Buy);
     }
 
-    #[test]
-    fn test_strategy_config_defaults() {
-        let json = r#"{"name": "test_strat"}"#;
-        let cfg: StrategyConfig = serde_json::from_str(json).unwrap();
-        assert!(cfg.enabled);
-        assert_eq!(cfg.max_position, dec!(1000));
-        assert!(cfg.params.is_empty());
-    }
-
-    #[test]
-    fn test_backtest_result_defaults() {
-        let json = "{}";
-        let result: BacktestResult = serde_json::from_str(json).unwrap();
-        assert_eq!(result.pnl, Decimal::ZERO);
-        assert_eq!(result.sharpe, 0.0);
-        assert!(result.trades.is_empty());
-        assert!(result.equity_curve.is_empty());
-    }
-
-    #[test]
-    fn test_forecast_result() {
-        let fr = ForecastResult {
-            median: vec![0.5, 0.6, 0.7],
-            low: vec![0.4, 0.5, 0.6],
-            high: vec![0.6, 0.7, 0.8],
-            prediction_length: 3,
-        };
-        assert_eq!(fr.median.len(), 3);
-        assert_eq!(fr.prediction_length, 3);
-    }
-
-    #[test]
-    fn test_ohlc_serde_roundtrip() {
-        let ohlc = OHLC {
-            timestamp: Utc::now(),
-            open: 100.0,
-            high: 105.0,
-            low: 99.0,
-            close: 103.0,
-            volume: 1000.0,
-        };
-        let json = serde_json::to_string(&ohlc).unwrap();
-        let back: OHLC = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.open, 100.0);
-        assert_eq!(back.close, 103.0);
-    }
 
     #[test]
     fn test_arb_opportunity_defaults() {
@@ -666,94 +454,6 @@ mod tests {
         let er: EnsembleResult = serde_json::from_str(json).unwrap();
         assert!(er.probabilities.is_empty());
         assert_eq!(er.weighted_median, 0.0);
-    }
-
-    #[test]
-    fn test_ai_prediction() {
-        let pred = AIPrediction {
-            probability: 0.75,
-            confidence: 0.8,
-            reasoning: "Strong trend".to_string(),
-            sources: vec!["groq".to_string(), "ollama".to_string()],
-        };
-        let json = serde_json::to_string(&pred).unwrap();
-        let back: AIPrediction = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.probability, 0.75);
-        assert_eq!(back.sources.len(), 2);
-    }
-
-    #[test]
-    fn test_window_data_defaults() {
-        let json = r#"{
-            "current_price": 105.0,
-            "open_price": 100.0,
-            "remaining_seconds": 5.0
-        }"#;
-        let wd: WindowData = serde_json::from_str(json).unwrap();
-        assert_eq!(wd.epoch_duration_seconds, 60.0);
-        assert_eq!(wd.volume, 0.0);
-        assert_eq!(wd.market_id, "");
-    }
-
-    #[test]
-    fn test_best_params_defaults() {
-        let json = "{}";
-        let bp: BestParams = serde_json::from_str(json).unwrap();
-        assert!(bp.params.is_empty());
-        assert_eq!(bp.score, 0.0);
-        assert_eq!(bp.n_trials, 0);
-    }
-
-    #[test]
-    fn test_news_item() {
-        let item = NewsItem {
-            title: "Breaking news".to_string(),
-            summary: String::new(),
-            url: "https://example.com".to_string(),
-            source: "reuters".to_string(),
-            published: Utc::now(),
-            relevance_score: 0.95,
-        };
-        let json = serde_json::to_string(&item).unwrap();
-        let back: NewsItem = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.title, "Breaking news");
-        assert_eq!(back.relevance_score, 0.95);
-    }
-
-    #[test]
-    fn test_matched_market() {
-        let poly = Market {
-            market_id: "poly-1".to_string(),
-            question: "Will X?".to_string(),
-            yes_price: 0.6,
-            no_price: 0.4,
-            volume: 0.0,
-            liquidity: 0.0,
-            expiry: None,
-            category: String::new(),
-            fee_category: polybot_core::types::FeeCategory::default(),
-            platform: "polymarket".to_string(),
-            metadata: HashMap::new(),
-        };
-        let kalshi = Market {
-            market_id: "kalshi-1".to_string(),
-            question: "Will X happen?".to_string(),
-            yes_price: 0.65,
-            no_price: 0.35,
-            volume: 0.0,
-            liquidity: 0.0,
-            expiry: None,
-            category: String::new(),
-            fee_category: polybot_core::types::FeeCategory::default(),
-            platform: "kalshi".to_string(),
-            metadata: HashMap::new(),
-        };
-        let mm = MatchedMarket {
-            polymarket: poly,
-            kalshi,
-            similarity: 0.92,
-        };
-        assert_eq!(mm.similarity, 0.92);
     }
 
     // ====================================================================

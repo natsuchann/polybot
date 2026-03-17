@@ -1406,8 +1406,8 @@ mod tests {
     #[test]
     fn test_stats_elapsed() {
         let stats = CollectionStats::new();
-        // elapsed should be >= 0
-        assert!(stats.elapsed().as_nanos() >= 0);
+        // elapsed should be non-trivial (at least 0 but also verifies no panic)
+        let _ = stats.elapsed();
     }
 
     #[test]
