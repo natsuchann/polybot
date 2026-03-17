@@ -146,6 +146,10 @@ pub struct TradingConfig {
     #[serde(default = "default_loop_interval_ms")]
     pub loop_interval_ms: u64,
 
+    /// Path to the persistent trade history JSONL file.
+    #[serde(default = "default_trade_history_path")]
+    pub trade_history_path: String,
+
     /// Derived list of enabled strategy names (populated by `BotConfig::from_file`/`parse`).
     #[serde(default)]
     pub enabled_strategies: Vec<String>,
@@ -178,6 +182,10 @@ fn default_loop_interval_ms() -> u64 {
     1000
 }
 
+fn default_trade_history_path() -> String {
+    "data/trades.jsonl".to_string()
+}
+
 impl Default for TradingConfig {
     fn default() -> Self {
         Self {
@@ -186,6 +194,7 @@ impl Default for TradingConfig {
             max_positions: default_max_positions(),
             max_position_pct: default_max_position_pct(),
             loop_interval_ms: default_loop_interval_ms(),
+            trade_history_path: default_trade_history_path(),
             enabled_strategies: Vec::new(),
         }
     }
@@ -235,8 +244,12 @@ impl RiskConfig {
         self.circuit_breaker_consecutive_losses
     }
 
-    pub fn daily_loss_limit(&self) -> f64 {
-        -(self.circuit_breaker_daily_loss_pct / 100.0 * default_max_exposure())
+    pub fn daily_loss_limit(&self, max_exposure_usd: f64) -> f64 {
+        -(self.circuit_breaker_daily_loss_pct / 100.0 * max_exposure_usd)
+    }
+
+    pub fn weekly_loss_limit(&self, max_exposure_usd: f64) -> f64 {
+        -(self.circuit_breaker_weekly_loss_pct / 100.0 * max_exposure_usd)
     }
 }
 
@@ -440,18 +453,6 @@ impl Default for HttpConfig {
 /// ML pipeline configuration matching `[ml]` in base.toml.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlConfig {
-    #[serde(default = "default_kalman_process_noise")]
-    pub kalman_process_noise: f64,
-    #[serde(default = "default_kalman_measurement_noise")]
-    pub kalman_measurement_noise: f64,
-    #[serde(default = "default_hawkes_mu")]
-    pub hawkes_mu: f64,
-    #[serde(default = "default_hawkes_alpha")]
-    pub hawkes_alpha: f64,
-    #[serde(default = "default_hawkes_beta")]
-    pub hawkes_beta: f64,
-    #[serde(default = "default_hawkes_informed_threshold")]
-    pub hawkes_informed_threshold: f64,
     #[serde(default = "default_adwin_delta")]
     pub adwin_delta: f64,
     #[serde(default = "default_mab_discount_factor")]
@@ -463,29 +464,11 @@ pub struct MlConfig {
     pub ml_gate_threshold: f64,
 }
 
-fn default_kalman_process_noise() -> f64 {
-    0.001
-}
-fn default_kalman_measurement_noise() -> f64 {
+fn default_adwin_delta() -> f64 {
     0.01
 }
-fn default_hawkes_mu() -> f64 {
-    0.1
-}
-fn default_hawkes_alpha() -> f64 {
-    0.5
-}
-fn default_hawkes_beta() -> f64 {
-    1.0
-}
-fn default_hawkes_informed_threshold() -> f64 {
-    3.0
-}
-fn default_adwin_delta() -> f64 {
-    0.002
-}
 fn default_mab_discount_factor() -> f64 {
-    0.999
+    0.97
 }
 fn default_ml_gate_threshold() -> f64 {
     0.52
@@ -497,12 +480,6 @@ fn default_signal_combiner_lr() -> f64 {
 impl Default for MlConfig {
     fn default() -> Self {
         Self {
-            kalman_process_noise: default_kalman_process_noise(),
-            kalman_measurement_noise: default_kalman_measurement_noise(),
-            hawkes_mu: default_hawkes_mu(),
-            hawkes_alpha: default_hawkes_alpha(),
-            hawkes_beta: default_hawkes_beta(),
-            hawkes_informed_threshold: default_hawkes_informed_threshold(),
             adwin_delta: default_adwin_delta(),
             mab_discount_factor: default_mab_discount_factor(),
             signal_combiner_learning_rate: default_signal_combiner_lr(),
@@ -628,6 +605,21 @@ mod tests {
     }
 
     #[test]
+    fn test_loss_limit_uses_actual_exposure() {
+        let rc = RiskConfig {
+            circuit_breaker_daily_loss_pct: 10.0,
+            circuit_breaker_weekly_loss_pct: 25.0,
+            ..RiskConfig::default()
+        };
+        // With $500 exposure: daily limit = -(10/100 * 500) = -50
+        assert_eq!(rc.daily_loss_limit(500.0), -50.0);
+        // With $500 exposure: weekly limit = -(25/100 * 500) = -125
+        assert_eq!(rc.weekly_loss_limit(500.0), -125.0);
+        // With $1000 exposure: daily limit = -(10/100 * 1000) = -100
+        assert_eq!(rc.daily_loss_limit(1000.0), -100.0);
+    }
+
+    #[test]
     fn test_default_redis_config() {
         let rc = RedisConfig::default();
         assert_eq!(rc.url, "redis://127.0.0.1:6379");
@@ -730,9 +722,9 @@ mod tests {
             enabled = true
             min_profit_bps = 10
 
-            [strategies.market_maker]
+            [strategies.longshot_bias]
             enabled = false
-            spread_bps = 50
+            min_bias_bps = 200
         "#;
         let config = BotConfig::parse(toml).unwrap();
         assert_eq!(config.trading.mode, "paper");
@@ -757,7 +749,7 @@ mod tests {
         assert_eq!(config.http.port, 9090);
         assert_eq!(config.strategies.len(), 2);
         assert!(config.strategies["sub_dollar"].enabled);
-        assert!(!config.strategies["market_maker"].enabled);
+        assert!(!config.strategies["longshot_bias"].enabled);
         // enabled_strategies derived from strategies map
         assert_eq!(config.trading.enabled_strategies, vec!["sub_dollar"]);
         // Flat params captured
@@ -767,9 +759,9 @@ mod tests {
                 .contains_key("min_profit_bps")
         );
         assert!(
-            config.strategies["market_maker"]
+            config.strategies["longshot_bias"]
                 .params
-                .contains_key("spread_bps")
+                .contains_key("min_bias_bps")
         );
     }
 
@@ -836,17 +828,17 @@ mod tests {
         let toml = r#"
             [strategies.sub_dollar]
             enabled = true
-            [strategies.market_maker]
+            [strategies.correlation]
             enabled = true
-            [strategies.ai_arb]
+            [strategies.longshot_bias]
             enabled = false
         "#;
         let config = BotConfig::parse(toml).unwrap();
         let enabled = &config.trading.enabled_strategies;
         assert_eq!(enabled.len(), 2);
         assert!(enabled.contains(&"sub_dollar".to_string()));
-        assert!(enabled.contains(&"market_maker".to_string()));
-        assert!(!enabled.contains(&"ai_arb".to_string()));
+        assert!(enabled.contains(&"correlation".to_string()));
+        assert!(!enabled.contains(&"longshot_bias".to_string()));
     }
 
     #[test]
@@ -869,7 +861,7 @@ mod tests {
 
         // [risk]
         assert_eq!(config.risk.circuit_breaker_consecutive_losses, 5);
-        assert_eq!(config.risk.circuit_breaker_daily_loss_pct, 20.0);
+        assert_eq!(config.risk.circuit_breaker_daily_loss_pct, 10.0);
         assert_eq!(config.risk.circuit_breaker_weekly_loss_pct, 35.0);
         assert_eq!(config.risk.half_kelly_window, 100);
         assert_eq!(config.risk.inventory_limit_pct, 40.0);
@@ -888,26 +880,20 @@ mod tests {
         assert_eq!(config.monitoring.health_check_port, 8080);
 
         // [ml]
-        assert_eq!(config.ml.adwin_delta, 0.002);
-        assert_eq!(config.ml.mab_discount_factor, 0.999);
+        assert_eq!(config.ml.adwin_delta, 0.01);
+        assert_eq!(config.ml.mab_discount_factor, 0.97);
 
-        // All 10 strategy names must be present
+        // All 4 strategy names must be present
         let expected_strategies = [
-            "market_maker",
-            "late_window",
-            "ai_arb",
             "correlation",
             "sub_dollar",
-            "cross_platform",
             "negrisk_arb",
             "longshot_bias",
-            "oracle_window",
-            "smart_money",
         ];
         assert_eq!(
             config.strategies.len(),
-            10,
-            "expected 10 strategies, got {}: {:?}",
+            4,
+            "expected 4 strategies, got {}: {:?}",
             config.strategies.len(),
             config.strategies.keys().collect::<Vec<_>>()
         );
@@ -919,42 +905,28 @@ mod tests {
             );
         }
 
-        // hmm_regime must NOT be present (it's an ML module, not a strategy)
-        assert!(
-            !config.strategies.contains_key("hmm_regime"),
-            "hmm_regime should not be in strategies"
-        );
-
-        // Enabled in base: late_window, correlation, sub_dollar, negrisk_arb, longshot_bias
-        assert!(!config.strategies["market_maker"].enabled); // Disabled: negative Sharpe
-        assert!(config.strategies["late_window"].enabled);
+        // All 4 strategies enabled in base
         assert!(config.strategies["correlation"].enabled);
         assert!(config.strategies["sub_dollar"].enabled);
         assert!(config.strategies["negrisk_arb"].enabled);
         assert!(config.strategies["longshot_bias"].enabled);
 
-        // Disabled in base: the other 5
-        assert!(!config.strategies["ai_arb"].enabled);
-        assert!(!config.strategies["cross_platform"].enabled);
-        assert!(!config.strategies["oracle_window"].enabled);
-        assert!(!config.strategies["smart_money"].enabled);
-
         // enabled_strategies derived
         let enabled = &config.trading.enabled_strategies;
-        assert_eq!(enabled.len(), 5);
+        assert_eq!(enabled.len(), 4);
         assert!(enabled.contains(&"sub_dollar".to_string()));
         assert!(enabled.contains(&"negrisk_arb".to_string()));
         assert!(enabled.contains(&"longshot_bias".to_string()));
         assert!(enabled.contains(&"correlation".to_string()));
-        assert!(enabled.contains(&"late_window".to_string()));
     }
 
     #[test]
     fn test_ml_config_defaults() {
         let ml = MlConfig::default();
-        assert_eq!(ml.kalman_process_noise, 0.001);
-        assert_eq!(ml.adwin_delta, 0.002);
-        assert_eq!(ml.mab_discount_factor, 0.999);
+        assert_eq!(ml.adwin_delta, 0.01);
+        assert_eq!(ml.mab_discount_factor, 0.97);
+        assert_eq!(ml.signal_combiner_learning_rate, 0.01);
+        assert_eq!(ml.ml_gate_threshold, 0.52);
     }
 
     #[test]
@@ -977,9 +949,9 @@ mod tests {
             enabled = true
             min_profit_bps = 10
 
-            [strategies.market_maker]
+            [strategies.longshot_bias]
             enabled = true
-            spread_bps = 50
+            min_bias_bps = 200
             "#,
         )
         .unwrap();
@@ -989,8 +961,8 @@ mod tests {
             [trading]
             mode = "live"
 
-            [strategies.market_maker]
-            spread_bps = 40
+            [strategies.longshot_bias]
+            min_bias_bps = 326
             "#,
         )
         .unwrap();
@@ -1018,16 +990,16 @@ mod tests {
                 .unwrap(),
             10
         );
-        // market_maker.spread_bps overridden
+        // longshot_bias.min_bias_bps overridden
         assert_eq!(
-            table["strategies"]["market_maker"]["spread_bps"]
+            table["strategies"]["longshot_bias"]["min_bias_bps"]
                 .as_integer()
                 .unwrap(),
-            40
+            326
         );
-        // market_maker.enabled preserved from base (not overridden in this test fixture)
+        // longshot_bias.enabled preserved from base (not overridden in this test fixture)
         assert!(
-            table["strategies"]["market_maker"]["enabled"]
+            table["strategies"]["longshot_bias"]["enabled"]
                 .as_bool()
                 .unwrap()
         );
