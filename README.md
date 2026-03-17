@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/natsuchann/polybot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/natsuchann/polybot/ci.yml?style=flat-square&label=build&color=18181B&labelColor=18181B" alt="CI"></a>&nbsp;
-  <img src="https://img.shields.io/badge/tests-1435-18181B?style=flat-square&labelColor=18181B" alt="Tests">&nbsp;
-  <img src="https://img.shields.io/badge/license-MIT-18181B?style=flat-square&labelColor=18181B" alt="License">
+  <a href="https://github.com/natsuchann/polybot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/natsuchann/polybot/ci.yml?style=flat-square&label=build" alt="CI"></a>&nbsp;
+  <img src="https://img.shields.io/badge/tests-1435_passing-6366F1?style=flat-square" alt="Tests">&nbsp;
+  <img src="https://img.shields.io/badge/license-MIT-6366F1?style=flat-square" alt="License">
 </p>
 
 <br>
@@ -21,41 +21,44 @@ Entirely Rust.
 ### &ensp; How It Works
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#18181B', 'primaryTextColor': '#FAFAFA', 'primaryBorderColor': '#27272A', 'lineColor': '#3F3F46', 'secondaryColor': '#18181B', 'tertiaryColor': '#18181B', 'fontSize': '13px'}}}%%
 flowchart LR
-    subgraph data [" "]
-        A1([Polymarket API]):::dim
-        A2([Polymarket WS]):::dim
-        A3([Binance WS]):::dim
+    subgraph Sources
+        A1([Polymarket API]):::src
+        A2([Polymarket WS]):::src
+        A3([Binance WS]):::src
     end
 
-    subgraph strategies [" "]
-        B1[Longshot Bias]:::core
-        B2[Correlation]:::core
-        B3[NegRisk]:::core
-        B4[Sub-Dollar]:::core
+    subgraph Strategies
+        B1[Longshot Bias]:::strat
+        B2[Correlation]:::strat
+        B3[NegRisk]:::strat
+        B4[Sub-Dollar]:::strat
     end
 
-    subgraph ml [" "]
-        C1[BayesianStacker]:::accent
-        C2[Thompson MAB]:::accent
+    subgraph ML
+        C1[BayesianStacker]:::ml
+        C2[Thompson MAB]:::ml
+        C3[ADWIN Drift]:::drift
     end
 
-    subgraph exec [" "]
-        D1[Kelly Sizing]:::muted
-        D2[Risk Gate]:::muted
-        D3[EIP-712]:::muted
+    subgraph Execution
+        D1[Kelly Sizing]:::exec
+        D2[Risk Gate]:::exec
+        D3[EIP-712 Sign]:::exec
     end
 
     A1 & A2 & A3 --> B1 & B2 & B3 & B4
     B1 & B2 & B3 & B4 --> C1 --> C2
     C2 --> D1 --> D2 --> D3
     D3 -->|signed orders| A1
+    D3 -.->|P&L| C3
+    C3 -.->|tighten gate| C1
 
-    classDef dim fill:#09090B,stroke:#27272A,color:#71717A
-    classDef core fill:#18181B,stroke:#6366F1,color:#E4E4E7,stroke-width:1.5px
-    classDef accent fill:#18181B,stroke:#8B5CF6,color:#C4B5FD,stroke-width:1.5px
-    classDef muted fill:#18181B,stroke:#27272A,color:#A1A1AA
+    classDef src fill:#DBEAFE,stroke:#3B82F6,color:#1E40AF,stroke-width:1.5px
+    classDef strat fill:#E0E7FF,stroke:#6366F1,color:#3730A3,stroke-width:1.5px
+    classDef ml fill:#EDE9FE,stroke:#8B5CF6,color:#5B21B6,stroke-width:1.5px
+    classDef drift fill:#FEF3C7,stroke:#F59E0B,color:#92400E,stroke-width:1.5px
+    classDef exec fill:#D1FAE5,stroke:#10B981,color:#065F46,stroke-width:1.5px
 ```
 
 <br>
@@ -75,29 +78,30 @@ flowchart LR
 ### &ensp; Signal Pipeline
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': {'primaryColor': '#18181B', 'primaryTextColor': '#FAFAFA', 'primaryBorderColor': '#27272A', 'lineColor': '#3F3F46', 'fontSize': '12px'}}}%%
 flowchart TD
-    A[Market Scan]:::dim --> B[4 Signal Generators]:::core
+    A[Market Scan]:::src --> B[4 Signal Generators]:::strat
     B --> C{Conflicts?}:::check
-    C -->|drop| X[ ]:::gone
-    C -->|clean| D[BayesianStacker]:::accent
-    D --> E{ML Gate}:::check
-    E -->|below threshold| X
-    E -->|pass| F[MAB Select]:::accent
-    F --> G[Kelly Size]:::muted
-    G --> H{Risk Check}:::check
-    H -->|blocked| X
-    H -->|clear| I[Execute]:::exec
-    I --> J[P&L]:::dim
-    J -.->|learn| D
+    C -->|yes — drop| X1(( )):::drop
+    C -->|no| D[BayesianStacker]:::ml
+    D --> E{P > 0.50 ?}:::check
+    E -->|no — skip| X2(( )):::drop
+    E -->|yes| F[MAB Strategy Select]:::ml
+    F -->|boost 1.3x| G[Kelly Sizing]:::exec
+    G --> H{Risk Checks}:::check
+    H -->|blocked| X3(( )):::drop
+    H -->|clear| I[Execute Order]:::exec
+    I --> J[P&L Result]:::src
+    J -.->|update weights| D
+    J -.->|feed drift detector| K[ADWIN]:::drift
+    K -.->|regime shift — tighten gate +0.05| E
 
-    classDef dim fill:#09090B,stroke:#27272A,color:#71717A
-    classDef core fill:#18181B,stroke:#6366F1,color:#E4E4E7,stroke-width:1.5px
-    classDef accent fill:#18181B,stroke:#8B5CF6,color:#C4B5FD,stroke-width:1.5px
-    classDef muted fill:#18181B,stroke:#27272A,color:#A1A1AA
-    classDef check fill:#09090B,stroke:#3F3F46,color:#A1A1AA
-    classDef exec fill:#18181B,stroke:#10B981,color:#6EE7B7,stroke-width:1.5px
-    classDef gone fill:none,stroke:none,color:none
+    classDef src fill:#DBEAFE,stroke:#3B82F6,color:#1E40AF,stroke-width:1.5px
+    classDef strat fill:#E0E7FF,stroke:#6366F1,color:#3730A3,stroke-width:1.5px
+    classDef ml fill:#EDE9FE,stroke:#8B5CF6,color:#5B21B6,stroke-width:1.5px
+    classDef exec fill:#D1FAE5,stroke:#10B981,color:#065F46,stroke-width:1.5px
+    classDef drift fill:#FEF3C7,stroke:#F59E0B,color:#92400E,stroke-width:1.5px
+    classDef check fill:#F4F4F5,stroke:#A1A1AA,color:#52525B,stroke-width:1px
+    classDef drop fill:#FEE2E2,stroke:#EF4444,color:#991B1B,stroke-width:1px
 ```
 
 <br>
