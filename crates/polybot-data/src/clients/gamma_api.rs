@@ -91,6 +91,8 @@ impl GammaClient {
         }
         if closed {
             params.push(("closed", "true".to_string()));
+        } else {
+            params.push(("closed", "false".to_string()));
         }
 
         let resp = self

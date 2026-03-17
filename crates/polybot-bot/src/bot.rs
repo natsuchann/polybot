@@ -1042,7 +1042,7 @@ impl Bot {
             // --- Fetch and filter market data ---
             let gamma_markets = {
                 let gamma = GammaClient::default_url();
-                let fetch_limit = (self.config.trading.max_positions * 5).max(50); // 5x positions
+                let fetch_limit = (self.config.trading.max_positions * 20).max(200); // fetch wide, filter tight
                 match gamma
                     .get_markets(true, false, fetch_limit, 0, "volume")
                     .await
@@ -1100,10 +1100,13 @@ impl Bot {
             };
 
             if gamma_markets.is_empty() {
-                debug!("bot.no_markets_after_filter");
+                info!(
+                    "bot.no_markets_after_filter — all markets filtered out (check resolution window / volume / price bounds)"
+                );
                 tokio::time::sleep(interval).await;
                 continue;
             }
+            info!(count = gamma_markets.len(), "bot.markets_after_filter");
 
             // Convert GammaMarkets to strategy Markets for scanner/caching
             let strategy_markets: Vec<Market> = gamma_markets
