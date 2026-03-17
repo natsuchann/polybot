@@ -1056,7 +1056,16 @@ impl Bot {
                             .market_selection
                             .as_ref()
                             .and_then(|v| v.get("max_days_to_resolution"))
-                            .and_then(|v| v.as_float());
+                            .and_then(|v| {
+                                v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
+                            });
+                        // Log resolution config on first fetch for debugging
+                        if max_resolution_days.is_none() {
+                            debug!(
+                                has_market_selection = self.config.market_selection.is_some(),
+                                "bot.resolution_filter_disabled — no max_days_to_resolution in config"
+                            );
+                        }
                         let now = Utc::now();
                         gms.into_iter()
                             .filter(|m| {
