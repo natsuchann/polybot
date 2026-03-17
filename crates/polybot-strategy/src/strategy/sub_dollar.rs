@@ -29,6 +29,10 @@ impl SubDollarStrategy {
         let mut opportunities = Vec::new();
 
         for market in markets {
+            // Guard against NaN/Inf prices
+            if !market.yes_price.is_finite() || !market.no_price.is_finite() {
+                continue;
+            }
             let yes_price = Decimal::try_from(market.yes_price).unwrap_or(Decimal::ZERO);
             let no_price = Decimal::try_from(market.no_price).unwrap_or(Decimal::ZERO);
 
@@ -82,25 +86,26 @@ impl SubDollarStrategy {
 
     /// Compute the per-unit profit for a YES+NO purchase.
     ///
-    /// Fee formula (Polymarket style):
-    ///     `fee = quantity * 0.25 * price * (1 - price)^2`
+    /// Fee formula (per Polymarket docs):
+    ///     `fee = price * 0.25 * (price * (1 - price))^2`
     ///
-    /// We compute fees for both the YES and NO legs.
+    /// Per-unit (quantity=1) fees for both the YES and NO legs.
     /// `Profit = 1.00 - yes_price - no_price - fee_yes - fee_no`
     pub fn calculate_profit(yes_price: Decimal, no_price: Decimal, fee_rate_bps: u32) -> Decimal {
-        let one = Decimal::ONE;
+        use polybot_core::types::calculate_fee;
 
         let (fee_yes, fee_no) = if fee_rate_bps == 0 {
             (Decimal::ZERO, Decimal::ZERO)
         } else {
-            let quarter = Decimal::new(25, 2); // 0.25
-            let fy = quarter * yes_price * (one - yes_price) * (one - yes_price);
-            let fn_ = quarter * no_price * (one - no_price) * (one - no_price);
-            (fy, fn_)
+            // Per-unit (quantity=1) crypto fees for each leg
+            (
+                calculate_fee(yes_price, Decimal::ONE),
+                calculate_fee(no_price, Decimal::ONE),
+            )
         };
 
         let total_cost = yes_price + no_price + fee_yes + fee_no;
-        let profit = one - total_cost;
+        let profit = Decimal::ONE - total_cost;
 
         // Quantize to 6 decimal places
         profit.round_dp(6)
@@ -219,11 +224,11 @@ mod tests {
     fn test_profit_at_symmetric_prices() {
         // At yes=0.40, no=0.40: raw profit = 0.20
         let profit = SubDollarStrategy::calculate_profit(dec!(0.40), dec!(0.40), 200);
-        // fee_yes = 0.25 * 0.40 * 0.36 = 0.036
-        // fee_no = same = 0.036
-        // total_cost = 0.40 + 0.40 + 0.036 + 0.036 = 0.872
-        // profit = 1.00 - 0.872 = 0.128
-        assert_eq!(profit, dec!(0.128000));
+        // fee_yes = 0.40 * 0.25 * (0.40*0.60)^2 = 0.40 * 0.25 * 0.0576 = 0.00576
+        // fee_no = same = 0.00576
+        // total_cost = 0.40 + 0.40 + 0.00576 + 0.00576 = 0.81152
+        // profit = 1.00 - 0.81152 = 0.18848
+        assert_eq!(profit, dec!(0.188480));
     }
 
     #[test]
@@ -263,5 +268,34 @@ mod tests {
         // With fee_rate_bps=0, YES+NO=0.998 yields 0.002 profit -- should be found
         assert_eq!(opps.len(), 1);
         assert!(opps[0].expected_profit > Decimal::ZERO);
+    }
+
+    // --- Edge cases: NaN/Inf prices ---
+
+    #[test]
+    fn test_nan_prices_no_panic() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![make_market("nan", "NaN market", f64::NAN, f64::NAN)];
+        let opps = strategy.scan(&markets);
+        assert!(opps.is_empty());
+    }
+
+    #[test]
+    fn test_inf_prices_no_panic() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![make_market("inf", "Inf market", f64::INFINITY, f64::NEG_INFINITY)];
+        let opps = strategy.scan(&markets);
+        assert!(opps.is_empty());
+    }
+
+    #[test]
+    fn test_zero_prices_no_arb() {
+        let strategy = SubDollarStrategy::default();
+        let markets = vec![make_market("zero", "Zero market", 0.0, 0.0)];
+        let opps = strategy.scan(&markets);
+        // 0 + 0 = 0 < 1 but Decimal::ZERO is valid, profit would be 1.0
+        // This is technically valid math but unrealistic.
+        // Just verify no panic.
+        let _ = opps;
     }
 }

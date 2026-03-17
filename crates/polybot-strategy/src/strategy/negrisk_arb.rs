@@ -297,16 +297,14 @@ impl NegRiskArbStrategy {
     }
 
     /// Estimate profit after Polymarket fees.
-    ///
-    /// Fee formula per leg: `fee = qty * price * 0.25 * (price * (1 - price))^2`
     pub fn estimated_profit(
         opportunity: &NegRiskOpportunity,
         size: Decimal,
         market: &NegRiskMarket,
     ) -> Decimal {
+        use polybot_core::types::calculate_fee;
+
         let raw_profit = opportunity.edge * size;
-        let quarter = Decimal::new(25, 2);
-        let one = Decimal::ONE;
 
         // Sum fees across all legs using actual prices
         let total_fee: Decimal = match opportunity.arb_type {
@@ -315,11 +313,7 @@ impl NegRiskArbStrategy {
                 market
                     .outcomes
                     .iter()
-                    .map(|o| {
-                        let p = o.yes_price;
-                        let p_comp = p * (one - p);
-                        size * p * quarter * p_comp * p_comp
-                    })
+                    .map(|o| calculate_fee(o.yes_price, size))
                     .sum()
             }
             ArbType::SumAbove => {
@@ -330,8 +324,7 @@ impl NegRiskArbStrategy {
                     .map(|o| o.no_price)
                     .min()
                     .unwrap_or(Decimal::new(50, 2));
-                let p_comp = cheapest_no * (one - cheapest_no);
-                size * cheapest_no * quarter * p_comp * p_comp
+                calculate_fee(cheapest_no, size)
             }
             ArbType::PairwiseConversion => {
                 // Single NO purchase on the mispriced outcome
@@ -348,8 +341,7 @@ impl NegRiskArbStrategy {
                     .map(|o| o.no_price)
                     .next()
                     .unwrap_or(Decimal::new(50, 2));
-                let p_comp = price * (one - price);
-                size * price * quarter * p_comp * p_comp
+                calculate_fee(price, size)
             }
         };
 

@@ -810,13 +810,9 @@ impl Bot {
         let price = Decimal::try_from(signal.price).unwrap_or(Decimal::ZERO);
         let quantity = Decimal::try_from(signal.quantity).unwrap_or(Decimal::ONE);
 
-        // Polymarket fee formula: fee = quantity * price * 0.25 * (p * (1 - p))^2
         // Conservative: uses crypto fee model (exponent=2) for all markets.
         // Sports markets have lower fees (exponent=1) but overstating is safer for risk management.
-        let quarter = Decimal::new(25, 2);
-        let one = Decimal::ONE;
-        let p_comp = price * (one - price);
-        let fee = quantity * price * quarter * p_comp * p_comp;
+        let fee = polybot_core::types::calculate_fee(price, quantity);
 
         BotTrade {
             market_id: signal.market_id.clone(),
@@ -1964,12 +1960,9 @@ impl Bot {
                 .map(|entry| entry.value().strategy.clone())
                 .unwrap_or_else(|| "live".to_string());
 
-            // Compute fee for reconciled fills using the same crypto fee formula
-            // as paper trades: fee = qty * price * 0.25 * (p * (1 - p))^2
-            // Without this, P&L for live fills would be overstated.
-            let quarter = Decimal::new(25, 2);
-            let p_comp = order.price * (Decimal::ONE - order.price);
-            let fee = order.quantity * order.price * quarter * p_comp * p_comp;
+            // Compute fee for reconciled fills — without this, P&L for live fills
+            // would be overstated. Uses crypto fee model (conservative).
+            let fee = polybot_core::types::calculate_fee(order.price, order.quantity);
 
             let mut trade = BotTrade {
                 market_id: order.market_id.clone(),

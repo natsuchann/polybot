@@ -163,14 +163,14 @@ fn get_f64(params: &HashMap<String, Value>, key: &str, default: f64) -> f64 {
     if v.is_finite() { v } else { default }
 }
 
-/// Crypto fee per contract: fee = 0.25 * (p * (1 - p))^2
+/// Crypto fee per contract (quantity=1): fee = price * 0.25 * (p * (1 - p))^2
 /// Returns 0.0 for prices outside the valid (0, 1) range.
 fn crypto_fee_per_contract(price: f64) -> f64 {
     if price <= 0.0 || price >= 1.0 {
         return 0.0;
     }
     let p_comp = price * (1.0 - price);
-    0.25 * p_comp * p_comp
+    price * 0.25 * p_comp * p_comp
 }
 
 /// Kelly-aware position sizing: uses strategy edge estimate when available,
@@ -593,7 +593,7 @@ impl LiveSignalGenerator for CorrelationSignalGen {
                 continue;
             }
 
-            // Calculate average YES price across the category (only markets with valid prices)
+            // Calculate mean and standard deviation for z-score based detection
             let valid_prices: Vec<f64> = markets
                 .iter()
                 .filter_map(|(_, s)| s.last_yes_price)
@@ -601,10 +601,33 @@ impl LiveSignalGenerator for CorrelationSignalGen {
             if valid_prices.is_empty() {
                 continue;
             }
-            let avg_yes: f64 = valid_prices.iter().sum::<f64>() / valid_prices.len() as f64;
+            let n = valid_prices.len() as f64;
+            let avg_yes: f64 = valid_prices.iter().sum::<f64>() / n;
             if !avg_yes.is_finite() || div_threshold <= 0.0 {
                 continue;
             }
+
+            // Standard deviation for z-score normalization
+            let variance: f64 = valid_prices
+                .iter()
+                .map(|p| (p - avg_yes) * (p - avg_yes))
+                .sum::<f64>()
+                / n;
+            let std_dev = variance.sqrt();
+            // Skip groups with very low dispersion (all prices similar = no divergence to trade)
+            if !std_dev.is_finite() || std_dev < 0.02 {
+                continue;
+            }
+
+            // Regime adaptation: widen threshold in degraded regime
+            let rolling_wr = get_f64(params, "_rolling_win_rate", 0.6);
+            let regime_scale = if rolling_wr >= 0.55 {
+                1.0
+            } else if rolling_wr >= 0.40 {
+                1.3
+            } else {
+                1.7
+            };
 
             for (cid, state) in markets {
                 let yes_price = match state.last_yes_price {
@@ -612,13 +635,17 @@ impl LiveSignalGenerator for CorrelationSignalGen {
                     _ => continue,
                 };
                 let divergence = yes_price - avg_yes;
+                let z_score = divergence / std_dev;
 
                 // Fee-aware threshold: divergence must exceed fees + min threshold
                 let fee = crypto_fee_per_contract(yes_price);
-                let effective_threshold = div_threshold + fee;
+                let fee_in_std = if std_dev > 1e-12 { fee / std_dev } else { 0.0 };
+                // Use z-score threshold: default ~1.5 sigma, adjusted for regime
+                let z_threshold = (div_threshold / std_dev.max(0.01)) * regime_scale + fee_in_std;
+                let effective_z = z_threshold.max(1.0); // minimum 1 sigma
 
                 // If this market has diverged significantly from category average
-                if divergence.abs() > effective_threshold {
+                if z_score.abs() > effective_z {
                     // Bet on convergence: if price is above average, sell; below, buy
                     let side = if divergence > 0.0 {
                         SignalSide::Sell
@@ -626,7 +653,9 @@ impl LiveSignalGenerator for CorrelationSignalGen {
                         SignalSide::Buy
                     };
                     let base_qty = position_size(params, yes_price, 100.0);
-                    let raw_qty = base_qty * divergence.abs() / div_threshold;
+                    // Scale quantity by how extreme the z-score is
+                    let z_ratio = z_score.abs() / effective_z;
+                    let raw_qty = base_qty * z_ratio;
                     let qty = if raw_qty.is_finite() {
                         raw_qty.min(base_qty * 2.0).max(1.0)
                     } else {

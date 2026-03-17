@@ -9,15 +9,9 @@ use tracing::info;
 
 use crate::models::{ArbOpportunity, Market, Order, OrderType, Side};
 
-/// Crypto fee per contract: fee = price * 0.25 * (price * (1 - price))^2
+/// Crypto fee per contract (quantity=1).
 fn crypto_fee(price: Decimal) -> Decimal {
-    let one = Decimal::ONE;
-    if price <= Decimal::ZERO || price >= one {
-        return Decimal::ZERO;
-    }
-    let quarter = Decimal::new(25, 2);
-    let p_comp = price * (one - price);
-    price * quarter * p_comp * p_comp
+    polybot_core::types::calculate_fee(price, Decimal::ONE)
 }
 
 /// A directed logical implication between two markets.
