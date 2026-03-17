@@ -157,14 +157,14 @@ impl BayesianStacker {
             log_weights.insert(name.clone(), w.max(1e-300).ln());
         }
 
+        let outcome_clamped = outcome.clamp(0.0, 1.0);
         for signal in signals {
-            // P(outcome | signal_i): Bernoulli likelihood
+            // P(outcome | signal_i): continuous Bernoulli log-likelihood
+            // log L = outcome * ln(p) + (1 - outcome) * ln(1 - p)
+            // This preserves reward granularity instead of binary thresholding.
             let p = signal.probability.clamp(1e-10, 1.0 - 1e-10);
-            let log_likelihood = if outcome > 0.5 {
-                p.ln()
-            } else {
-                (1.0 - p).ln()
-            };
+            let log_likelihood =
+                outcome_clamped * p.ln() + (1.0 - outcome_clamped) * (1.0 - p).ln();
 
             if let Some(lw) = log_weights.get_mut(&signal.name) {
                 *lw += self.learning_rate * log_likelihood;
@@ -353,6 +353,53 @@ mod tests {
         let stacker = BayesianStacker::new();
         assert!((stacker.learning_rate - 0.01).abs() < 1e-10);
         assert!((stacker.prior_strength - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_update_weights_continuous_outcome() {
+        // Verify that continuous outcomes (not just 0/1) properly influence weights.
+        // A source predicting 0.7 should gain weight when outcome is 0.8 (close),
+        // and a source predicting 0.2 should lose weight.
+        let mut stacker = BayesianStacker::with_params(1.0, 1.0);
+        let signals = vec![
+            SignalSource::new("close", 0.5, 0.7, 0.8),
+            SignalSource::new("far", 0.5, 0.2, 0.8),
+        ];
+
+        // Continuous outcome = 0.8
+        stacker.update_weights(&signals, 0.8);
+
+        let close_w = stacker.weights["close"];
+        let far_w = stacker.weights["far"];
+        assert!(
+            close_w > far_w,
+            "source predicting 0.7 should get higher weight when outcome=0.8: close={} vs far={}",
+            close_w,
+            far_w
+        );
+    }
+
+    #[test]
+    fn test_update_weights_intermediate_outcome() {
+        // Outcome exactly at 0.5 should still produce valid weight updates
+        // (previously this was the threshold boundary)
+        let mut stacker = BayesianStacker::with_params(1.0, 1.0);
+        let signals = vec![
+            SignalSource::new("high", 0.5, 0.9, 0.8),
+            SignalSource::new("mid", 0.5, 0.5, 0.8),
+        ];
+
+        stacker.update_weights(&signals, 0.5);
+
+        let high_w = stacker.weights["high"];
+        let mid_w = stacker.weights["mid"];
+        // Source predicting 0.5 should get higher weight when outcome=0.5
+        assert!(
+            mid_w > high_w,
+            "source predicting 0.5 should get higher weight when outcome=0.5: mid={} vs high={}",
+            mid_w,
+            high_w
+        );
     }
 
     #[test]

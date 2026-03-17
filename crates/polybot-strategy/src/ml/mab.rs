@@ -136,8 +136,8 @@ impl ThompsonSampler {
             arm.beta_param *= arm.discount;
 
             // Ensure parameters don't decay below a minimum
-            arm.alpha = arm.alpha.max(0.01);
-            arm.beta_param = arm.beta_param.max(0.01);
+            arm.alpha = arm.alpha.max(0.05);
+            arm.beta_param = arm.beta_param.max(0.05);
 
             // Update with observation
             let reward_clamped = reward.clamp(0.0, 1.0);
@@ -428,6 +428,68 @@ mod tests {
         }
 
         assert_eq!(sampler.best_arm().unwrap(), "good");
+    }
+
+    #[test]
+    fn test_sample_produces_finite_values() {
+        // Verify that Beta sampling never produces NaN or Inf,
+        // even with extreme parameter values.
+        let mut sampler = ThompsonSampler::new(0.999, 42);
+        sampler.add_arm("a");
+
+        // Drive alpha very high
+        for _ in 0..500 {
+            sampler.update("a", 1.0);
+        }
+
+        // Drive beta very high
+        sampler.add_arm("b");
+        for _ in 0..500 {
+            sampler.update("b", 0.0);
+        }
+
+        // Select many times and verify no NaN
+        for _ in 0..100 {
+            let selected = sampler.select().unwrap();
+            assert!(
+                selected == "a" || selected == "b",
+                "select returned invalid arm"
+            );
+        }
+
+        // Verify expected values are finite
+        for (_, arm) in &sampler.arms {
+            let ev = arm.expected_value();
+            assert!(ev.is_finite(), "expected value should be finite: {}", ev);
+            assert!(ev >= 0.0 && ev <= 1.0, "expected value out of range: {}", ev);
+        }
+    }
+
+    #[test]
+    fn test_heavy_discount_no_starvation() {
+        // With heavy discount (0.5), verify that an arm that stops receiving
+        // rewards doesn't starve the sampler (alpha/beta stay above floor).
+        let mut sampler = ThompsonSampler::new(0.5, 42);
+        sampler.add_arm("a");
+        sampler.add_arm("b");
+
+        // Give "a" some initial wins
+        for _ in 0..5 {
+            sampler.update("a", 1.0);
+        }
+
+        // Now only update "b" for many rounds — "a" decays
+        for _ in 0..50 {
+            sampler.update("b", 0.8);
+        }
+
+        let arm_a = &sampler.arms["a"];
+        assert!(
+            arm_a.alpha >= 0.05 && arm_a.beta_param >= 0.05,
+            "alpha/beta should stay above floor: alpha={}, beta={}",
+            arm_a.alpha,
+            arm_a.beta_param
+        );
     }
 
     #[test]
