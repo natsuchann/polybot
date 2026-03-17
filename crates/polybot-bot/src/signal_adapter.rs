@@ -125,6 +125,12 @@ impl LiveStateAccumulator {
                     recent_yes_prices: VecDeque::from(vec![yes_price]),
                     recent_trade_timestamps: VecDeque::from(vec![now_s]),
                     question: gm.question.clone(),
+                    best_bid: None,
+                    best_ask: None,
+                    bid_depth_usd: None,
+                    ask_depth_usd: None,
+                    token_yes: gm.token_ids[0].clone(),
+                    token_no: gm.token_ids[1].clone(),
                 };
                 self.states.insert(gm.market_id.clone(), state);
             }
@@ -156,6 +162,29 @@ impl LiveStateAccumulator {
     /// Number of markets tracked.
     pub fn market_count(&self) -> usize {
         self.states.len()
+    }
+
+    /// Merge WebSocket orderbook data into accumulated states.
+    ///
+    /// Looks up each market's YES token_id in the orderbook map and populates
+    /// best_bid/ask and depth fields. Also updates `last_yes_price` with the
+    /// WS mid-price if fresher data is available.
+    pub fn merge_orderbooks(
+        &mut self,
+        orderbooks: &dashmap::DashMap<String, polybot_ws::polymarket::LocalOrderbook>,
+    ) {
+        for state in self.states.values_mut() {
+            if let Some(ob) = orderbooks.get(&state.token_yes)
+                && let (Some((bp, bq)), Some((ap, aq))) = (ob.best_bid(), ob.best_ask())
+            {
+                state.best_bid = Some(bp);
+                state.best_ask = Some(ap);
+                state.bid_depth_usd = Some(bq * bp);
+                state.ask_depth_usd = Some(aq * ap);
+                // Update price from WS if fresher
+                state.last_yes_price = Some((bp + ap) / 2.0);
+            }
+        }
     }
 }
 

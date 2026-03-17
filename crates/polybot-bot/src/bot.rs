@@ -23,7 +23,7 @@ use crate::bridge::RedisBridge;
 use crate::config::BotConfig;
 use crate::tournament::{PaperTrade, Tournament, TournamentConfig};
 
-use polybot_data::clients::GammaClient;
+use polybot_data::clients::{GammaClient, PolymarketClient};
 
 // Strategy re-exports from polybot-strategy
 use polybot_strategy::ml::adwin::AdwinDetector;
@@ -623,6 +623,8 @@ pub struct Bot {
     pub cached_scanner: RwLock<Vec<ScannerOpportunity>>,
     /// ADWIN drift flag — when true, tighten ML gate threshold.
     pub drift_active: AtomicBool,
+    /// Live orderbook snapshots from WebSocket feed, keyed by token asset_id.
+    pub ws_orderbooks: Arc<DashMap<String, polybot_ws::polymarket::LocalOrderbook>>,
 }
 
 impl Bot {
@@ -732,6 +734,7 @@ impl Bot {
             cached_markets: RwLock::new(Vec::new()),
             cached_scanner: RwLock::new(Vec::new()),
             drift_active: AtomicBool::new(false),
+            ws_orderbooks: Arc::new(DashMap::new()),
         }
     }
 
@@ -939,6 +942,70 @@ impl Bot {
             None
         };
 
+        // Spawn WebSocket orderbook listener
+        let ws_orderbooks = Arc::clone(&self.ws_orderbooks);
+        tokio::spawn(async move {
+            let mut ws = polybot_ws::polymarket::PolymarketWsClient::new();
+            if let Err(e) = ws.connect().await {
+                tracing::warn!(error = %e, "ws.connect_failed — running without live orderbook");
+                return;
+            }
+            tracing::info!("ws.connected — live orderbook feed active");
+
+            // Read orderbook updates
+            loop {
+                match ws.next_message_with_reconnect().await {
+                    Ok(Some(polybot_ws::polymarket::PolymarketMessage::OrderbookUpdate(
+                        update,
+                    ))) => {
+                        if let Some(asset_id) = &update.asset_id {
+                            let bids: Vec<(f64, f64)> = update
+                                .bids
+                                .as_ref()
+                                .map(|levels| {
+                                    levels
+                                        .iter()
+                                        .filter_map(|l| {
+                                            Some((
+                                                l.price.parse::<f64>().ok()?,
+                                                l.size.parse::<f64>().ok()?,
+                                            ))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let asks: Vec<(f64, f64)> = update
+                                .asks
+                                .as_ref()
+                                .map(|levels| {
+                                    levels
+                                        .iter()
+                                        .filter_map(|l| {
+                                            Some((
+                                                l.price.parse::<f64>().ok()?,
+                                                l.size.parse::<f64>().ok()?,
+                                            ))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut book =
+                                ws_orderbooks.entry(asset_id.clone()).or_insert_with(|| {
+                                    polybot_ws::polymarket::LocalOrderbook::new(asset_id.clone())
+                                });
+                            book.apply_delta(&bids, &asks);
+                        }
+                    }
+                    Ok(Some(_)) => {} // Ignore non-orderbook messages
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "ws.message_error");
+                        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+
         let interval = tokio::time::Duration::from_millis(self.config.trading.loop_interval_ms);
 
         // Stateful accumulator builds rolling price/timestamp history across
@@ -1039,82 +1106,80 @@ impl Bot {
                 continue;
             }
 
-            // --- Fetch and filter market data ---
-            let gamma_markets = {
-                let gamma = GammaClient::default_url();
-                let fetch_limit = (self.config.trading.max_positions * 20).max(200); // fetch wide, filter tight
-                match gamma
-                    .get_markets(true, false, fetch_limit, 0, "volume")
-                    .await
-                {
-                    Ok(gms) => {
-                        // Filter out low-quality markets: require minimum volume and
-                        // valid prices (not 0 or 1 extremes which indicate resolved/dead markets)
-                        let min_vol = self.config.trading.max_exposure_usd * 5.0; // 5x exposure as min volume
-                        let max_resolution_days = self
-                            .config
-                            .market_selection
-                            .as_ref()
-                            .and_then(|v| v.get("max_days_to_resolution"))
-                            .and_then(|v| {
-                                v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
-                            });
-                        // Log resolution config on first fetch for debugging
-                        if max_resolution_days.is_none() {
-                            debug!(
-                                has_market_selection = self.config.market_selection.is_some(),
-                                "bot.resolution_filter_disabled — no max_days_to_resolution in config"
-                            );
-                        }
-                        let now = Utc::now();
-                        gms.into_iter()
-                            .filter(|m| {
-                                m.volume >= min_vol
-                                    && m.yes_price > 0.02
-                                    && m.yes_price < 0.98
-                                    && m.liquidity > 500.0
-                            })
-                            .filter(|m| {
-                                // Filter by max resolution time if configured
-                                let Some(max_days) = max_resolution_days else {
-                                    return true;
-                                };
-                                let expiry = chrono::DateTime::parse_from_rfc3339(&m.end_date)
-                                    .map(|dt| dt.with_timezone(&Utc))
-                                    .or_else(|_| {
-                                        chrono::NaiveDate::parse_from_str(&m.end_date, "%Y-%m-%d")
-                                            .map(|d| {
-                                                d.and_hms_opt(23, 59, 59)
-                                                    .unwrap_or_else(|| d.into())
-                                                    .and_utc()
-                                            })
-                                    })
-                                    .ok();
-                                match expiry {
-                                    Some(exp) => {
-                                        let days_until = (exp - now).num_seconds() as f64 / 86400.0;
-                                        days_until <= max_days && days_until > 0.0
-                                    }
-                                    None => false, // skip markets with no parseable end date
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "bot.market_fetch_failed, skipping iteration");
-                        tokio::time::sleep(interval).await;
-                        continue;
-                    }
+            // --- Fetch and filter market data (multi-page) ---
+            let mut gamma_markets = {
+                let gamma1 = GammaClient::default_url();
+                let gamma2 = GammaClient::default_url();
+                let fetch_limit = 500;
+                let (page1, page2) = tokio::join!(
+                    gamma1.get_markets(true, false, fetch_limit, 0, "volume"),
+                    gamma2.get_markets(true, false, fetch_limit, 500, "volume"),
+                );
+                let mut gms = page1.unwrap_or_default();
+                gms.extend(page2.unwrap_or_default());
+                if gms.is_empty() {
+                    warn!("bot.market_fetch_failed — both pages returned empty");
+                    tokio::time::sleep(interval).await;
+                    continue;
                 }
+
+                // Filter out low-quality markets: require minimum volume and
+                // valid prices (not 0 or 1 extremes which indicate resolved/dead markets).
+                // Resolution filtering is handled per-strategy in filter.rs.
+                let min_vol = self.config.trading.max_exposure_usd * 5.0; // 5x exposure as min volume
+                gms.into_iter()
+                    .filter(|m| {
+                        m.volume >= min_vol
+                            && m.yes_price > 0.02
+                            && m.yes_price < 0.98
+                            && m.liquidity > 500.0
+                    })
+                    .collect::<Vec<_>>()
             };
 
             if gamma_markets.is_empty() {
                 info!(
-                    "bot.no_markets_after_filter — all markets filtered out (check resolution window / volume / price bounds)"
+                    "bot.no_markets_after_filter — all markets filtered out (check volume / price bounds)"
                 );
                 tokio::time::sleep(interval).await;
                 continue;
             }
+
+            // --- CLOB price refresh (best-effort) ---
+            {
+                let token_ids: Vec<String> = gamma_markets
+                    .iter()
+                    .flat_map(|m| m.token_ids.iter().filter(|t| !t.is_empty()).cloned())
+                    .collect();
+                if !token_ids.is_empty() {
+                    let clob = PolymarketClient::default_host();
+                    match clob.get_bulk_prices(&token_ids).await {
+                        Ok(prices) => {
+                            let mut updated = 0usize;
+                            for m in &mut gamma_markets {
+                                let yes_tid = &m.token_ids[0];
+                                let no_tid = &m.token_ids[1];
+                                if let Some(&yp) = prices.get(yes_tid) {
+                                    m.yes_price = yp;
+                                    updated += 1;
+                                }
+                                if let Some(&np) = prices.get(no_tid) {
+                                    m.no_price = np;
+                                }
+                            }
+                            debug!(
+                                updated,
+                                total = gamma_markets.len(),
+                                "bot.clob_price_refresh"
+                            );
+                        }
+                        Err(e) => {
+                            debug!(error = %e, "bot.clob_price_refresh_failed — using gamma prices");
+                        }
+                    }
+                }
+            }
+
             info!(count = gamma_markets.len(), "bot.markets_after_filter");
 
             // Convert GammaMarkets to strategy Markets for scanner/caching
@@ -1187,6 +1252,10 @@ impl Bot {
             // dropped, and BayesianStacker combined probability must exceed the
             // minimum threshold before execution. MAB weights boost high-performing
             // strategy signals.
+
+            // Merge WebSocket orderbook depth into accumulated states before signal gen
+            state_accumulator.merge_orderbooks(&self.ws_orderbooks);
+
             let signals = {
                 let live_states = state_accumulator.update(&gamma_markets);
 

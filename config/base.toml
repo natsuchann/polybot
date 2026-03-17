@@ -37,6 +37,7 @@ inventory_force_reduce_pct = 50.0
 [strategies.correlation]
 enabled = true
 min_edge_pct = 5.0
+max_days_to_resolution = 14
 # Strongest on event groups with logical implications (politics, sports)
 # Crypto epochs are independent — fewer correlation arbs
 target_categories = []  # Empty = all categories (detects cross-category links too)
@@ -44,6 +45,7 @@ target_categories = []  # Empty = all categories (detects cross-category links t
 [strategies.sub_dollar]
 enabled = true
 min_profit_bps = 10
+max_days_to_resolution = 5
 # Pure math — works on all market types
 # Most profitable on fee-free markets (politics, economics) since fees don't erode margin
 target_categories = []  # All
@@ -53,12 +55,14 @@ prefer_fee_free = true
 enabled = true
 min_edge_bps = 50
 max_outcomes = 20
+max_days_to_resolution = 5
 
 [strategies.longshot_bias]
 enabled = true
 min_bias_bps = 100
 max_no_price = 0.85
 min_volume = 5000.0
+max_days_to_resolution = 14
 target_categories = ["Entertainment", "World Events", "Crypto"]
 
 [ml]
@@ -78,14 +82,14 @@ k_factor = 32.0
 # ---------------------------------------------------------------------------
 
 [market_selection]
-scan_interval_seconds = 5
+scan_interval_seconds = 1
 max_universe_size = 500
 market_ttl_seconds = 3600
 top_n_per_strategy = 50
 volume_threshold = 50000
 liquidity_threshold = 10000
 history_depth_target = 100
-max_days_to_resolution = 5
+max_days_to_resolution = 14
 
 [market_selection.defaults]
 min_volume = 1000
@@ -93,4 +97,4 @@ min_liquidity = 500
 
 [market_selection.auto_discovery]
 similarity_threshold = 0.50
-rescan_interval_seconds = 30
+rescan_interval_seconds = 5

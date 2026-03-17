@@ -734,6 +734,12 @@ mod tests {
             },
             recent_trade_timestamps: (0..20).map(|i| i as f64 * 0.05).collect(),
             question: String::new(),
+            best_bid: None,
+            best_ask: None,
+            bid_depth_usd: None,
+            ask_depth_usd: None,
+            token_yes: String::new(),
+            token_no: String::new(),
         }
     }
 

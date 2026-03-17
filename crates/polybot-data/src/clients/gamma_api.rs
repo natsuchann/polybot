@@ -48,7 +48,7 @@ impl GammaClient {
     /// Create a new client pointed at the given base URL.
     pub fn new(base_url: &str) -> Self {
         let http = Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(10))
             .default_headers({
                 let mut h = reqwest::header::HeaderMap::new();
                 h.insert(

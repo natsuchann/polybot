@@ -14,6 +14,7 @@ polybot-strategy = { path = "../polybot-strategy" }
 polybot-execution = { path = "../polybot-execution" }
 polybot-data = { path = "../polybot-data" }
 polybot-backtest = { path = "../polybot-backtest" }
+polybot-ws = { path = "../polybot-ws" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -99,6 +99,16 @@ pub struct LiveMarketState {
 
     // Market question text for sentiment analysis
     pub question: String,
+
+    // Orderbook depth from WebSocket feed (None when unavailable)
+    pub best_bid: Option<f64>,
+    pub best_ask: Option<f64>,
+    pub bid_depth_usd: Option<f64>,
+    pub ask_depth_usd: Option<f64>,
+
+    // Token IDs for WebSocket orderbook matching
+    pub token_yes: String,
+    pub token_no: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +213,12 @@ fn process_ticks_into(
                 recent_yes_prices: VecDeque::new(),
                 recent_trade_timestamps: VecDeque::new(),
                 question: String::new(),
+                best_bid: None,
+                best_ask: None,
+                bid_depth_usd: None,
+                ask_depth_usd: None,
+                token_yes: String::new(),
+                token_no: String::new(),
             });
 
         state.n_trades += 1;

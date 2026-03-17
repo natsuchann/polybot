@@ -4917,6 +4917,7 @@ dependencies = [
  "polybot-data",
  "polybot-execution",
  "polybot-strategy",
+ "polybot-ws",
  "prometheus",
  "redis",
  "reqwest",

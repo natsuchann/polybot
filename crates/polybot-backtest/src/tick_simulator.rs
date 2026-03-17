@@ -230,6 +230,12 @@ fn new_empty_state(tick: &TradeTick) -> LiveMarketState {
         recent_yes_prices: VecDeque::new(),
         recent_trade_timestamps: VecDeque::new(),
         question: String::new(),
+        best_bid: None,
+        best_ask: None,
+        bid_depth_usd: None,
+        ask_depth_usd: None,
+        token_yes: String::new(),
+        token_no: String::new(),
     }
 }
 
