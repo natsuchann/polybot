@@ -110,6 +110,9 @@ impl LongshotBiasStrategy {
     /// so the true probability is lower than implied.
     pub fn estimate_true_probability(&self, market: &Market) -> f64 {
         let implied = market.yes_price;
+        if !implied.is_finite() {
+            return 0.001;
+        }
         let bias_pp = self.bias_for_category(&market.category);
         let bias_frac = bias_pp / 100.0;
 
@@ -123,7 +126,8 @@ impl LongshotBiasStrategy {
             1.0
         };
 
-        (implied - bias_frac * scaling).max(0.001)
+        let result = (implied - bias_frac * scaling).max(0.001);
+        if result.is_finite() { result } else { 0.001 }
     }
 
     /// Detect a bias opportunity in a single market.
@@ -131,8 +135,19 @@ impl LongshotBiasStrategy {
     /// Returns `Some(opportunity)` if the market is a longshot with
     /// sufficient estimated bias to profitably sell NO.
     pub fn detect_bias(&self, market: &Market) -> Option<BiasOpportunity> {
+        // Guard against NaN/Inf prices
+        if !market.yes_price.is_finite() || !market.no_price.is_finite() {
+            return None;
+        }
+
         // Only consider markets with enough volume.
-        if market.volume < self.config.min_volume {
+        if !market.volume.is_finite() || market.volume < self.config.min_volume {
+            return None;
+        }
+
+        // Liquidity guard: skip illiquid markets where slippage eats the edge.
+        // Minimum $1000 liquidity (when available — 0.0 means unknown).
+        if market.liquidity.is_finite() && market.liquidity > 0.0 && market.liquidity < 1000.0 {
             return None;
         }
 
@@ -148,6 +163,9 @@ impl LongshotBiasStrategy {
 
         // Bias = implied - true (overpricing of the YES side = underpricing of NO).
         let bias = implied - true_prob;
+        if bias <= 0.0 || !bias.is_finite() {
+            return None;
+        }
         let bias_bps = (bias * 10_000.0).round() as u32;
 
         if bias_bps < self.config.min_bias_bps {
@@ -225,12 +243,14 @@ impl LongshotBiasStrategy {
         })
     }
 
-    /// Score an opportunity by expected value.
+    /// Score an opportunity by expected value, incorporating category confidence
+    /// and volume quality.
     ///
     /// Higher scores indicate better risk-adjusted expected profit.
     /// Range: [0.0, 1.0].
     pub fn score_opportunity(&self, opp: &BiasOpportunity) -> f64 {
-        let bias_score = (opp.bias_bps as f64 / 750.0).min(1.0);
+        // Bias magnitude: 100 bps = 0.2, 250 bps = 0.5, 500+ bps = 1.0
+        let bias_score = (opp.bias_bps as f64 / 500.0).min(1.0);
 
         // Category confidence factor.
         let biases = Self::category_biases();
@@ -240,7 +260,7 @@ impl LongshotBiasStrategy {
             (b / 8.0).min(1.0)
         });
 
-        // Combine scores.
+        // Combine: bias is primary driver, category is a modifier.
         (bias_score * 0.7 + category_confidence * 0.3).min(1.0)
     }
 }
@@ -451,5 +471,91 @@ mod tests {
         let score = strat.score_opportunity(&opp);
         assert!(score >= 0.0);
         assert!(score <= 1.0);
+    }
+
+    // --- Edge cases: NaN/Inf, empty data ---
+
+    #[test]
+    fn test_nan_price_no_panic() {
+        let strat = LongshotBiasStrategy::default();
+        let market = make_market("nan", "entertainment", f64::NAN, 10000.0);
+        assert!(strat.detect_bias(&market).is_none());
+        assert!(strat.generate_signal(&market).is_none());
+    }
+
+    #[test]
+    fn test_inf_price_no_panic() {
+        let strat = LongshotBiasStrategy::default();
+        let market = make_market("inf", "entertainment", f64::INFINITY, 10000.0);
+        assert!(strat.detect_bias(&market).is_none());
+        assert!(strat.generate_signal(&market).is_none());
+    }
+
+    #[test]
+    fn test_nan_volume_no_panic() {
+        let strat = LongshotBiasStrategy::default();
+        let market = make_market("nan-vol", "entertainment", 0.15, f64::NAN);
+        assert!(strat.detect_bias(&market).is_none());
+    }
+
+    #[test]
+    fn test_estimate_true_prob_nan_price() {
+        let strat = LongshotBiasStrategy::default();
+        let market = make_market("nan", "crypto", f64::NAN, 10000.0);
+        let prob = strat.estimate_true_probability(&market);
+        assert!(prob.is_finite());
+        assert!(prob >= 0.001);
+    }
+
+    #[test]
+    fn test_zero_price_no_bias() {
+        let strat = LongshotBiasStrategy::default();
+        let market = make_market("zero", "entertainment", 0.0, 10000.0);
+        // yes=0.0, no=1.0 > max_no_price=0.85 -> None
+        assert!(strat.detect_bias(&market).is_none());
+    }
+
+    // --- Liquidity guard ---
+
+    #[test]
+    fn test_low_liquidity_filtered() {
+        let strat = LongshotBiasStrategy::default();
+        let mut market = make_market("low-liq", "entertainment", 0.15, 10000.0);
+        market.liquidity = 500.0; // Below $1000 threshold
+        assert!(strat.detect_bias(&market).is_none());
+    }
+
+    #[test]
+    fn test_adequate_liquidity_passes() {
+        let strat = LongshotBiasStrategy::default();
+        let mut market = make_market("ok-liq", "entertainment", 0.15, 10000.0);
+        market.liquidity = 5000.0;
+        assert!(strat.detect_bias(&market).is_some());
+    }
+
+    #[test]
+    fn test_unknown_liquidity_passes() {
+        let strat = LongshotBiasStrategy::default();
+        // liquidity=0.0 (default/unknown) should NOT be filtered
+        let market = make_market("unk-liq", "entertainment", 0.15, 10000.0);
+        assert!(strat.detect_bias(&market).is_some());
+    }
+
+    // --- Updated scoring ---
+
+    #[test]
+    fn test_score_500bps_is_max() {
+        let strat = LongshotBiasStrategy::default();
+        let opp = BiasOpportunity {
+            market_id: "d".to_string(),
+            category: "world_events".to_string(),
+            implied_prob: 0.10,
+            estimated_true_prob: 0.05,
+            bias_bps: 500,
+            suggested_action: String::new(),
+        };
+        let score = strat.score_opportunity(&opp);
+        // 500/500 * 0.7 + category_confidence * 0.3
+        assert!(score > 0.9);
     }
 }
