@@ -24,8 +24,7 @@ use crate::signing;
 /// - FAK (Fill-and-Kill / IOC): For aggressive takes where partial fills are acceptable
 pub fn select_order_type(strategy: &str, urgency: f64) -> OrderType {
     match strategy {
-        "market_maker" => OrderType::Limit, // GTC — quotes persist
-        "late_window" | "negrisk_arb" => {
+        "negrisk_arb" => {
             if urgency > 0.8 {
                 OrderType::Fok
             } else {
@@ -105,8 +104,8 @@ impl ExecutionEngine {
             nonce: AtomicU64::new(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0),
+                    .expect("system clock before UNIX epoch")
+                    .as_millis() as u64,
             ),
         }
     }
@@ -241,6 +240,15 @@ impl ExecutionEngine {
 
         let nonce_val = self.nonce.fetch_add(1, Ordering::SeqCst);
 
+        // Compute expiration ONCE so the signed order and JSON payload match exactly.
+        // Using two separate SystemTime::now() calls would drift and cause CLOB
+        // signature verification failures.
+        let expiration_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_secs()
+            + 600; // 10 minutes
+
         let signable = signing::SignableOrder {
             salt: alloy::primitives::U256::from(order.id.as_u128()),
             maker,
@@ -249,13 +257,7 @@ impl ExecutionEngine {
             token_id,
             maker_amount: alloy::primitives::U256::from(maker_amount_scaled),
             taker_amount: alloy::primitives::U256::from(taker_amount_scaled),
-            // Expire in 10 minutes — prevents stale orders lingering on CLOB
-            expiration: alloy::primitives::U256::from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() + 600)
-                    .unwrap_or(0),
-            ),
+            expiration: alloy::primitives::U256::from(expiration_secs),
             nonce: alloy::primitives::U256::from(nonce_val),
             fee_rate_bps: alloy::primitives::U256::from(0_u64),
             side: match order.side {
@@ -270,31 +272,24 @@ impl ExecutionEngine {
             signing::sign_order_hex(&signable, private_key).context("failed to sign order")?;
 
         // Build the CLOB API payload
+        // CRITICAL: amounts MUST use the same scaled values (×1,000,000 for USDC 6 decimals)
+        // as the EIP-712 signed order, otherwise the CLOB will reject the signature mismatch.
         let payload = serde_json::json!({
             "order": {
                 "tokenID": order.market_id,
-                "makerAmount": match order.side {
-                    OrderSide::Buy => (order.price * order.quantity).to_string(),
-                    OrderSide::Sell => order.quantity.to_string(),
-                },
-                "takerAmount": match order.side {
-                    OrderSide::Buy => order.quantity.to_string(),
-                    OrderSide::Sell => (order.price * order.quantity).to_string(),
-                },
+                "makerAmount": maker_amount_scaled.to_string(),
+                "takerAmount": taker_amount_scaled.to_string(),
                 "side": match order.side {
                     OrderSide::Buy => "BUY",
                     OrderSide::Sell => "SELL",
                 },
                 "feeRateBps": "0",
                 "nonce": nonce_val.to_string(),
-                "expiration": std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| (d.as_secs() + 600).to_string())
-                    .unwrap_or_else(|_| "0".to_string()),
+                "expiration": expiration_secs.to_string(),
                 "signatureType": 0,
             },
             "signature": sig_hex,
-            "owner": format!("{:?}", maker),
+            "owner": maker.to_string(),
             "orderType": match order.order_type {
                 OrderType::Limit => "GTC",
                 OrderType::Market => "FOK",
@@ -439,6 +434,221 @@ impl ExecutionEngine {
             .iter()
             .map(|entry| entry.value().clone())
             .collect()
+    }
+
+    /// Poll the CLOB API for order status updates. Returns filled orders that
+    /// were previously open so the caller can reconcile positions.
+    ///
+    /// Orders that have been filled or cancelled are removed from `open_orders`
+    /// and their positions are updated in the engine's internal tracking.
+    pub async fn poll_order_fills(&self) -> Result<Vec<Order>> {
+        let order_ids: Vec<String> = self
+            .open_orders
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        if order_ids.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let mut filled = Vec::new();
+
+        for order_id in &order_ids {
+            let url = format!("{}/order/{}", self.clob_base_url, order_id);
+            let resp = match self.http.get(&url).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(order_id = %order_id, error = %e, "poll_order_fills: request failed");
+                    continue;
+                }
+            };
+
+            if !resp.status().is_success() {
+                // Order may have expired or been removed -- clean up
+                if resp.status().as_u16() == 404
+                    && let Some((_, mut order)) = self.open_orders.remove(order_id)
+                {
+                    order.status = OrderStatus::Cancelled;
+                    order.updated_at = Utc::now();
+                    info!(order_id = %order_id, "poll_order_fills: order not found on CLOB, removed");
+                }
+                continue;
+            }
+
+            let body: serde_json::Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(order_id = %order_id, error = %e, "poll_order_fills: bad JSON");
+                    continue;
+                }
+            };
+
+            let status_str = body
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            match status_str {
+                "MATCHED" | "FILLED" => {
+                    if let Some((_, mut order)) = self.open_orders.remove(order_id) {
+                        // Update with actual fill quantity if provided
+                        if let Some(fill_qty) = body
+                            .get("matchedAmount")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<Decimal>().ok())
+                            && fill_qty > Decimal::ZERO
+                        {
+                            order.quantity = fill_qty;
+                        }
+                        order.status = OrderStatus::Filled;
+                        order.updated_at = Utc::now();
+                        self.update_position(&order);
+                        info!(
+                            order_id = %order_id,
+                            market = %order.market_id,
+                            qty = %order.quantity,
+                            "poll_order_fills: order filled"
+                        );
+                        filled.push(order);
+                    }
+                }
+                "CANCELLED" | "EXPIRED" => {
+                    if let Some((_, mut order)) = self.open_orders.remove(order_id) {
+                        order.status = OrderStatus::Cancelled;
+                        order.updated_at = Utc::now();
+                        info!(order_id = %order_id, status = %status_str, "poll_order_fills: order removed");
+                    }
+                }
+                _ => {
+                    // Still open/pending -- nothing to do
+                }
+            }
+        }
+
+        Ok(filled)
+    }
+
+    /// Fetch the bot's current positions from the Polymarket CLOB API.
+    ///
+    /// Returns a map of `token_id -> signed quantity` reflecting what the
+    /// exchange reports. Used for startup reconciliation.
+    pub async fn fetch_exchange_positions(&self) -> Result<std::collections::HashMap<String, Decimal>> {
+        let maker = match &self.private_key {
+            Some(key) => signing::address_from_key(key)
+                .context("failed to derive address for position fetch")?,
+            None => return Ok(std::collections::HashMap::new()),
+        };
+
+        let url = format!(
+            "{}/positions?owner={:?}",
+            self.clob_base_url, maker
+        );
+
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .context("failed to fetch exchange positions")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            warn!(status = %status, body = %body, "fetch_exchange_positions: non-200 response");
+            return Ok(std::collections::HashMap::new());
+        }
+
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .context("failed to parse exchange positions JSON")?;
+
+        let mut positions_map = std::collections::HashMap::new();
+
+        // The CLOB positions endpoint returns an array of position objects
+        if let Some(arr) = body.as_array() {
+            for entry in arr {
+                let token_id = entry
+                    .get("asset")
+                    .or_else(|| entry.get("tokenID"))
+                    .or_else(|| entry.get("token_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let size: Decimal = entry
+                    .get("size")
+                    .or_else(|| entry.get("balance"))
+                    .and_then(|v| v.as_str().or_else(|| v.as_f64().map(|_| "")).and_then(|s| {
+                        if s.is_empty() {
+                            v.as_f64().and_then(|f| Decimal::try_from(f).ok())
+                        } else {
+                            s.parse().ok()
+                        }
+                    }))
+                    .unwrap_or(Decimal::ZERO);
+
+                let side_str = entry
+                    .get("side")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("BUY");
+
+                // Signed quantity: positive for buys, negative for sells
+                let signed = if side_str.eq_ignore_ascii_case("SELL") {
+                    -size
+                } else {
+                    size
+                };
+
+                if signed != Decimal::ZERO && !token_id.is_empty() {
+                    positions_map.insert(token_id, signed);
+                }
+            }
+        }
+
+        info!(
+            n_positions = positions_map.len(),
+            "fetch_exchange_positions complete"
+        );
+        Ok(positions_map)
+    }
+
+    /// Apply reconciled positions to the engine's internal tracking.
+    ///
+    /// Overwrites the engine's position state with the authoritative exchange
+    /// data. Called on startup to sync local state with reality.
+    pub fn apply_exchange_positions(&self, exchange_positions: &std::collections::HashMap<String, Decimal>) {
+        // Clear existing positions and rebuild from exchange data
+        self.positions.clear();
+
+        for (market_id, &qty) in exchange_positions {
+            if qty == Decimal::ZERO {
+                continue;
+            }
+            let side = if qty > Decimal::ZERO {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            self.positions.insert(
+                market_id.clone(),
+                Position {
+                    market_id: market_id.clone(),
+                    side,
+                    quantity: qty,
+                    avg_entry_price: Decimal::ZERO, // Unknown from exchange; will be updated on next fill
+                    unrealized_pnl: Decimal::ZERO,
+                    realized_pnl: Decimal::ZERO,
+                },
+            );
+        }
+
+        metrics::set_positions_count(self.positions.len() as i64);
+        info!(
+            n_positions = self.positions.len(),
+            "apply_exchange_positions complete"
+        );
     }
 
     /// Update position tracking after a fill.
@@ -692,26 +902,6 @@ mod tests {
     // ====================================================================
     // select_order_type tests
     // ====================================================================
-
-    #[test]
-    fn test_select_order_type_market_maker_always_limit() {
-        // Market maker quotes should always persist as GTC limit orders.
-        assert_eq!(select_order_type("market_maker", 0.0), OrderType::Limit);
-        assert_eq!(select_order_type("market_maker", 0.5), OrderType::Limit);
-        assert_eq!(select_order_type("market_maker", 1.0), OrderType::Limit);
-    }
-
-    #[test]
-    fn test_select_order_type_late_window_high_urgency() {
-        assert_eq!(select_order_type("late_window", 0.81), OrderType::Fok);
-        assert_eq!(select_order_type("late_window", 1.0), OrderType::Fok);
-    }
-
-    #[test]
-    fn test_select_order_type_late_window_low_urgency() {
-        assert_eq!(select_order_type("late_window", 0.5), OrderType::Limit);
-        assert_eq!(select_order_type("late_window", 0.8), OrderType::Limit);
-    }
 
     #[test]
     fn test_select_order_type_negrisk_arb_threshold() {
