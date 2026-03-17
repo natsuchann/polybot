@@ -74,6 +74,7 @@ impl BotConfig {
             .try_into()
             .context("failed to deserialize merged config")?;
         config.trading.enabled_strategies = config.enabled_strategies();
+        config.validate()?;
         Ok(config)
     }
 
@@ -81,7 +82,40 @@ impl BotConfig {
     pub fn parse(s: &str) -> Result<Self> {
         let mut config: BotConfig = toml::from_str(s).context("failed to parse bot config TOML")?;
         config.trading.enabled_strategies = config.enabled_strategies();
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Validate config values are within acceptable ranges.
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.trading.mode == "paper" || self.trading.mode == "live",
+            "trading.mode must be 'paper' or 'live', got '{}'",
+            self.trading.mode
+        );
+        anyhow::ensure!(
+            self.trading.max_exposure_usd > 0.0,
+            "trading.max_exposure_usd must be > 0, got {}",
+            self.trading.max_exposure_usd
+        );
+        anyhow::ensure!(
+            self.trading.max_positions > 0,
+            "trading.max_positions must be > 0"
+        );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&self.ml.ml_gate_threshold),
+            "ml.ml_gate_threshold must be in [0, 1], got {}",
+            self.ml.ml_gate_threshold
+        );
+        anyhow::ensure!(
+            self.risk.circuit_breaker_daily_loss_pct > 0.0,
+            "risk.circuit_breaker_daily_loss_pct must be > 0"
+        );
+        anyhow::ensure!(
+            self.risk.circuit_breaker_weekly_loss_pct > 0.0,
+            "risk.circuit_breaker_weekly_loss_pct must be > 0"
+        );
+        Ok(())
     }
 
     /// Derive the list of enabled strategy names from `[strategies.*]` sections.

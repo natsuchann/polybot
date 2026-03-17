@@ -109,7 +109,10 @@ impl AlertManager {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
-                .unwrap_or_default(),
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "alerting.http_client_fallback");
+                    reqwest::Client::new()
+                }),
         }
     }
 

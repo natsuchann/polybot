@@ -1074,7 +1074,11 @@ impl Bot {
                                     .map(|dt| dt.with_timezone(&Utc))
                                     .or_else(|_| {
                                         chrono::NaiveDate::parse_from_str(&m.end_date, "%Y-%m-%d")
-                                            .map(|d| d.and_hms_opt(23, 59, 59).unwrap().and_utc())
+                                            .map(|d| {
+                                                d.and_hms_opt(23, 59, 59)
+                                                    .unwrap_or_else(|| d.into())
+                                                    .and_utc()
+                                            })
                                     })
                                     .ok();
                                 match expiry {
@@ -1114,8 +1118,11 @@ impl Bot {
                     expiry: chrono::DateTime::parse_from_rfc3339(&gm.end_date)
                         .map(|dt| dt.with_timezone(&Utc))
                         .or_else(|_| {
-                            chrono::NaiveDate::parse_from_str(&gm.end_date, "%Y-%m-%d")
-                                .map(|d| d.and_hms_opt(23, 59, 59).unwrap().and_utc())
+                            chrono::NaiveDate::parse_from_str(&gm.end_date, "%Y-%m-%d").map(|d| {
+                                d.and_hms_opt(23, 59, 59)
+                                    .unwrap_or_else(|| d.into())
+                                    .and_utc()
+                            })
                         })
                         .ok(),
                     category: gm.category.clone(),
