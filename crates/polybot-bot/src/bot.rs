@@ -1964,13 +1964,20 @@ impl Bot {
                 .map(|entry| entry.value().strategy.clone())
                 .unwrap_or_else(|| "live".to_string());
 
+            // Compute fee for reconciled fills using the same crypto fee formula
+            // as paper trades: fee = qty * price * 0.25 * (p * (1 - p))^2
+            // Without this, P&L for live fills would be overstated.
+            let quarter = Decimal::new(25, 2);
+            let p_comp = order.price * (Decimal::ONE - order.price);
+            let fee = order.quantity * order.price * quarter * p_comp * p_comp;
+
             let mut trade = BotTrade {
                 market_id: order.market_id.clone(),
                 strategy,
                 side: side_str,
                 price: order.price,
                 quantity: order.quantity,
-                fee: Decimal::ZERO,
+                fee,
                 pnl: 0.0,
                 predicted_probability: 0.5, // Unknown for reconciled fills
                 timestamp: Utc::now(),
