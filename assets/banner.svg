@@ -1,13 +1,29 @@
-<svg width="900" height="160" xmlns="http://www.w3.org/2000/svg">
+<svg width="900" height="180" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" style="stop-color:#18181B" />
-      <stop offset="100%" style="stop-color:#27272A" />
+      <stop offset="0%" style="stop-color:#0A0A0B" />
+      <stop offset="100%" style="stop-color:#18181B" />
     </linearGradient>
+    <linearGradient id="glow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#6366F1;stop-opacity:0.08" />
+      <stop offset="100%" style="stop-color:#8B5CF6;stop-opacity:0.03" />
+    </linearGradient>
+    <radialGradient id="orb" cx="85%" cy="30%">
+      <stop offset="0%" style="stop-color:#6366F1;stop-opacity:0.12" />
+      <stop offset="100%" style="stop-color:#6366F1;stop-opacity:0" />
+    </radialGradient>
   </defs>
-  <rect width="900" height="160" fill="url(#bg)" rx="10"/>
-  <text x="50" y="72" font-family="'SF Pro Display', 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="44" font-weight="700" fill="#FAFAFA" letter-spacing="0.5">polybot</text>
-  <text x="52" y="105" font-family="'SF Pro Display', 'Inter', 'Segoe UI', system-ui, sans-serif" font-size="16" fill="#A1A1AA" letter-spacing="0.5">Autonomous prediction market trading engine</text>
-  <line x1="52" y1="122" x2="180" y2="122" stroke="#3F3F46" stroke-width="1"/>
-  <text x="52" y="142" font-family="'SF Mono', 'JetBrains Mono', monospace" font-size="12" fill="#71717A">rust  ·  4 strategies  ·  ml-gated  ·  1,435 tests</text>
+  <rect width="900" height="180" fill="url(#bg)" rx="12"/>
+  <rect width="900" height="180" fill="url(#glow)" rx="12"/>
+  <ellipse cx="760" cy="50" rx="200" ry="140" fill="url(#orb)"/>
+  <text x="56" y="78" font-family="'SF Pro Display', 'Inter', -apple-system, system-ui, sans-serif" font-size="48" font-weight="700" fill="#FAFAFA" letter-spacing="-0.5">polybot</text>
+  <text x="58" y="110" font-family="'SF Pro Display', 'Inter', -apple-system, system-ui, sans-serif" font-size="15" fill="#71717A" letter-spacing="0.3">Autonomous prediction market trading engine</text>
+  <rect x="58" y="126" width="32" height="2" rx="1" fill="#6366F1" opacity="0.6"/>
+  <text x="58" y="155" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', monospace" font-size="11.5" fill="#52525B" letter-spacing="0.8">RUST</text>
+  <circle cx="102" cy="151" r="1.5" fill="#3F3F46"/>
+  <text x="114" y="155" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', monospace" font-size="11.5" fill="#52525B" letter-spacing="0.8">4 STRATEGIES</text>
+  <circle cx="230" cy="151" r="1.5" fill="#3F3F46"/>
+  <text x="242" y="155" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', monospace" font-size="11.5" fill="#52525B" letter-spacing="0.8">ML-GATED</text>
+  <circle cx="328" cy="151" r="1.5" fill="#3F3F46"/>
+  <text x="340" y="155" font-family="'SF Mono', 'JetBrains Mono', 'Fira Code', monospace" font-size="11.5" fill="#52525B" letter-spacing="0.8">1,435 TESTS</text>
 </svg>

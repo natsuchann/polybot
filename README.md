@@ -3,20 +3,34 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/natsuchann/polybot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/natsuchann/polybot/ci.yml?style=flat-square&label=CI" alt="CI"></a>
-  <img src="https://img.shields.io/badge/tests-1435-brightgreen?style=flat-square" alt="Tests">
-  <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="License">
+  <a href="https://github.com/natsuchann/polybot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/natsuchann/polybot/ci.yml?style=flat-square&label=build&color=18181B&labelColor=18181B" alt="CI"></a>&nbsp;
+  <img src="https://img.shields.io/badge/tests-1435-18181B?style=flat-square&labelColor=18181B" alt="Tests">&nbsp;
+  <img src="https://img.shields.io/badge/license-MIT-18181B?style=flat-square&labelColor=18181B" alt="License">
 </p>
 
 <br>
 
-Polybot trades [Polymarket](https://polymarket.com) prediction markets autonomously. Four strategies generate signals every 1-2 seconds, gated through a Bayesian ML pipeline, sized by Kelly criterion, and executed via EIP-712 signed orders.
-
-Built entirely in Rust. No Python.
+<p align="center">
+Trades <a href="https://polymarket.com">Polymarket</a> prediction markets autonomously.<br>
+Four strategies, Bayesian ML gate, Kelly sizing, EIP-712 execution.<br>
+Entirely Rust.
+</p>
 
 <br>
 
-## Getting Started
+### &ensp; Strategies
+
+&ensp; &ensp; **Longshot Bias** &ensp; · &ensp; sells NO on overpriced longshots &ensp; · &ensp; *sharpe 12.14*
+
+&ensp; &ensp; **Correlation** &ensp; · &ensp; exploits logical pricing violations across related markets &ensp; · &ensp; *sharpe 17.25*
+
+&ensp; &ensp; **NegRisk** &ensp; · &ensp; multi-outcome sum arbitrage &ensp; · &ensp; *sharpe 9.34*
+
+&ensp; &ensp; **Sub-Dollar** &ensp; · &ensp; YES + NO < $1.00 after fees &ensp; · &ensp; *sharpe 6.51*
+
+<br>
+
+### &ensp; Quick Start
 
 ```bash
 git clone https://github.com/natsuchann/polybot.git && cd polybot
@@ -24,46 +38,32 @@ cp .env.example .env
 
 cargo build --release
 cd infra && docker compose up -d
-
 cargo run --release --bin polybot -- -c config/flb.toml
 ```
 
-Dashboard at `http://localhost:8080`.
-
 <br>
 
-## Strategies
-
-| Strategy | Sharpe | Mechanism |
-|:---|:---:|:---|
-| Longshot Bias | 12.14 | Sells NO on overpriced longshot outcomes |
-| Correlation | 17.25 | Exploits logical pricing violations across related markets |
-| NegRisk | 9.34 | Multi-outcome sum arbitrage |
-| Sub-Dollar | 6.51 | YES + NO < $1.00 after fees |
-
-<br>
-
-## Architecture
+### &ensp; Crates
 
 ```
-polybot-core         types, config, fees
-polybot-ws           websocket clients (polymarket, binance)
-polybot-data         api clients, data pipeline
-polybot-strategy     strategies, ml pipeline, market selection
-polybot-backtest     tick simulator, monte carlo, optimization
-polybot-execution    paper + live engine, eip-712 signing
-polybot-bot          orchestrator, http server, alerting
-polybot-mcp          mcp trading tools
+core           types, config, fees
+ws             websocket clients
+data           api clients, pipeline
+strategy       strategies, ml, market selection
+backtest       tick simulator, monte carlo
+execution      paper + live engine, eip-712
+bot            orchestrator, http, alerting
+mcp            mcp trading tools
 ```
 
 <br>
 
-## Documentation
+### &ensp; Docs
 
-See [`CLAUDE.md`](CLAUDE.md) for the full development guide, [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution guidelines, and [`CHANGELOG.md`](CHANGELOG.md) for release history.
+[Development Guide](CLAUDE.md) &ensp; · &ensp; [Contributing](CONTRIBUTING.md) &ensp; · &ensp; [Changelog](CHANGELOG.md)
 
 <br>
 
-## License
-
-[MIT](LICENSE)
+<p align="center">
+  <sub>MIT</sub>
+</p>
