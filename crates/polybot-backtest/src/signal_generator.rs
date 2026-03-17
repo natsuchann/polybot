@@ -1149,7 +1149,13 @@ mod tests {
     #[test]
     fn test_inf_prices_no_panic() {
         let mut states = HashMap::new();
-        let mut s = make_state("inf-mkt", Some(f64::INFINITY), Some(f64::NEG_INFINITY), 5000.0, 5000.0);
+        let mut s = make_state(
+            "inf-mkt",
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+            5000.0,
+            5000.0,
+        );
         s.category = "Crypto".to_string();
         states.insert("inf-mkt".to_string(), s);
 
@@ -1247,7 +1253,10 @@ mod tests {
             fee_rate_bps: 0,
         }];
         let result = resolve_exit_spec(&spec, 0.50, 0, SignalSide::Buy, &ticks, 0.50);
-        assert!(result.is_none(), "VWAP exit should not fire when entry == vwap");
+        assert!(
+            result.is_none(),
+            "VWAP exit should not fire when entry == vwap"
+        );
     }
 
     #[test]

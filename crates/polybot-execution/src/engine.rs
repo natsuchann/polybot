@@ -484,10 +484,7 @@ impl ExecutionEngine {
                 }
             };
 
-            let status_str = body
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let status_str = body.get("status").and_then(|v| v.as_str()).unwrap_or("");
 
             match status_str {
                 "MATCHED" | "FILLED" => {
@@ -533,17 +530,16 @@ impl ExecutionEngine {
     ///
     /// Returns a map of `token_id -> signed quantity` reflecting what the
     /// exchange reports. Used for startup reconciliation.
-    pub async fn fetch_exchange_positions(&self) -> Result<std::collections::HashMap<String, Decimal>> {
+    pub async fn fetch_exchange_positions(
+        &self,
+    ) -> Result<std::collections::HashMap<String, Decimal>> {
         let maker = match &self.private_key {
             Some(key) => signing::address_from_key(key)
                 .context("failed to derive address for position fetch")?,
             None => return Ok(std::collections::HashMap::new()),
         };
 
-        let url = format!(
-            "{}/positions?owner={:?}",
-            self.clob_base_url, maker
-        );
+        let url = format!("{}/positions?owner={:?}", self.clob_base_url, maker);
 
         let resp = self
             .http
@@ -580,19 +576,18 @@ impl ExecutionEngine {
                 let size: Decimal = entry
                     .get("size")
                     .or_else(|| entry.get("balance"))
-                    .and_then(|v| v.as_str().or_else(|| v.as_f64().map(|_| "")).and_then(|s| {
-                        if s.is_empty() {
-                            v.as_f64().and_then(|f| Decimal::try_from(f).ok())
-                        } else {
-                            s.parse().ok()
-                        }
-                    }))
+                    .and_then(|v| {
+                        v.as_str().or_else(|| v.as_f64().map(|_| "")).and_then(|s| {
+                            if s.is_empty() {
+                                v.as_f64().and_then(|f| Decimal::try_from(f).ok())
+                            } else {
+                                s.parse().ok()
+                            }
+                        })
+                    })
                     .unwrap_or(Decimal::ZERO);
 
-                let side_str = entry
-                    .get("side")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("BUY");
+                let side_str = entry.get("side").and_then(|v| v.as_str()).unwrap_or("BUY");
 
                 // Signed quantity: positive for buys, negative for sells
                 let signed = if side_str.eq_ignore_ascii_case("SELL") {
@@ -618,7 +613,10 @@ impl ExecutionEngine {
     ///
     /// Overwrites the engine's position state with the authoritative exchange
     /// data. Called on startup to sync local state with reality.
-    pub fn apply_exchange_positions(&self, exchange_positions: &std::collections::HashMap<String, Decimal>) {
+    pub fn apply_exchange_positions(
+        &self,
+        exchange_positions: &std::collections::HashMap<String, Decimal>,
+    ) {
         // Clear existing positions and rebuild from exchange data
         self.positions.clear();
 
@@ -1647,7 +1645,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(order.price, dec!(0.73), "fill must preserve requested price");
+        assert_eq!(
+            order.price,
+            dec!(0.73),
+            "fill must preserve requested price"
+        );
         assert_eq!(
             order.quantity,
             dec!(42),
@@ -1678,10 +1680,12 @@ mod tests {
 
     #[test]
     fn test_fee_calculation_matches_core_exactly() {
-        use polybot_core::types::{calculate_fee, calculate_fee_for_category, FeeCategory};
+        use polybot_core::types::{FeeCategory, calculate_fee, calculate_fee_for_category};
 
         // Verify the crypto fee formula at multiple price points
-        for (price_cents, expected_nonzero) in [(25, true), (50, true), (75, true), (0, false), (100, false)] {
+        for (price_cents, expected_nonzero) in
+            [(25, true), (50, true), (75, true), (0, false), (100, false)]
+        {
             let price = Decimal::new(price_cents, 2);
             let quantity = dec!(100);
             let fee_default = calculate_fee(price, quantity);

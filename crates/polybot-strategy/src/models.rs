@@ -222,7 +222,6 @@ fn default_side() -> Side {
     Side::Buy
 }
 
-
 /// Aggregated result from multiple LLM providers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnsembleResult {
@@ -436,7 +435,6 @@ mod tests {
         assert_eq!(pos.avg_entry_price, Decimal::ZERO);
         assert_eq!(pos.side, Side::Buy);
     }
-
 
     #[test]
     fn test_arb_opportunity_defaults() {

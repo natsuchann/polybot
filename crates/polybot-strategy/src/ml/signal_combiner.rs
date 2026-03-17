@@ -427,19 +427,31 @@ mod tests {
         let signals_zero = vec![SignalSource::new("src", 1.0, 0.0, 0.8)];
         stacker.update_weights(&signals_zero, 1.0);
         let w = stacker.weights["src"];
-        assert!(w.is_finite(), "weight should be finite after prob=0.0 update: {}", w);
+        assert!(
+            w.is_finite(),
+            "weight should be finite after prob=0.0 update: {}",
+            w
+        );
 
         let mut stacker = BayesianStacker::with_params(1.0, 1.0);
         let signals_half = vec![SignalSource::new("src", 1.0, 0.5, 0.8)];
         stacker.update_weights(&signals_half, 1.0);
         let w = stacker.weights["src"];
-        assert!(w.is_finite(), "weight should be finite after prob=0.5 update: {}", w);
+        assert!(
+            w.is_finite(),
+            "weight should be finite after prob=0.5 update: {}",
+            w
+        );
 
         let mut stacker = BayesianStacker::with_params(1.0, 1.0);
         let signals_one = vec![SignalSource::new("src", 1.0, 1.0, 0.8)];
         stacker.update_weights(&signals_one, 0.0);
         let w = stacker.weights["src"];
-        assert!(w.is_finite(), "weight should be finite after prob=1.0 update: {}", w);
+        assert!(
+            w.is_finite(),
+            "weight should be finite after prob=1.0 update: {}",
+            w
+        );
     }
 
     #[test]

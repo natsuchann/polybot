@@ -434,7 +434,11 @@ mod tests {
         let trades = vec![5.0, 0.0, 3.0, 0.0, 4.0, 0.0, 2.0];
         let frac = dynamic_kelly(&trades, 100);
         // 4 wins, 3 "losses" (zeros). win_rate ~ 0.57
-        assert!(frac >= 0.0, "should handle zero P&L gracefully, got {}", frac);
+        assert!(
+            frac >= 0.0,
+            "should handle zero P&L gracefully, got {}",
+            frac
+        );
         assert!(frac.is_finite());
     }
 }

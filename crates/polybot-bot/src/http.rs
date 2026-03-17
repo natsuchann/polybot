@@ -335,7 +335,12 @@ async fn trades_page_handler(
     let page = q.page.unwrap_or(1).max(1);
     let per_page = q.per_page.unwrap_or(50).min(200);
     let start = (page - 1) * per_page;
-    let page_trades: Vec<_> = filtered.into_iter().rev().skip(start).take(per_page).collect();
+    let page_trades: Vec<_> = filtered
+        .into_iter()
+        .rev()
+        .skip(start)
+        .take(per_page)
+        .collect();
     Json(TradesPageResponse {
         trades: page_trades,
         total,

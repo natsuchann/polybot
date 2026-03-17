@@ -884,12 +884,7 @@ mod tests {
         assert_eq!(config.ml.mab_discount_factor, 0.97);
 
         // All 4 strategy names must be present
-        let expected_strategies = [
-            "correlation",
-            "sub_dollar",
-            "negrisk_arb",
-            "longshot_bias",
-        ];
+        let expected_strategies = ["correlation", "sub_dollar", "negrisk_arb", "longshot_bias"];
         assert_eq!(
             config.strategies.len(),
             4,

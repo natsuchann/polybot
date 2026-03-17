@@ -1004,7 +1004,11 @@ mod tests {
     #[test]
     fn correlation_basic_implication_violation() {
         let mut cs = CorrelationStrategy::new();
-        cs.add_implication("team-wins-div", "team-makes-playoffs", "Division implies playoffs");
+        cs.add_implication(
+            "team-wins-div",
+            "team-makes-playoffs",
+            "Division implies playoffs",
+        );
 
         let markets = vec![
             make_corr_market("team-wins-div", "Team wins division?", 0.70),
@@ -1270,7 +1274,12 @@ mod tests {
     fn cross_zero_volume_sub_dollar_still_fires() {
         // Sub-dollar doesn't check volume — it's pure math
         let sd = SubDollarStrategy::default();
-        let markets = vec![make_sub_dollar_market("zero-vol-sd", "Zero vol", 0.30, 0.30)];
+        let markets = vec![make_sub_dollar_market(
+            "zero-vol-sd",
+            "Zero vol",
+            0.30,
+            0.30,
+        )];
         let opps = sd.scan(&markets);
         assert!(!opps.is_empty());
     }
@@ -1337,8 +1346,7 @@ mod tests {
     #[test]
     fn cross_neg_inf_volume_longshot_no_panic() {
         let lb = LongshotBiasStrategy::default();
-        let market =
-            make_longshot_market("neg-inf-vol", "entertainment", 0.20, f64::NEG_INFINITY);
+        let market = make_longshot_market("neg-inf-vol", "entertainment", 0.20, f64::NEG_INFINITY);
         assert!(lb.detect_bias(&market).is_none());
     }
 
@@ -1374,9 +1382,7 @@ mod tests {
     #[test]
     fn longshot_negative_weight_also_disables() {
         let mut config = LongshotBiasConfig::default();
-        config
-            .category_weights
-            .insert("crypto".to_string(), -1.0);
+        config.category_weights.insert("crypto".to_string(), -1.0);
         let strat = LongshotBiasStrategy::new(config);
         let market = make_longshot_market("neg-weight", "crypto", 0.20, 10_000.0);
         assert!(strat.detect_bias(&market).is_none());

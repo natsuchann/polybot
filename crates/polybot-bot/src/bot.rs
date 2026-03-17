@@ -676,14 +676,14 @@ impl Bot {
             if let Ok(key) = std::env::var("POLYMARKET_PRIVATE_KEY") {
                 // Validate key format: 64 hex chars, or 66 with 0x prefix
                 let stripped = key.strip_prefix("0x").unwrap_or(&key);
-                if stripped.len() != 64
-                    || !stripped.chars().all(|c| c.is_ascii_hexdigit())
-                {
+                if stripped.len() != 64 || !stripped.chars().all(|c| c.is_ascii_hexdigit()) {
                     error!(
                         len = key.len(),
                         "POLYMARKET_PRIVATE_KEY has invalid format (expected 64 hex chars, with or without 0x prefix)"
                     );
-                    panic!("POLYMARKET_PRIVATE_KEY has invalid format — refusing to start live mode");
+                    panic!(
+                        "POLYMARKET_PRIVATE_KEY has invalid format — refusing to start live mode"
+                    );
                 }
                 engine = engine.with_private_key(key);
                 info!("bot.execution_engine_initialized (live, key loaded)");
@@ -861,8 +861,7 @@ impl Bot {
                     "bot.paper_trade_invalid_price, using signal price clamped"
                 );
                 // Clamp to valid range rather than using ZERO which breaks P&L
-                Decimal::try_from(signal.price.clamp(0.01, 0.99))
-                    .unwrap_or(Decimal::new(50, 2)) // 0.50 as last resort
+                Decimal::try_from(signal.price.clamp(0.01, 0.99)).unwrap_or(Decimal::new(50, 2)) // 0.50 as last resort
             }
         };
         let quantity = match Decimal::try_from(signal.quantity) {
@@ -973,7 +972,8 @@ impl Bot {
                         let json_arr: Vec<serde_json::Value> = arr
                             .iter()
                             .filter_map(|v| {
-                                v.as_str().map(serde_json::Value::from)
+                                v.as_str()
+                                    .map(serde_json::Value::from)
                                     .or_else(|| v.as_float().map(serde_json::Value::from))
                                     .or_else(|| v.as_integer().map(serde_json::Value::from))
                             })
@@ -1311,14 +1311,11 @@ impl Bot {
                         }
 
                         // Pick the best signal by strength
-                        let Some(best) = market_signals
-                            .iter()
-                            .max_by(|a, b| {
-                                a.strength
-                                    .partial_cmp(&b.strength)
-                                    .unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                        else {
+                        let Some(best) = market_signals.iter().max_by(|a, b| {
+                            a.strength
+                                .partial_cmp(&b.strength)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        }) else {
                             continue;
                         };
 
@@ -1366,7 +1363,13 @@ impl Bot {
                     let wins = pnls.iter().filter(|&&p| p > 0.0).count();
                     let wr = wins as f64 / pnls.len() as f64;
                     // Tighter clamp in degraded regime (WR < 45%)
-                    let max_kelly = if wr >= 0.50 { 0.15 } else if wr >= 0.40 { 0.08 } else { 0.05 };
+                    let max_kelly = if wr >= 0.50 {
+                        0.15
+                    } else if wr >= 0.40 {
+                        0.08
+                    } else {
+                        0.05
+                    };
                     polybot_strategy::optimization::kelly::dynamic_kelly(&pnls, 100)
                         .clamp(0.0, max_kelly)
                 } else {
@@ -1382,7 +1385,10 @@ impl Bot {
 
             // Skip all signals when Kelly says no edge
             if kelly_scale <= 0.0 {
-                debug!(kelly = kelly_scale, "bot.kelly_zero_skip — no edge detected");
+                debug!(
+                    kelly = kelly_scale,
+                    "bot.kelly_zero_skip — no edge detected"
+                );
             }
 
             for signal in &signals {
@@ -1408,8 +1414,7 @@ impl Bot {
                     );
                     continue;
                 }
-                let base_qty =
-                    self.config.trading.max_exposure_usd * kelly_scale / signal.price;
+                let base_qty = self.config.trading.max_exposure_usd * kelly_scale / signal.price;
                 sized_signal.quantity = base_qty.max(1.0);
 
                 // Execute based on mode
@@ -1488,7 +1493,10 @@ impl Bot {
                                         side: side_str.to_string(),
                                         price: order.price,
                                         quantity: order.quantity,
-                                        fee: polybot_core::types::calculate_fee(order.price, order.quantity),
+                                        fee: polybot_core::types::calculate_fee(
+                                            order.price,
+                                            order.quantity,
+                                        ),
                                         pnl: 0.0,
                                         predicted_probability: sized_signal.strength,
                                         timestamp: Utc::now(),
@@ -1536,7 +1544,9 @@ impl Bot {
                                 error!(error = %e, "bot.live_order_publish_error");
                             }
                         } else {
-                            error!("bot.live_mode_no_engine_no_bridge — order dropped, live trading is non-functional");
+                            error!(
+                                "bot.live_mode_no_engine_no_bridge — order dropped, live trading is non-functional"
+                            );
                         }
                     }
                 }
@@ -1583,7 +1593,8 @@ impl Bot {
                         } else {
                             Decimal::ZERO
                         };
-                        pos.unrealized_pnl = rust_decimal::prelude::ToPrimitive::to_f64(&pnl).unwrap_or(0.0);
+                        pos.unrealized_pnl =
+                            rust_decimal::prelude::ToPrimitive::to_f64(&pnl).unwrap_or(0.0);
                     }
                 }
             }
@@ -1834,7 +1845,8 @@ impl Bot {
 
                 // Update BayesianStacker weights: winning strategies get more weight
                 if let Some(ref mut combiner) = runner.signal_combiner {
-                    let source = SignalSource::new(&strategy_name, 1.0, trade.predicted_probability, 0.5);
+                    let source =
+                        SignalSource::new(&strategy_name, 1.0, trade.predicted_probability, 0.5);
                     combiner.update_weights(&[source], reward);
                 }
             }
@@ -2022,12 +2034,14 @@ impl Bot {
         }
         let mut breakdown: Vec<crate::http::StrategyBreakdown> = by_strat
             .into_iter()
-            .map(|(strategy, (trades, pnl, wins))| crate::http::StrategyBreakdown {
-                strategy,
-                trades,
-                pnl,
-                wins,
-            })
+            .map(
+                |(strategy, (trades, pnl, wins))| crate::http::StrategyBreakdown {
+                    strategy,
+                    trades,
+                    pnl,
+                    wins,
+                },
+            )
             .collect();
         breakdown.sort_by(|a, b| {
             b.pnl
@@ -2721,8 +2735,7 @@ mod tests {
 
     #[test]
     fn test_strategy_runner_new() {
-        let runner =
-            StrategyRunner::new(vec!["sub_dollar".to_string(), "correlation".to_string()]);
+        let runner = StrategyRunner::new(vec!["sub_dollar".to_string(), "correlation".to_string()]);
         assert_eq!(runner.enabled_strategies.len(), 2);
         assert!(runner.signal_combiner.is_none());
         assert!(runner.mab.is_none());

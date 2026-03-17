@@ -461,7 +461,11 @@ mod tests {
         for (_, arm) in &sampler.arms {
             let ev = arm.expected_value();
             assert!(ev.is_finite(), "expected value should be finite: {}", ev);
-            assert!(ev >= 0.0 && ev <= 1.0, "expected value out of range: {}", ev);
+            assert!(
+                ev >= 0.0 && ev <= 1.0,
+                "expected value out of range: {}",
+                ev
+            );
         }
     }
 
@@ -692,7 +696,10 @@ mod tests {
 
         let arm = &sampler.arms["a"];
         // reward=0.0: alpha gets +0.0 (after discount), beta gets +1.0
-        assert!(arm.beta_param > arm.alpha, "beta should be larger after 0.0 reward");
+        assert!(
+            arm.beta_param > arm.alpha,
+            "beta should be larger after 0.0 reward"
+        );
         assert_eq!(arm.pulls, 1);
         assert!((arm.total_reward - 0.0).abs() < 1e-10);
     }
@@ -706,7 +713,10 @@ mod tests {
 
         let arm = &sampler.arms["a"];
         // reward=1.0: alpha gets +1.0, beta gets +0.0 (after discount)
-        assert!(arm.alpha > arm.beta_param, "alpha should be larger after 1.0 reward");
+        assert!(
+            arm.alpha > arm.beta_param,
+            "alpha should be larger after 1.0 reward"
+        );
         assert_eq!(arm.pulls, 1);
         assert!((arm.total_reward - 1.0).abs() < 1e-10);
     }

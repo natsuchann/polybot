@@ -537,10 +537,7 @@ mod tests {
         // Universe is at capacity (3). Adding a new market should evict the lowest.
         u.upsert(make_market("new"), Some(make_score("new", 0.6)), 0.0);
         assert_eq!(u.size(), 3);
-        assert!(
-            !u.contains("low"),
-            "lowest-scored market should be evicted"
-        );
+        assert!(!u.contains("low"), "lowest-scored market should be evicted");
         assert!(u.contains("mid"));
         assert!(u.contains("high"));
         assert!(u.contains("new"));
@@ -557,7 +554,11 @@ mod tests {
         u.subscribe("p2", "sub_dollar");
 
         // Both markets are protected. New market should be dropped.
-        u.upsert(make_market("rejected"), Some(make_score("rejected", 0.9)), 0.0);
+        u.upsert(
+            make_market("rejected"),
+            Some(make_score("rejected", 0.9)),
+            0.0,
+        );
         assert_eq!(u.size(), 2);
         assert!(
             !u.contains("rejected"),

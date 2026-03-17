@@ -92,7 +92,7 @@ impl SubDollarStrategy {
     /// Per-unit (quantity=1) fees for both the YES and NO legs.
     /// `Profit = 1.00 - yes_price - no_price - fee_yes - fee_no`
     pub fn calculate_profit(yes_price: Decimal, no_price: Decimal, fee_rate_bps: u32) -> Decimal {
-        use polybot_core::types::{calculate_fee_for_category, FeeCategory};
+        use polybot_core::types::{FeeCategory, calculate_fee_for_category};
 
         let category = if fee_rate_bps == 0 {
             FeeCategory::FeeFree
@@ -286,7 +286,12 @@ mod tests {
     #[test]
     fn test_inf_prices_no_panic() {
         let strategy = SubDollarStrategy::default();
-        let markets = vec![make_market("inf", "Inf market", f64::INFINITY, f64::NEG_INFINITY)];
+        let markets = vec![make_market(
+            "inf",
+            "Inf market",
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        )];
         let opps = strategy.scan(&markets);
         assert!(opps.is_empty());
     }

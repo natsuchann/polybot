@@ -86,8 +86,8 @@ impl LiveStateAccumulator {
                 }
                 let tick_no_vol = state.no_volume_usd - old_no_vol;
                 if state.no_volume_usd > 0.0 && tick_no_vol > 0.0 {
-                    state.vwap_no = (state.vwap_no * old_no_vol + no_price * tick_no_vol)
-                        / state.no_volume_usd;
+                    state.vwap_no =
+                        (state.vwap_no * old_no_vol + no_price * tick_no_vol) / state.no_volume_usd;
                 }
 
                 // Rolling price window (capped at 20)
@@ -131,7 +131,8 @@ impl LiveStateAccumulator {
         }
 
         // Remove markets that are no longer in the API response
-        let current_ids: std::collections::HashSet<&str> = markets.iter().map(|m| m.market_id.as_str()).collect();
+        let current_ids: std::collections::HashSet<&str> =
+            markets.iter().map(|m| m.market_id.as_str()).collect();
         self.states.retain(|k, _| current_ids.contains(k.as_str()));
 
         // Mark stale states so generators can skip them
@@ -482,9 +483,6 @@ mod tests {
 
         // At MAX_STALE_MS + 1 the market SHOULD be stale
         let diff_over: i64 = 60_001;
-        assert!(
-            diff_over > MAX_STALE_MS,
-            "60001ms should be stale"
-        );
+        assert!(diff_over > MAX_STALE_MS, "60001ms should be stale");
     }
 }

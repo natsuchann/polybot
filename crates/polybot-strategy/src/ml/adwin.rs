@@ -316,10 +316,7 @@ mod tests {
                 any_drift = true;
             }
         }
-        assert!(
-            !any_drift,
-            "constant 0.5 stream should never trigger drift"
-        );
+        assert!(!any_drift, "constant 0.5 stream should never trigger drift");
     }
 
     // --- Mean shift detection ---
@@ -343,10 +340,7 @@ mod tests {
                 break;
             }
         }
-        assert!(
-            drift_detected,
-            "should detect mean shift from 0.3 to 0.7"
-        );
+        assert!(drift_detected, "should detect mean shift from 0.3 to 0.7");
     }
 
     // --- Variance shift detection ---

@@ -411,10 +411,7 @@ mod tests {
         scanner.scan_once(&markets, 0.0);
         // If discovery ran it would have updated last_discovery.
         // Since correlation_strategy is None, last_discovery should remain 0.0.
-        assert!(
-            scanner.scan_count == 1,
-            "scan should have completed"
-        );
+        assert!(scanner.scan_count == 1, "scan should have completed");
         // The scanner should still work without correlation strategy
         assert_eq!(scanner.universe().size(), 2);
     }
