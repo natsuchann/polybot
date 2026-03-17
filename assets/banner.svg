@@ -1,0 +1,21 @@
+<svg width="900" height="200" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#4338CA" />
+      <stop offset="50%" style="stop-color:#6366F1" />
+      <stop offset="100%" style="stop-color:#8B5CF6" />
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" style="stop-color:#A78BFA;stop-opacity:0.4" />
+      <stop offset="100%" style="stop-color:#C4B5FD;stop-opacity:0.1" />
+    </linearGradient>
+  </defs>
+  <rect width="900" height="200" fill="url(#bg)" rx="12"/>
+  <circle cx="780" cy="40" r="100" fill="url(#accent)"/>
+  <circle cx="820" cy="160" r="60" fill="url(#accent)"/>
+  <circle cx="120" cy="170" r="40" fill="url(#accent)"/>
+  <text x="50" y="85" font-family="'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="52" font-weight="700" fill="#FFFFFF" letter-spacing="1">polybot</text>
+  <text x="52" y="120" font-family="'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="18" fill="#C4B5FD" letter-spacing="1">Autonomous Prediction Market Trading Engine</text>
+  <line x1="52" y1="138" x2="340" y2="138" stroke="#A78BFA" stroke-width="2" opacity="0.5"/>
+  <text x="52" y="165" font-family="'SF Mono', 'JetBrains Mono', monospace" font-size="13" fill="#E0E7FF" opacity="0.7">rust  //  4 strategies  //  1,435 tests  //  ML-gated execution</text>
+</svg>
