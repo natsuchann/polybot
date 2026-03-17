@@ -9,6 +9,17 @@ use tracing::info;
 
 use crate::models::{ArbOpportunity, Market, Order, OrderType, Side};
 
+/// Crypto fee per contract: fee = price * 0.25 * (price * (1 - price))^2
+fn crypto_fee(price: Decimal) -> Decimal {
+    let one = Decimal::ONE;
+    if price <= Decimal::ZERO || price >= one {
+        return Decimal::ZERO;
+    }
+    let quarter = Decimal::new(25, 2);
+    let p_comp = price * (one - price);
+    price * quarter * p_comp * p_comp
+}
+
 /// A directed logical implication between two markets.
 ///
 /// `implies` means: if source resolves YES then target must also resolve YES.
@@ -75,21 +86,30 @@ impl CorrelationStrategy {
                 None => continue,
             };
 
+            if !src.yes_price.is_finite() || !tgt.yes_price.is_finite() {
+                continue;
+            }
+
             if src.yes_price <= tgt.yes_price {
                 continue; // no violation
             }
 
             // Violation: source price > target price
             // Strategy: sell source YES, buy target YES
-            let edge_profit = Decimal::try_from(
-                ((src.yes_price - tgt.yes_price) * 1_000_000.0).round() / 1_000_000.0,
-            )
-            .unwrap_or(Decimal::ZERO);
-
             let tgt_price_dec = Decimal::try_from((tgt.yes_price * 10_000.0).round() / 10_000.0)
                 .unwrap_or(Decimal::ZERO);
             let src_price_dec = Decimal::try_from((src.yes_price * 10_000.0).round() / 10_000.0)
                 .unwrap_or(Decimal::ZERO);
+
+            // Subtract estimated fees on both legs from the raw edge
+            let raw_edge = src_price_dec - tgt_price_dec;
+            let fee_sell = crypto_fee(src_price_dec);
+            let fee_buy = crypto_fee(tgt_price_dec);
+            let edge_profit = (raw_edge - fee_sell - fee_buy).round_dp(6);
+
+            if edge_profit <= Decimal::ZERO {
+                continue; // fees eat the edge
+            }
 
             let sell_leg = Order::new(&src.market_id, Side::Sell, src_price_dec, Decimal::ONE)
                 .with_order_type(OrderType::Limit)
@@ -150,18 +170,27 @@ impl CorrelationStrategy {
                     continue;
                 }
 
-                if src.yes_price > tgt.yes_price {
-                    let profit = Decimal::try_from(
-                        ((src.yes_price - tgt.yes_price) * 1_000_000.0).round() / 1_000_000.0,
-                    )
-                    .unwrap_or(Decimal::ZERO);
+                if !src.yes_price.is_finite() || !tgt.yes_price.is_finite() {
+                    continue;
+                }
 
+                if src.yes_price > tgt.yes_price {
                     let src_price_dec =
                         Decimal::try_from((src.yes_price * 10_000.0).round() / 10_000.0)
                             .unwrap_or(Decimal::ZERO);
                     let tgt_price_dec =
                         Decimal::try_from((tgt.yes_price * 10_000.0).round() / 10_000.0)
                             .unwrap_or(Decimal::ZERO);
+
+                    // Subtract estimated fees on both legs
+                    let raw_edge = src_price_dec - tgt_price_dec;
+                    let fee_sell = crypto_fee(src_price_dec);
+                    let fee_buy = crypto_fee(tgt_price_dec);
+                    let profit = (raw_edge - fee_sell - fee_buy).round_dp(6);
+
+                    if profit <= Decimal::ZERO {
+                        continue; // fees eat the edge
+                    }
 
                     let opp = ArbOpportunity {
                         market_ids: vec![
@@ -275,11 +304,9 @@ mod tests {
 
         let direct: Vec<_> = opps.iter().filter(|o| o.market_ids.len() == 2).collect();
         assert_eq!(direct.len(), 1);
+        // Profit should be positive and less than raw edge (0.20) due to fees
         assert!(direct[0].expected_profit > Decimal::ZERO);
-        assert_eq!(
-            direct[0].expected_profit,
-            Decimal::try_from(((0.60_f64 - 0.40) * 1_000_000.0).round() / 1_000_000.0).unwrap()
-        );
+        assert!(direct[0].expected_profit < Decimal::new(20, 2));
     }
 
     #[test]
@@ -429,10 +456,9 @@ mod tests {
         let opps = cs.find_arbitrage(&markets);
         let transitive: Vec<_> = opps.iter().filter(|o| o.market_ids.len() == 3).collect();
         assert_eq!(transitive.len(), 1);
-        assert_eq!(
-            transitive[0].expected_profit,
-            Decimal::try_from(((0.80_f64 - 0.50) * 1_000_000.0).round() / 1_000_000.0).unwrap()
-        );
+        // Profit should be positive and less than raw edge (0.30) due to fees
+        assert!(transitive[0].expected_profit > Decimal::ZERO);
+        assert!(transitive[0].expected_profit < Decimal::new(30, 2));
     }
 
     // --- Complex graphs ---
@@ -470,5 +496,39 @@ mod tests {
         let direct: Vec<_> = opps.iter().filter(|o| o.market_ids.len() == 2).collect();
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].market_ids, vec!["A", "B"]);
+    }
+
+    // --- Edge cases: NaN/Inf prices ---
+
+    #[test]
+    fn test_nan_price_no_panic() {
+        let mut cs = CorrelationStrategy::new();
+        cs.add_implication("A", "B", "");
+        let markets = vec![
+            make_market("A", "A?", f64::NAN),
+            make_market("B", "B?", 0.50),
+        ];
+        let opps = cs.find_arbitrage(&markets);
+        assert!(opps.is_empty());
+    }
+
+    #[test]
+    fn test_inf_price_no_panic() {
+        let mut cs = CorrelationStrategy::new();
+        cs.add_implication("A", "B", "");
+        let markets = vec![
+            make_market("A", "A?", f64::INFINITY),
+            make_market("B", "B?", f64::NEG_INFINITY),
+        ];
+        let opps = cs.find_arbitrage(&markets);
+        assert!(opps.is_empty());
+    }
+
+    #[test]
+    fn test_single_market_no_edges_no_panic() {
+        let cs = CorrelationStrategy::new();
+        let markets = vec![make_market("A", "A?", 0.50)];
+        let opps = cs.find_arbitrage(&markets);
+        assert!(opps.is_empty());
     }
 }
