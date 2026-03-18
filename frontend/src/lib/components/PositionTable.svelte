@@ -32,7 +32,15 @@
             <tbody>
                 {#each positions as pos}
                     <tr>
-                        <td class="market">{shortId(pos.market_id)}</td>
+                        <td class="market">
+                            {#if pos.url}
+                                <a href={pos.url} target="_blank" rel="noopener" class="market-link" title={pos.question || pos.market_id}>
+                                    {pos.question || shortId(pos.market_id)}
+                                </a>
+                            {:else}
+                                <span title={pos.market_id}>{pos.question || shortId(pos.market_id)}</span>
+                            {/if}
+                        </td>
                         <td><span class="badge">{pos.strategy}</span></td>
                         <td>
                             <span class="side" class:long={pos.side === 'buy' || pos.side === 'long'} class:short={pos.side === 'sell' || pos.side === 'short'}>
@@ -102,13 +110,20 @@
     }
 
     .market {
-        max-width: 180px;
+        max-width: 280px;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
-        color: var(--text-secondary);
-        font-family: var(--mono);
-        font-size: 0.8rem;
+    }
+
+    .market-link {
+        color: var(--accent);
+        text-decoration: none;
+        font-weight: 480;
+        font-size: 0.84rem;
+    }
+    .market-link:hover {
+        text-decoration: underline;
     }
 
     .badge {

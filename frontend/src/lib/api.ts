@@ -31,6 +31,8 @@ export interface PositionSnapshot {
     avg_entry_price: string;
     unrealized_pnl: number;
     realized_pnl: number;
+    question: string;
+    url: string;
 }
 
 export interface EquityPoint {
