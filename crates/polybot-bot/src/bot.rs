@@ -1111,6 +1111,7 @@ impl Bot {
         // Updated each iteration before the signal filter is applied.
         let mut all_market_prices: std::collections::HashMap<String, f64>;
         let mut all_market_meta: std::collections::HashMap<String, (String, String)>;
+        let mut cid_to_token: std::collections::HashMap<String, String>;
 
         loop {
             // Check kill switch
@@ -1140,15 +1141,19 @@ impl Bot {
                 continue;
             }
 
-            // --- Fetch and filter market data (multi-page) ---
+            // --- Fetch and filter market data (multi-page, 4 pages = 2000 markets) ---
             let mut gamma_markets = {
                 let fetch_limit = 500;
-                let (page1, page2) = tokio::join!(
+                let (page1, page2, page3, page4) = tokio::join!(
                     self.gamma_client.get_markets(true, false, fetch_limit, 0, "volume"),
                     self.gamma_client.get_markets(true, false, fetch_limit, 500, "volume"),
+                    self.gamma_client.get_markets(true, false, fetch_limit, 1000, "volume"),
+                    self.gamma_client.get_markets(true, false, fetch_limit, 1500, "volume"),
                 );
                 let mut gms = page1.unwrap_or_default();
                 gms.extend(page2.unwrap_or_default());
+                gms.extend(page3.unwrap_or_default());
+                gms.extend(page4.unwrap_or_default());
 
                 // Cache fallback: if both pages failed, use cached data (30s TTL)
                 if gms.is_empty() {
@@ -1171,16 +1176,20 @@ impl Bot {
                 *self.last_good_markets.write().await = Some((std::time::Instant::now(), gms.clone()));
 
                 // Build price lookup from ALL fetched markets (before filtering)
-                // so unrealized P&L updates for every open position, not just
-                // ones that pass the volume/liquidity filter.
                 all_market_prices = gms
                     .iter()
                     .map(|m| (m.market_id.clone(), m.yes_price))
                     .collect();
-                // Also build question/slug lookup for position enrichment
+                // question/slug lookup for position enrichment
                 all_market_meta = gms
                     .iter()
                     .map(|m| (m.market_id.clone(), (m.question.clone(), m.slug.clone())))
+                    .collect();
+                // condition_id → YES token_id mapping for WS price lookups
+                cid_to_token = gms
+                    .iter()
+                    .filter(|m| !m.token_ids[0].is_empty())
+                    .map(|m| (m.market_id.clone(), m.token_ids[0].clone()))
                     .collect();
 
                 // Filter out low-quality markets: require minimum volume and
@@ -1326,7 +1335,7 @@ impl Bot {
                 let mut iter_params = base_params.clone();
                 {
                     let trades = self.trades.read().await;
-                    if trades.len() >= 20 {
+                    if trades.len() >= 10 {
                         let recent: Vec<&BotTrade> = trades.iter().rev().take(100).collect();
                         let wins = recent.iter().filter(|t| t.pnl > Decimal::ZERO).count();
                         let wr = wins as f64 / recent.len() as f64;
@@ -1538,7 +1547,7 @@ impl Bot {
                     polybot_strategy::optimization::kelly::dynamic_kelly(&pnls, 100)
                         .clamp(0.0, max_kelly)
                 } else {
-                    0.025 // Conservative 2.5% until enough closed trades
+                    0.05 // 5% until enough closed trades — faster capital deployment
                 }
             };
 
@@ -1766,12 +1775,29 @@ impl Bot {
                 }
             }
 
-            // Update unrealized P&L and enrich positions with question/slug/URL
+            // Update unrealized P&L using best available price source:
+            // 1. WebSocket mid-price (real-time, updates every tick)
+            // 2. CLOB-refreshed price (updated this iteration)
+            // 3. Gamma API price (fallback)
             {
                 for mut entry in self.positions.iter_mut() {
                     let pos = entry.value_mut();
-                    if let Some(&current_price) = all_market_prices.get(&pos.market_id) {
-                        let current = Decimal::try_from(current_price).unwrap_or(Decimal::ZERO);
+
+                    // Try WS mid-price first (freshest: updates on every orderbook delta)
+                    let ws_price = cid_to_token
+                        .get(&pos.market_id)
+                        .and_then(|tid| self.ws_orderbooks.get(tid))
+                        .and_then(|ob| {
+                            let (bp, _) = ob.best_bid()?;
+                            let (ap, _) = ob.best_ask()?;
+                            Some((bp + ap) / 2.0)
+                        });
+
+                    let current_price = ws_price
+                        .or_else(|| all_market_prices.get(&pos.market_id).copied());
+
+                    if let Some(price) = current_price {
+                        let current = Decimal::try_from(price).unwrap_or(Decimal::ZERO);
                         pos.unrealized_pnl = if pos.quantity > Decimal::ZERO {
                             (current - pos.avg_entry_price) * pos.quantity
                         } else if pos.quantity < Decimal::ZERO {
@@ -1811,7 +1837,7 @@ impl Bot {
                     kelly = format!("{:.4}", kelly_scale),
                     rolling_win_rate = format!("{:.1}%", {
                         let trades = self.trades.read().await;
-                        if trades.len() >= 20 {
+                        if trades.len() >= 10 {
                             let recent: Vec<&BotTrade> = trades.iter().rev().take(100).collect();
                             recent.iter().filter(|t| t.pnl > Decimal::ZERO).count() as f64
                                 / recent.len() as f64
