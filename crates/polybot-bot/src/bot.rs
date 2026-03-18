@@ -1488,8 +1488,11 @@ impl Bot {
             // Compute dynamic Kelly fraction from recent trade history
             let kelly_scale = {
                 let trades = self.trades.read().await;
-                if trades.len() >= 10 {
-                    let pnls: Vec<f64> = trades.iter().rev().take(100).map(|t| rust_decimal::prelude::ToPrimitive::to_f64(&t.pnl).unwrap_or(0.0)).collect();
+                let pnls: Vec<f64> = trades.iter().rev().take(100).map(|t| rust_decimal::prelude::ToPrimitive::to_f64(&t.pnl).unwrap_or(0.0)).collect();
+                // Need at least 10 trades with at least one non-zero P&L
+                // (trades with pnl=0 are open legs that haven't closed yet)
+                let has_real_pnl = pnls.iter().any(|&p| p.abs() > 1e-10);
+                if pnls.len() >= 10 && has_real_pnl {
                     let wins = pnls.iter().filter(|&&p| p > 0.0).count();
                     let wr = wins as f64 / pnls.len() as f64;
                     // Tighter clamp in degraded regime (WR < 45%)
@@ -1503,7 +1506,7 @@ impl Bot {
                     polybot_strategy::optimization::kelly::dynamic_kelly(&pnls, 100)
                         .clamp(0.0, max_kelly)
                 } else {
-                    0.025 // Conservative 2.5% until enough history
+                    0.025 // Conservative 2.5% until enough closed trades
                 }
             };
 
