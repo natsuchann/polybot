@@ -1099,6 +1099,10 @@ impl Bot {
             self.reconcile_on_startup().await;
         }
 
+        // Price lookup from ALL fetched markets (unfiltered) for unrealized P&L.
+        // Updated each iteration before the signal filter is applied.
+        let mut all_market_prices: std::collections::HashMap<String, f64>;
+
         loop {
             // Check kill switch
             if self.kill_switch.load(Ordering::SeqCst) {
@@ -1156,6 +1160,14 @@ impl Bot {
 
                 // Update cache on successful fetch
                 *self.last_good_markets.write().await = Some((std::time::Instant::now(), gms.clone()));
+
+                // Build price lookup from ALL fetched markets (before filtering)
+                // so unrealized P&L updates for every open position, not just
+                // ones that pass the volume/liquidity filter.
+                all_market_prices = gms
+                    .iter()
+                    .map(|m| (m.market_id.clone(), m.yes_price))
+                    .collect();
 
                 // Filter out low-quality markets: require minimum volume and
                 // valid prices (not 0 or 1 extremes which indicate resolved/dead markets).
@@ -1395,7 +1407,7 @@ impl Bot {
                         if let Some(ref mab_strat) = mab_selected
                             && sig.strategy_name == *mab_strat
                         {
-                            sig.quantity *= 1.3;
+                            sig.quantity = (sig.quantity * 1.3).floor().max(1.0);
                         }
                         gated_signals.push(sig);
                         continue;
@@ -1451,7 +1463,7 @@ impl Bot {
 
                         let mut selected = (*best).clone();
                         // Scale quantity by combined confidence
-                        selected.quantity *= (0.3 + combined.probability * 1.4).min(2.0);
+                        selected.quantity = (selected.quantity * (0.3 + combined.probability * 1.4).min(2.0)).floor().max(1.0);
                         selected.strength = combined.probability;
                         gated_signals.push(selected);
                         // Boost MAB-selected strategy
@@ -1459,7 +1471,7 @@ impl Bot {
                             && let Some(last) = gated_signals.last_mut()
                             && last.strategy_name == *mab_strat
                         {
-                            last.quantity *= 1.3;
+                            last.quantity = (last.quantity * 1.3).floor().max(1.0);
                         }
                     } else {
                         // No combiner — just take the first signal
@@ -1468,7 +1480,7 @@ impl Bot {
                         if let Some(ref mab_strat) = mab_selected
                             && sig.strategy_name == *mab_strat
                         {
-                            sig.quantity *= 1.3;
+                            sig.quantity = (sig.quantity * 1.3).floor().max(1.0);
                         }
                         gated_signals.push(sig);
                     }
@@ -1548,7 +1560,8 @@ impl Bot {
                     continue;
                 }
                 let base_qty = self.config.trading.max_exposure_usd * kelly_scale / signal.price;
-                sized_signal.quantity = base_qty.max(1.0);
+                // Polymarket contracts are whole integers — floor to avoid overspend
+                sized_signal.quantity = base_qty.floor().max(1.0);
 
                 // Execute based on mode
                 if self.config.trading.mode == "paper" {
@@ -1709,15 +1722,12 @@ impl Bot {
                 }
             }
 
-            // Update unrealized P&L for open positions using current market prices
+            // Update unrealized P&L for open positions using ALL market prices
+            // (unfiltered — so positions in low-volume markets still get updates)
             {
-                let price_lookup: std::collections::HashMap<&str, f64> = gamma_markets
-                    .iter()
-                    .map(|gm| (gm.market_id.as_str(), gm.yes_price))
-                    .collect();
                 for mut entry in self.positions.iter_mut() {
                     let pos = entry.value_mut();
-                    if let Some(&current_price) = price_lookup.get(pos.market_id.as_str()) {
+                    if let Some(&current_price) = all_market_prices.get(&pos.market_id) {
                         let current = Decimal::try_from(current_price).unwrap_or(Decimal::ZERO);
                         pos.unrealized_pnl = if pos.quantity > Decimal::ZERO {
                             (current - pos.avg_entry_price) * pos.quantity
