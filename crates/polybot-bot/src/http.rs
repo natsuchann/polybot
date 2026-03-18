@@ -238,8 +238,8 @@ async fn positions_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
                 side: pos.side.clone(),
                 quantity: pos.quantity.to_string(),
                 avg_entry_price: pos.avg_entry_price.to_string(),
-                unrealized_pnl: pos.unrealized_pnl,
-                realized_pnl: pos.realized_pnl,
+                unrealized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pos.unrealized_pnl).unwrap_or(0.0),
+                realized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pos.realized_pnl).unwrap_or(0.0),
             }
         })
         .collect();
@@ -259,21 +259,21 @@ async fn status_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
     let (daily_pnl, weekly_pnl, halted, consecutive_losses) = {
         let cb = bot.circuit_breaker.read().await;
         (
-            cb.daily_pnl,
-            cb.weekly_pnl,
+            rust_decimal::prelude::ToPrimitive::to_f64(&cb.daily_pnl).unwrap_or(0.0),
+            rust_decimal::prelude::ToPrimitive::to_f64(&cb.weekly_pnl).unwrap_or(0.0),
             cb.halted,
             cb.consecutive_losses,
         )
     };
     let (total_trades, strategy_breakdown) = {
         let trades = bot.trades.read().await;
-        let mut by_strat: std::collections::HashMap<String, (usize, f64, usize)> =
+        let mut by_strat: std::collections::HashMap<String, (usize, rust_decimal::Decimal, usize)> =
             std::collections::HashMap::new();
         for t in trades.iter() {
             let entry = by_strat.entry(t.strategy.clone()).or_default();
             entry.0 += 1;
             entry.1 += t.pnl;
-            if t.pnl > 0.0 {
+            if t.pnl > rust_decimal::Decimal::ZERO {
                 entry.2 += 1;
             }
         }
@@ -282,7 +282,7 @@ async fn status_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
             .map(|(strategy, (trades, pnl, wins))| StrategyBreakdown {
                 strategy,
                 trades,
-                pnl,
+                pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pnl).unwrap_or(0.0),
                 wins,
             })
             .collect();
@@ -715,7 +715,7 @@ mod tests {
             price: dec!(0.50),
             quantity: dec!(10),
             fee: dec!(0),
-            pnl: 0.0,
+            pnl: dec!(0),
             predicted_probability: 0.5,
             timestamp: chrono::Utc::now(),
         };

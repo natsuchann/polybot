@@ -126,7 +126,7 @@ impl LongshotBiasStrategy {
             1.0
         };
 
-        let result = (implied - bias_frac * scaling).max(0.001);
+        let result = (implied - bias_frac * scaling).clamp(0.001, 0.999);
         if result.is_finite() { result } else { 0.001 }
     }
 

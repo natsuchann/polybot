@@ -49,7 +49,7 @@ config/                  # TOML configuration (base/flb/production)
 
 ## Build Commands
 ```bash
-cargo build --release2
+cargo build --release
 cargo test --workspace && cargo clippy --workspace
 cd frontend && npm run build
 ```

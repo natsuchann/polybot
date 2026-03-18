@@ -16,6 +16,9 @@ pub fn half_kelly(win_rate: f64, avg_win: f64, avg_loss: f64) -> f64 {
         return 0.0;
     }
     let b = avg_win / avg_loss;
+    if !b.is_finite() {
+        return 0.0;
+    }
     let q = 1.0 - win_rate;
     let kelly = (win_rate * b - q) / b;
     (kelly / 2.0).max(0.0)

@@ -1,8 +1,8 @@
 //! Shadow strategy tournament system.
 //!
-//! Paper-trades N strategies simultaneously, ranks them by Elo rating,
-//! and promotes the highest-rated strategy above a threshold as champion.
-//! This enables data-driven strategy selection without risking capital.
+//! Paper-trades N strategies simultaneously, ranks them by absolute rolling
+//! Sharpe ratio, and promotes the highest-rated strategy above a threshold as
+//! champion. This enables data-driven strategy selection without risking capital.
 
 use std::collections::HashMap;
 
@@ -138,9 +138,10 @@ impl StrategyEntry {
 
 /// Manages a tournament of paper-trading strategies.
 ///
-/// Strategies are ranked by Elo rating. After each evaluation round, pairwise
-/// comparisons update ratings. The highest-rated strategy above the promotion
-/// threshold becomes the champion — the strategy used for live/paper trading.
+/// Strategies are ranked by absolute rolling Sharpe ratio mapped to a rating
+/// scale (baseline 1500, +100 per Sharpe unit). The highest-rated strategy
+/// above the promotion threshold becomes the champion — the strategy used for
+/// live/paper trading.
 pub struct Tournament {
     pub config: TournamentConfig,
     pub strategies: HashMap<String, StrategyEntry>,
@@ -177,71 +178,17 @@ impl Tournament {
         }
     }
 
-    /// Evaluate all strategies by pairwise Elo comparison.
+    /// Evaluate all strategies by absolute rolling Sharpe ratio.
     ///
-    /// Each pair of strategies is compared based on their recent Sharpe ratio.
-    /// Elo ratings are updated accordingly.
+    /// Each strategy is rated independently based on its own Sharpe ratio,
+    /// mapped to a rating scale: baseline 1500, +100 per Sharpe unit.
     pub fn evaluate(&mut self) {
-        let names: Vec<String> = self.strategies.keys().cloned().collect();
-
-        // Collect sharpe ratios before mutable borrow
-        let sharpes: HashMap<String, f64> = self
-            .strategies
-            .iter()
-            .map(|(name, entry)| (name.clone(), entry.calculate_sharpe()))
-            .collect();
-
-        // Pairwise comparison
-        for i in 0..names.len() {
-            for j in (i + 1)..names.len() {
-                let name_a = &names[i];
-                let name_b = &names[j];
-
-                let sharpe_a = sharpes[name_a];
-                let sharpe_b = sharpes[name_b];
-
-                let rating_a = self.strategies[name_a].elo;
-                let rating_b = self.strategies[name_b].elo;
-
-                let expected_a = Self::elo_expected(rating_a, rating_b);
-                let expected_b = 1.0 - expected_a;
-
-                // Determine actual outcome based on Sharpe comparison
-                let (actual_a, actual_b) = if (sharpe_a - sharpe_b).abs() < 1e-6 {
-                    (0.5, 0.5) // draw
-                } else if sharpe_a > sharpe_b {
-                    (1.0, 0.0) // A wins
-                } else {
-                    (0.0, 1.0) // B wins
-                };
-
-                let new_rating_a =
-                    Self::elo_update(rating_a, expected_a, actual_a, self.config.k_factor);
-                let new_rating_b =
-                    Self::elo_update(rating_b, expected_b, actual_b, self.config.k_factor);
-
-                // Update entries
-                if let Some(entry_a) = self.strategies.get_mut(name_a) {
-                    entry_a.elo = new_rating_a;
-                    if actual_a > 0.5 {
-                        entry_a.wins += 1;
-                    } else if actual_a < 0.5 {
-                        entry_a.losses += 1;
-                    } else {
-                        entry_a.draws += 1;
-                    }
-                }
-                if let Some(entry_b) = self.strategies.get_mut(name_b) {
-                    entry_b.elo = new_rating_b;
-                    if actual_b > 0.5 {
-                        entry_b.wins += 1;
-                    } else if actual_b < 0.5 {
-                        entry_b.losses += 1;
-                    } else {
-                        entry_b.draws += 1;
-                    }
-                }
-            }
+        // Absolute Sharpe ranking: each strategy rated independently
+        for entry in self.strategies.values_mut() {
+            let sharpe = entry.calculate_sharpe();
+            entry.sharpe = sharpe;
+            // Map Sharpe to rating scale: baseline 1500, +100 per Sharpe unit
+            entry.elo = 1500.0 + sharpe * 100.0;
         }
     }
 
@@ -571,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn test_evaluate_preserves_total_elo() {
+    fn test_evaluate_absolute_sharpe_ranking() {
         let mut tournament = Tournament::new(TournamentConfig::default());
         tournament.register_strategy("a");
         tournament.register_strategy("b");
@@ -582,15 +529,24 @@ mod tests {
         tournament.record_trade("b", make_trade(-10.0));
         tournament.record_trade("b", make_trade(-5.0));
 
-        let total_before: f64 = tournament.strategies.values().map(|e| e.elo).sum();
         tournament.evaluate();
-        let total_after: f64 = tournament.strategies.values().map(|e| e.elo).sum();
 
+        // Positive Sharpe strategy should be rated above 1500
         assert!(
-            (total_before - total_after).abs() < 0.01,
-            "total Elo should be conserved: before={}, after={}",
-            total_before,
-            total_after,
+            tournament.strategies["a"].elo > 1500.0,
+            "positive-Sharpe strategy should be rated above baseline"
+        );
+        // Negative Sharpe strategy should be rated below 1500
+        assert!(
+            tournament.strategies["b"].elo < 1500.0,
+            "negative-Sharpe strategy should be rated below baseline"
+        );
+        // Rating should equal 1500 + sharpe * 100
+        let sharpe_a = tournament.strategies["a"].sharpe;
+        let expected_elo_a = 1500.0 + sharpe_a * 100.0;
+        assert!(
+            (tournament.strategies["a"].elo - expected_elo_a).abs() < 1e-6,
+            "rating should be 1500 + sharpe * 100"
         );
     }
 }

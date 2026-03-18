@@ -16,7 +16,7 @@ services:
     environment:
       CLICKHOUSE_DB: polymarket
       CLICKHOUSE_USER: default
-      CLICKHOUSE_PASSWORD: ""
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
     volumes:
       - clickhouse-data:/var/lib/clickhouse
       - ./clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -50,7 +50,7 @@ services:
     image: grafana/grafana:11.2.0
     ports: ["3000:3000"]
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: polybot
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-polybot}
       GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
     volumes:
       - grafana-data:/var/lib/grafana

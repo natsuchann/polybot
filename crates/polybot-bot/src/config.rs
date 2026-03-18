@@ -103,8 +103,8 @@ impl BotConfig {
             "trading.max_positions must be > 0"
         );
         anyhow::ensure!(
-            (0.0..=1.0).contains(&self.ml.ml_gate_threshold),
-            "ml.ml_gate_threshold must be in [0, 1], got {}",
+            self.ml.ml_gate_threshold > 0.0 && self.ml.ml_gate_threshold <= 1.0,
+            "ml.ml_gate_threshold must be in (0, 1], got {}",
             self.ml.ml_gate_threshold
         );
         anyhow::ensure!(
@@ -115,6 +115,23 @@ impl BotConfig {
             self.risk.circuit_breaker_weekly_loss_pct > 0.0,
             "risk.circuit_breaker_weekly_loss_pct must be > 0"
         );
+        anyhow::ensure!(
+            self.risk.circuit_breaker_consecutive_losses >= 1,
+            "risk.circuit_breaker_consecutive_losses must be >= 1, got {}",
+            self.risk.circuit_breaker_consecutive_losses
+        );
+        anyhow::ensure!(
+            self.trading.loop_interval_ms >= 100,
+            "trading.loop_interval_ms must be >= 100 to prevent CPU spin, got {}",
+            self.trading.loop_interval_ms
+        );
+        // At least one strategy must be enabled (only if strategies are defined)
+        if !self.strategies.is_empty() {
+            anyhow::ensure!(
+                self.strategies.values().any(|s| s.enabled),
+                "at least one strategy must be enabled when strategies are defined"
+            );
+        }
         Ok(())
     }
 
@@ -464,7 +481,7 @@ pub struct HttpConfig {
 }
 
 fn default_bind() -> String {
-    "0.0.0.0".to_string()
+    "127.0.0.1".to_string()
 }
 
 fn default_port() -> u16 {
@@ -686,7 +703,7 @@ mod tests {
     #[test]
     fn test_default_http_config() {
         let hc = HttpConfig::default();
-        assert_eq!(hc.bind, "0.0.0.0");
+        assert_eq!(hc.bind, "127.0.0.1");
         assert_eq!(hc.port, 8080);
     }
 
@@ -914,8 +931,8 @@ mod tests {
         assert_eq!(config.monitoring.health_check_port, 8080);
 
         // [ml]
-        assert_eq!(config.ml.adwin_delta, 0.01);
-        assert_eq!(config.ml.mab_discount_factor, 0.97);
+        assert_eq!(config.ml.adwin_delta, 0.03);
+        assert_eq!(config.ml.mab_discount_factor, 0.985);
 
         // All 4 strategy names must be present
         let expected_strategies = ["correlation", "sub_dollar", "negrisk_arb", "longshot_bias"];
@@ -1174,5 +1191,97 @@ enabled = true
         assert_eq!(config.trading.mode, "paper");
         assert_eq!(config.strategies.len(), 1);
         assert!(config.strategies["only_one"].enabled);
+    }
+
+    // --- Phase 5B: Config validation tests ---
+
+    #[test]
+    fn test_validate_ml_gate_zero_rejected() {
+        let result = BotConfig::parse(
+            r#"
+            [ml]
+            ml_gate_threshold = 0.0
+            "#,
+        );
+        assert!(result.is_err(), "ml_gate_threshold=0.0 should be rejected");
+    }
+
+    #[test]
+    fn test_validate_ml_gate_negative_rejected() {
+        let result = BotConfig::parse(
+            r#"
+            [ml]
+            ml_gate_threshold = -0.1
+            "#,
+        );
+        assert!(
+            result.is_err(),
+            "Negative ml_gate_threshold should be rejected"
+        );
+    }
+
+    #[test]
+    fn test_validate_circuit_breaker_consecutive_losses_zero() {
+        let result = BotConfig::parse(
+            r#"
+            [risk]
+            circuit_breaker_consecutive_losses = 0
+            "#,
+        );
+        assert!(
+            result.is_err(),
+            "circuit_breaker_consecutive_losses=0 should be rejected"
+        );
+    }
+
+    #[test]
+    fn test_validate_loop_interval_too_low() {
+        let result = BotConfig::parse(
+            r#"
+            [trading]
+            loop_interval_ms = 50
+            "#,
+        );
+        assert!(
+            result.is_err(),
+            "loop_interval_ms < 100 should be rejected"
+        );
+    }
+
+    #[test]
+    fn test_validate_no_enabled_strategies() {
+        let result = BotConfig::parse(
+            r#"
+            [strategies.sub_dollar]
+            enabled = false
+            [strategies.correlation]
+            enabled = false
+            "#,
+        );
+        assert!(
+            result.is_err(),
+            "All strategies disabled should be rejected"
+        );
+    }
+
+    #[test]
+    fn test_validate_valid_config_passes() {
+        let result = BotConfig::parse(
+            r#"
+            [trading]
+            mode = "paper"
+            loop_interval_ms = 1000
+
+            [ml]
+            ml_gate_threshold = 0.55
+
+            [risk]
+            circuit_breaker_consecutive_losses = 5
+
+            [strategies.sub_dollar]
+            enabled = true
+            "#,
+        );
+        assert!(result.is_ok(), "Valid config should pass validation");
     }
 }

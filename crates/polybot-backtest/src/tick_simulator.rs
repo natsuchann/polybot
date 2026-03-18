@@ -1191,6 +1191,7 @@ mod tests {
                             fee_model: crate::fees::FeeModel::Crypto,
                             volume_usd: s.total_volume_usd,
                             exit_spec: None,
+                            confidence: 0.7,
                         },
                     ))
                 })

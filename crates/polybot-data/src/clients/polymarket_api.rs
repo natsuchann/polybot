@@ -165,6 +165,38 @@ pub struct ActivityRecord {
 // Client
 // ---------------------------------------------------------------------------
 
+/// Send a request with automatic retry on HTTP 429 (Too Many Requests).
+///
+/// Retries up to 3 times, respecting the `Retry-After` header (defaults to 2s).
+async fn rate_limited_request(
+    builder: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    let mut retries = 0u32;
+    loop {
+        let cloned = builder
+            .try_clone()
+            .expect("request must be cloneable for retry logic");
+        let resp = cloned.send().await?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && retries < 3 {
+            let delay = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2);
+            warn!(
+                retry_after_secs = delay,
+                attempt = retries + 1,
+                "polymarket_api rate limited, backing off"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            retries += 1;
+            continue;
+        }
+        return Ok(resp);
+    }
+}
+
 /// Wrapper around the Polymarket CLOB REST API.
 ///
 /// The Rust port does not wrap the Python `py-clob-client` SDK; instead it
@@ -220,12 +252,12 @@ impl PolymarketClient {
             return Ok(cached.clone());
         }
 
-        let resp = self
-            .http
-            .get(format!("{}/markets/{}", self.host, condition_id))
-            .send()
-            .await
-            .context("polymarket resolve_token_ids request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/markets/{}", self.host, condition_id)),
+        )
+        .await
+        .context("polymarket resolve_token_ids request failed")?;
 
         resp.error_for_status_ref()
             .context("polymarket resolve_token_ids returned error status")?;
@@ -260,10 +292,7 @@ impl PolymarketClient {
             url = format!("{}?next_cursor={}", url, next_cursor);
         }
 
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        let resp = rate_limited_request(self.http.get(&url))
             .await
             .context("polymarket get_markets request failed")?;
 
@@ -294,12 +323,12 @@ impl PolymarketClient {
 
     /// Fetch a single market by its condition ID.
     pub async fn get_market(&self, condition_id: &str) -> Result<Option<ClobMarket>> {
-        let resp = self
-            .http
-            .get(format!("{}/markets/{}", self.host, condition_id))
-            .send()
-            .await
-            .context("polymarket get_market request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/markets/{}", self.host, condition_id)),
+        )
+        .await
+        .context("polymarket get_market request failed")?;
 
         resp.error_for_status_ref()
             .context("polymarket get_market returned error status")?;
@@ -314,13 +343,13 @@ impl PolymarketClient {
 
     /// Fetch the current order book for a token.
     pub async fn get_orderbook(&self, token_id: &str) -> Result<ClobOrderbook> {
-        let resp = self
-            .http
-            .get(format!("{}/book", self.host))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await
-            .context("polymarket get_orderbook request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/book", self.host))
+                .query(&[("token_id", token_id)]),
+        )
+        .await
+        .context("polymarket get_orderbook request failed")?;
 
         resp.error_for_status_ref()
             .context("polymarket get_orderbook returned error status")?;
@@ -343,16 +372,16 @@ impl PolymarketClient {
 
     /// Fetch recent trades for a token.
     pub async fn get_trades(&self, token_id: &str, limit: u32) -> Result<Vec<ClobTrade>> {
-        let resp = self
-            .http
-            .get(format!("{}/trades", self.host))
-            .query(&[
-                ("token_id", token_id.to_string()),
-                ("limit", limit.to_string()),
-            ])
-            .send()
-            .await
-            .context("polymarket get_trades request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/trades", self.host))
+                .query(&[
+                    ("token_id", token_id.to_string()),
+                    ("limit", limit.to_string()),
+                ]),
+        )
+        .await
+        .context("polymarket get_trades request failed")?;
 
         resp.error_for_status_ref()
             .context("polymarket get_trades returned error status")?;
@@ -423,13 +452,13 @@ impl PolymarketClient {
             .map(|tid| serde_json::json!({"token_id": tid, "side": "buy"}))
             .collect();
 
-        let resp = self
-            .http
-            .post(format!("{}/prices", self.host))
-            .json(&params)
-            .send()
-            .await
-            .context("polymarket get_bulk_prices failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .post(format!("{}/prices", self.host))
+                .json(&params),
+        )
+        .await
+        .context("polymarket get_bulk_prices failed")?;
 
         resp.error_for_status_ref()
             .context("polymarket get_bulk_prices error status")?;
@@ -439,9 +468,11 @@ impl PolymarketClient {
 
         if let Some(obj) = raw.as_object() {
             for (tid, val) in obj {
-                if let Some(p) = val.as_str().and_then(|s| s.parse::<f64>().ok()) {
-                    prices.insert(tid.clone(), p);
-                } else if let Some(p) = val.as_f64() {
+                let p = val
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| val.as_f64());
+                if let Some(p) = p.filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0) {
                     prices.insert(tid.clone(), p);
                 }
             }
@@ -456,13 +487,13 @@ impl PolymarketClient {
 
     /// Get the midpoint price for a token.
     pub async fn get_midpoint(&self, token_id: &str) -> Result<f64> {
-        let resp = self
-            .http
-            .get(format!("{}/midpoint", self.host))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await
-            .context("polymarket get_midpoint failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/midpoint", self.host))
+                .query(&[("token_id", token_id)]),
+        )
+        .await
+        .context("polymarket get_midpoint failed")?;
 
         resp.error_for_status_ref()?;
         let raw: serde_json::Value = resp.json().await?;
@@ -479,13 +510,13 @@ impl PolymarketClient {
 
     /// Get the bid-ask spread for a token.
     pub async fn get_spread(&self, token_id: &str) -> Result<f64> {
-        let resp = self
-            .http
-            .get(format!("{}/spread", self.host))
-            .query(&[("token_id", token_id)])
-            .send()
-            .await
-            .context("polymarket get_spread failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/spread", self.host))
+                .query(&[("token_id", token_id)]),
+        )
+        .await
+        .context("polymarket get_spread failed")?;
 
         resp.error_for_status_ref()?;
         let raw: serde_json::Value = resp.json().await?;
@@ -511,17 +542,17 @@ impl PolymarketClient {
         interval: &str,
         fidelity: u32,
     ) -> Result<Vec<PriceHistoryPoint>> {
-        let resp = self
-            .http
-            .get(format!("{}/prices-history", self.host))
-            .query(&[
-                ("market", token_id),
-                ("interval", interval),
-                ("fidelity", &fidelity.to_string()),
-            ])
-            .send()
-            .await
-            .context("polymarket get_price_history failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/prices-history", self.host))
+                .query(&[
+                    ("market", token_id),
+                    ("interval", interval),
+                    ("fidelity", &fidelity.to_string()),
+                ]),
+        )
+        .await
+        .context("polymarket get_price_history failed")?;
 
         resp.error_for_status_ref()?;
         let raw: serde_json::Value = resp.json().await?;
@@ -564,10 +595,7 @@ impl PolymarketClient {
             url.push_str(&format!("&market={}", m));
         }
 
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        let resp = rate_limited_request(self.http.get(&url))
             .await
             .context("data api get_trades failed")?;
 
@@ -626,12 +654,11 @@ impl PolymarketClient {
 
     /// Fetch NegRisk market groups from the CLOB API.
     pub async fn get_neg_risk_markets(&self) -> Result<Vec<NegRiskMarketInfo>> {
-        let resp = self
-            .http
-            .get(format!("{}/neg-risk", self.host))
-            .send()
-            .await
-            .context("polymarket get_neg_risk request failed")?;
+        let resp = rate_limited_request(
+            self.http.get(format!("{}/neg-risk", self.host)),
+        )
+        .await
+        .context("polymarket get_neg_risk request failed")?;
 
         resp.error_for_status_ref()
             .context("polymarket get_neg_risk returned error status")?;
@@ -691,13 +718,13 @@ impl PolymarketClient {
             return Ok(Vec::new());
         }
 
-        let resp = self
-            .http
-            .get(format!("{}/tick-sizes", self.host))
-            .query(&[("token_ids", token_ids.join(","))])
-            .send()
-            .await
-            .context("polymarket get_tick_sizes request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/tick-sizes", self.host))
+                .query(&[("token_ids", token_ids.join(","))]),
+        )
+        .await
+        .context("polymarket get_tick_sizes request failed")?;
 
         resp.error_for_status_ref()
             .context("polymarket get_tick_sizes returned error status")?;
@@ -748,15 +775,14 @@ impl PolymarketClient {
     /// Fetch events from the Data API with optional pagination.
     pub async fn get_data_events(&self, limit: u32, offset: u32) -> Result<Vec<DataEvent>> {
         let data_host = "https://data-api.polymarket.com";
-        let resp = self
-            .http
-            .get(format!(
+        let resp = rate_limited_request(
+            self.http.get(format!(
                 "{}/events?limit={}&offset={}",
                 data_host, limit, offset
-            ))
-            .send()
-            .await
-            .context("data api get_events failed")?;
+            )),
+        )
+        .await
+        .context("data api get_events failed")?;
 
         resp.error_for_status_ref()?;
         let raw: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
@@ -823,15 +849,14 @@ impl PolymarketClient {
     /// Fetch rich market metadata from the Data API.
     pub async fn get_data_markets(&self, limit: u32, offset: u32) -> Result<Vec<DataMarket>> {
         let data_host = "https://data-api.polymarket.com";
-        let resp = self
-            .http
-            .get(format!(
+        let resp = rate_limited_request(
+            self.http.get(format!(
                 "{}/markets?limit={}&offset={}",
                 data_host, limit, offset
-            ))
-            .send()
-            .await
-            .context("data api get_markets failed")?;
+            )),
+        )
+        .await
+        .context("data api get_markets failed")?;
 
         resp.error_for_status_ref()?;
         let raw: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
@@ -885,12 +910,11 @@ impl PolymarketClient {
 
     /// Fetch liquidity reward programs from the CLOB API.
     pub async fn get_rewards(&self) -> Result<Vec<RewardInfo>> {
-        let resp = self
-            .http
-            .get(format!("{}/rewards", self.host))
-            .send()
-            .await
-            .context("polymarket get_rewards failed")?;
+        let resp = rate_limited_request(
+            self.http.get(format!("{}/rewards", self.host)),
+        )
+        .await
+        .context("polymarket get_rewards failed")?;
 
         resp.error_for_status_ref()?;
         let raw: serde_json::Value = resp.json().await?;
@@ -935,12 +959,12 @@ impl PolymarketClient {
     /// Fetch recent activity (volume/price changes) from the Data API.
     pub async fn get_data_activity(&self, limit: u32) -> Result<Vec<ActivityRecord>> {
         let data_host = "https://data-api.polymarket.com";
-        let resp = self
-            .http
-            .get(format!("{}/activity?limit={}", data_host, limit))
-            .send()
-            .await
-            .context("data api get_activity failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/activity?limit={}", data_host, limit)),
+        )
+        .await
+        .context("data api get_activity failed")?;
 
         resp.error_for_status_ref()?;
         let raw: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
@@ -1002,15 +1026,14 @@ impl PolymarketClient {
     /// Fetch top holders for a market from the Data API.
     pub async fn get_holders(&self, condition_id: &str, limit: u32) -> Result<Vec<MarketHolder>> {
         let data_host = "https://data-api.polymarket.com";
-        let resp = self
-            .http
-            .get(format!(
+        let resp = rate_limited_request(
+            self.http.get(format!(
                 "{}/holders?market={}&limit={}",
                 data_host, condition_id, limit
-            ))
-            .send()
-            .await
-            .context("data api get_holders failed")?;
+            )),
+        )
+        .await
+        .context("data api get_holders failed")?;
 
         resp.error_for_status_ref()?;
         let raw: serde_json::Value = resp.json().await?;

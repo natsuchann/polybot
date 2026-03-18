@@ -44,7 +44,7 @@ max_days_to_resolution = 14
 # --- ML gate (slightly relaxed for paper signal volume) ---
 
 [ml]
-ml_gate_threshold = 0.50
+ml_gate_threshold = 0.55
 
 [tournament]
 enabled = true

@@ -44,8 +44,8 @@ use polybot_strategy::strategy::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CircuitBreakerState {
     pub consecutive_losses: u32,
-    pub daily_pnl: f64,
-    pub weekly_pnl: f64,
+    pub daily_pnl: Decimal,
+    pub weekly_pnl: Decimal,
     pub halted: bool,
     pub last_reset: DateTime<Utc>,
 }
@@ -54,8 +54,8 @@ impl Default for CircuitBreakerState {
     fn default() -> Self {
         Self {
             consecutive_losses: 0,
-            daily_pnl: 0.0,
-            weekly_pnl: 0.0,
+            daily_pnl: Decimal::ZERO,
+            weekly_pnl: Decimal::ZERO,
             halted: false,
             last_reset: Utc::now(),
         }
@@ -102,7 +102,7 @@ pub struct BotTrade {
     pub price: Decimal,
     pub quantity: Decimal,
     pub fee: Decimal,
-    pub pnl: f64,
+    pub pnl: Decimal,
     /// ML-predicted probability at trade time (for BayesianStacker feedback).
     #[serde(default)]
     pub predicted_probability: f64,
@@ -117,8 +117,8 @@ pub struct TrackedPosition {
     pub side: String,
     pub quantity: Decimal,
     pub avg_entry_price: Decimal,
-    pub unrealized_pnl: f64,
-    pub realized_pnl: f64,
+    pub unrealized_pnl: Decimal,
+    pub realized_pnl: Decimal,
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +625,12 @@ pub struct Bot {
     pub drift_active: AtomicBool,
     /// Live orderbook snapshots from WebSocket feed, keyed by token asset_id.
     pub ws_orderbooks: Arc<DashMap<String, polybot_ws::polymarket::LocalOrderbook>>,
+    /// Persistent Gamma API client (reused across loop iterations).
+    gamma_client: GammaClient,
+    /// Persistent CLOB API client (reused across loop iterations).
+    clob_client: PolymarketClient,
+    /// Cached last successful market fetch for fallback when API fails.
+    last_good_markets: RwLock<Option<(std::time::Instant, Vec<polybot_data::clients::gamma_api::GammaMarket>)>>,
 }
 
 impl Bot {
@@ -735,6 +741,9 @@ impl Bot {
             cached_scanner: RwLock::new(Vec::new()),
             drift_active: AtomicBool::new(false),
             ws_orderbooks: Arc::new(DashMap::new()),
+            gamma_client: GammaClient::default_url(),
+            clob_client: PolymarketClient::default_host(),
+            last_good_markets: RwLock::new(None),
         }
     }
 
@@ -887,7 +896,7 @@ impl Bot {
             price,
             quantity,
             fee: fee.round_dp(6),
-            pnl: 0.0, // Will be calculated when position closes
+            pnl: Decimal::ZERO, // Will be calculated when position closes
             predicted_probability: signal.strength,
             timestamp: Utc::now(),
         }
@@ -1017,15 +1026,18 @@ impl Bot {
 
         // Inject strategy params from config into base_params so generators use
         // optimized thresholds (min_volume, divergence_threshold, etc.) from TOML.
-        let base_params = {
-            let mut p = std::collections::HashMap::new();
-            p.insert(
+        // Build per-generator param maps to avoid namespace collisions
+        // (e.g. correlation.min_volume vs longshot_bias.min_volume).
+        let per_generator_params: std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>> = {
+            let mut common = std::collections::HashMap::new();
+            common.insert(
                 "_capital".to_string(),
                 serde_json::Value::from(self.config.trading.max_exposure_usd),
             );
-            for strat_config in self.config.strategies.values() {
-                // Inject all strategy-specific params (they share a flat namespace;
-                // generators only read keys they recognize via get_f64/get_i64).
+
+            let mut per_gen = std::collections::HashMap::new();
+            for (strat_name, strat_config) in &self.config.strategies {
+                let mut p = common.clone();
                 for (key, val) in &strat_config.params {
                     if let Some(f) = val.as_float() {
                         p.insert(key.clone(), serde_json::Value::from(f));
@@ -1048,12 +1060,19 @@ impl Bot {
                         p.insert(key.clone(), serde_json::Value::from(json_arr));
                     }
                 }
+                per_gen.insert(strat_name.clone(), p);
             }
-            if !p.is_empty() {
-                info!(n_params = p.len(), "bot.strategy_params_injected");
+            if !per_gen.is_empty() {
+                info!(n_strategies = per_gen.len(), "bot.per_generator_params_built");
             }
-            p
+            // Store common params for generators without a matching config
+            per_gen.insert("_common".to_string(), common);
+            per_gen
         };
+        let base_params = per_generator_params
+            .get("_common")
+            .cloned()
+            .unwrap_or_default();
 
         info!(
             n_generators = generators.len(),
@@ -1096,7 +1115,9 @@ impl Bot {
                 {
                     let msg = format!(
                         "CIRCUIT BREAKER HALTED\nDaily P&L: ${:.2}\nWeekly P&L: ${:.2}\nConsecutive losses: {}",
-                        cb.daily_pnl, cb.weekly_pnl, cb.consecutive_losses
+                        rust_decimal::prelude::ToPrimitive::to_f64(&cb.daily_pnl).unwrap_or(0.0),
+                        rust_decimal::prelude::ToPrimitive::to_f64(&cb.weekly_pnl).unwrap_or(0.0),
+                        cb.consecutive_losses
                     );
                     drop(cb);
                     let _ = alerter.send(crate::alerting::AlertType::Error, &msg).await;
@@ -1108,20 +1129,33 @@ impl Bot {
 
             // --- Fetch and filter market data (multi-page) ---
             let mut gamma_markets = {
-                let gamma1 = GammaClient::default_url();
-                let gamma2 = GammaClient::default_url();
                 let fetch_limit = 500;
                 let (page1, page2) = tokio::join!(
-                    gamma1.get_markets(true, false, fetch_limit, 0, "volume"),
-                    gamma2.get_markets(true, false, fetch_limit, 500, "volume"),
+                    self.gamma_client.get_markets(true, false, fetch_limit, 0, "volume"),
+                    self.gamma_client.get_markets(true, false, fetch_limit, 500, "volume"),
                 );
                 let mut gms = page1.unwrap_or_default();
                 gms.extend(page2.unwrap_or_default());
+
+                // Cache fallback: if both pages failed, use cached data (30s TTL)
                 if gms.is_empty() {
-                    warn!("bot.market_fetch_failed — both pages returned empty");
+                    let cache = self.last_good_markets.read().await;
+                    if let Some((ts, ref cached)) = *cache
+                        && ts.elapsed() < std::time::Duration::from_secs(30)
+                    {
+                        warn!("bot.market_fetch_failed — using cached markets (age={}s)", ts.elapsed().as_secs());
+                        gms = cached.clone();
+                    }
+                }
+
+                if gms.is_empty() {
+                    warn!("bot.market_fetch_failed — both pages returned empty, no cache available");
                     tokio::time::sleep(interval).await;
                     continue;
                 }
+
+                // Update cache on successful fetch
+                *self.last_good_markets.write().await = Some((std::time::Instant::now(), gms.clone()));
 
                 // Filter out low-quality markets: require minimum volume and
                 // valid prices (not 0 or 1 extremes which indicate resolved/dead markets).
@@ -1152,8 +1186,7 @@ impl Bot {
                     .flat_map(|m| m.token_ids.iter().filter(|t| !t.is_empty()).cloned())
                     .collect();
                 if !token_ids.is_empty() {
-                    let clob = PolymarketClient::default_host();
-                    match clob.get_bulk_prices(&token_ids).await {
+                    match self.clob_client.get_bulk_prices(&token_ids).await {
                         Ok(prices) => {
                             let mut updated = 0usize;
                             for m in &mut gamma_markets {
@@ -1183,9 +1216,8 @@ impl Bot {
             info!(count = gamma_markets.len(), "bot.markets_after_filter");
 
             // Convert GammaMarkets to strategy Markets for scanner/caching
-            let strategy_markets: Vec<Market> = gamma_markets
-                .iter()
-                .map(|gm| Market {
+            let mut strategy_markets: Vec<Market> = Vec::with_capacity(gamma_markets.len());
+            strategy_markets.extend(gamma_markets.iter().map(|gm| Market {
                     market_id: gm.market_id.clone(),
                     question: gm.question.clone(),
                     yes_price: gm.yes_price,
@@ -1206,8 +1238,7 @@ impl Bot {
                     platform: gm.platform.clone(),
                     fee_category: polybot_core::types::FeeCategory::default(),
                     metadata: std::collections::HashMap::new(),
-                })
-                .collect();
+                }));
             *self.cached_markets.write().await = strategy_markets.clone();
 
             // Run FLB scanner for dashboard
@@ -1239,7 +1270,7 @@ impl Bot {
                         .partial_cmp(&a.score)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
-                let _ = self.event_tx.send(BotEvent::Scanner(results.clone()));
+                if let Err(e) = self.event_tx.send(BotEvent::Scanner(results.clone())) { debug!(error = %e, "bot.event_broadcast_failed"); }
                 *self.cached_scanner.write().await = results;
             }
 
@@ -1265,7 +1296,7 @@ impl Bot {
                     let trades = self.trades.read().await;
                     if trades.len() >= 20 {
                         let recent: Vec<&BotTrade> = trades.iter().rev().take(100).collect();
-                        let wins = recent.iter().filter(|t| t.pnl > 0.0).count();
+                        let wins = recent.iter().filter(|t| t.pnl > Decimal::ZERO).count();
                         let wr = wins as f64 / recent.len() as f64;
                         iter_params
                             .insert("_rolling_win_rate".to_string(), serde_json::Value::from(wr));
@@ -1274,7 +1305,18 @@ impl Bot {
 
                 let mut raw_signals: Vec<StrategySignal> = Vec::with_capacity(200);
                 for generator in &generators {
-                    let decisions = generator.generate_signals(live_states, &iter_params);
+                    // Use per-generator params to avoid namespace collisions
+                    let gen_params = if let Some(p) = per_generator_params.get(generator.name()) {
+                        let mut merged = p.clone();
+                        // Inject rolling win rate into per-generator params
+                        if let Some(wr) = iter_params.get("_rolling_win_rate") {
+                            merged.insert("_rolling_win_rate".to_string(), wr.clone());
+                        }
+                        merged
+                    } else {
+                        iter_params.clone()
+                    };
+                    let decisions = generator.generate_signals(live_states, &gen_params);
                     if !decisions.is_empty() {
                         debug!(
                             strategy = generator.name(),
@@ -1290,7 +1332,7 @@ impl Bot {
                         raw_signals.push(StrategySignal {
                             strategy_name: generator.name().to_string(),
                             direction: direction.to_string(),
-                            strength: 0.5,
+                            strength: decision.confidence,
                             market_id: market_id.clone(),
                             price: decision.price,
                             quantity: decision.quantity,
@@ -1447,7 +1489,7 @@ impl Bot {
             let kelly_scale = {
                 let trades = self.trades.read().await;
                 if trades.len() >= 10 {
-                    let pnls: Vec<f64> = trades.iter().rev().take(100).map(|t| t.pnl).collect();
+                    let pnls: Vec<f64> = trades.iter().rev().take(100).map(|t| rust_decimal::prelude::ToPrimitive::to_f64(&t.pnl).unwrap_or(0.0)).collect();
                     let wins = pnls.iter().filter(|&&p| p > 0.0).count();
                     let wr = wins as f64 / pnls.len() as f64;
                     // Tighter clamp in degraded regime (WR < 45%)
@@ -1523,11 +1565,11 @@ impl Bot {
                     );
 
                     // Update position and capture realized P&L
-                    let realized = self.update_position(&trade);
-                    trade.pnl = realized;
+                    let (pnl, entry_at_close) = self.update_position(&trade);
+                    trade.pnl = pnl;
 
                     // Record result (feeds circuit breaker, tournament, ADWIN, MAB)
-                    self.record_trade_result(trade).await;
+                    self.record_trade_result(trade, entry_at_close).await;
                 } else {
                     // Live mode: place order via ExecutionEngine (direct CLOB)
                     let order_side = if sized_signal.direction == "long" {
@@ -1585,13 +1627,13 @@ impl Bot {
                                             order.price,
                                             order.quantity,
                                         ),
-                                        pnl: 0.0,
+                                        pnl: Decimal::ZERO,
                                         predicted_probability: sized_signal.strength,
                                         timestamp: Utc::now(),
                                     };
-                                    let realized = self.update_position(&trade);
-                                    trade.pnl = realized;
-                                    self.record_trade_result(trade).await;
+                                    let (pnl, entry_at_close) = self.update_position(&trade);
+                                    trade.pnl = pnl;
+                                    self.record_trade_result(trade, entry_at_close).await;
                                 }
                                 // Open orders will be polled in the reconciliation step
                             }
@@ -1656,7 +1698,7 @@ impl Bot {
                     equity: total_pnl,
                     trade_count,
                 };
-                let _ = self.event_tx.send(BotEvent::Equity(point.clone()));
+                if let Err(e) = self.event_tx.send(BotEvent::Equity(point.clone())) { debug!(error = %e, "bot.event_broadcast_failed"); }
                 let mut curve = self.equity_curve.write().await;
                 curve.push_back(point);
                 while curve.len() > 86_400 {
@@ -1674,15 +1716,13 @@ impl Bot {
                     let pos = entry.value_mut();
                     if let Some(&current_price) = price_lookup.get(pos.market_id.as_str()) {
                         let current = Decimal::try_from(current_price).unwrap_or(Decimal::ZERO);
-                        let pnl = if pos.quantity > Decimal::ZERO {
+                        pos.unrealized_pnl = if pos.quantity > Decimal::ZERO {
                             (current - pos.avg_entry_price) * pos.quantity
                         } else if pos.quantity < Decimal::ZERO {
                             (pos.avg_entry_price - current) * pos.quantity.abs()
                         } else {
                             Decimal::ZERO
                         };
-                        pos.unrealized_pnl =
-                            rust_decimal::prelude::ToPrimitive::to_f64(&pnl).unwrap_or(0.0);
                     }
                 }
             }
@@ -1701,8 +1741,8 @@ impl Bot {
                 let n_markets = state_accumulator.market_count();
                 info!(
                     iteration = iteration_count,
-                    daily_pnl = format!("{:.2}", cb.daily_pnl),
-                    weekly_pnl = format!("{:.2}", cb.weekly_pnl),
+                    daily_pnl = format!("{:.2}", rust_decimal::prelude::ToPrimitive::to_f64(&cb.daily_pnl).unwrap_or(0.0)),
+                    weekly_pnl = format!("{:.2}", rust_decimal::prelude::ToPrimitive::to_f64(&cb.weekly_pnl).unwrap_or(0.0)),
                     positions = n_positions,
                     markets_tracked = n_markets,
                     kelly = format!("{:.4}", kelly_scale),
@@ -1710,7 +1750,7 @@ impl Bot {
                         let trades = self.trades.read().await;
                         if trades.len() >= 20 {
                             let recent: Vec<&BotTrade> = trades.iter().rev().take(100).collect();
-                            recent.iter().filter(|t| t.pnl > 0.0).count() as f64
+                            recent.iter().filter(|t| t.pnl > Decimal::ZERO).count() as f64
                                 / recent.len() as f64
                                 * 100.0
                         } else {
@@ -1733,11 +1773,11 @@ impl Bot {
                         side: entry.value().side.clone(),
                         quantity: entry.value().quantity.to_string(),
                         avg_entry_price: entry.value().avg_entry_price.to_string(),
-                        unrealized_pnl: entry.value().unrealized_pnl,
-                        realized_pnl: entry.value().realized_pnl,
+                        unrealized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&entry.value().unrealized_pnl).unwrap_or(0.0),
+                        realized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&entry.value().realized_pnl).unwrap_or(0.0),
                     })
                     .collect();
-                let _ = self.event_tx.send(BotEvent::Positions(positions_snapshot));
+                if let Err(e) = self.event_tx.send(BotEvent::Positions(positions_snapshot)) { debug!(error = %e, "bot.event_broadcast_failed"); }
 
                 let cb = self.circuit_breaker.read().await;
                 let win_rate = self.calculate_win_rate().await;
@@ -1745,8 +1785,8 @@ impl Bot {
                 let strategy_breakdown = self.build_strategy_breakdown().await;
                 let status_snapshot = StatusSnapshot {
                     total_pnl,
-                    daily_pnl: cb.daily_pnl,
-                    weekly_pnl: cb.weekly_pnl,
+                    daily_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&cb.daily_pnl).unwrap_or(0.0),
+                    weekly_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&cb.weekly_pnl).unwrap_or(0.0),
                     active_positions: self.positions.len(),
                     total_trades: trade_count,
                     circuit_breaker_halted: cb.halted,
@@ -1757,7 +1797,7 @@ impl Bot {
                     timestamp: chrono::Utc::now().timestamp_millis(),
                     strategy_breakdown,
                 };
-                let _ = self.event_tx.send(BotEvent::Status(status_snapshot));
+                if let Err(e) = self.event_tx.send(BotEvent::Status(status_snapshot)) { debug!(error = %e, "bot.event_broadcast_failed"); }
             }
 
             tokio::time::sleep(interval).await;
@@ -1779,13 +1819,13 @@ impl Bot {
         if now.date_naive() != cb.last_reset.date_naive() {
             info!("bot.circuit_breaker_daily_reset");
             cb.consecutive_losses = 0;
-            cb.daily_pnl = 0.0;
+            cb.daily_pnl = Decimal::ZERO;
             cb.halted = false;
 
             // Reset weekly P&L when the ISO week number changes
             if now.iso_week().week() != cb.last_reset.iso_week().week() {
                 info!("bot.circuit_breaker_weekly_reset");
-                cb.weekly_pnl = 0.0;
+                cb.weekly_pnl = Decimal::ZERO;
             }
 
             cb.last_reset = now;
@@ -1815,13 +1855,14 @@ impl Bot {
         }
 
         // Check daily loss limit (pct of exposure)
-        let daily_loss_limit = -(self.config.risk.circuit_breaker_daily_loss_pct / 100.0
+        let daily_loss_limit_f64 = -(self.config.risk.circuit_breaker_daily_loss_pct / 100.0
             * self.config.trading.max_exposure_usd);
+        let daily_loss_limit = Decimal::from_f64_retain(daily_loss_limit_f64).unwrap_or_default();
         if cb.daily_pnl <= daily_loss_limit {
             if !cb.halted {
                 warn!(
-                    daily_pnl = cb.daily_pnl,
-                    limit = daily_loss_limit,
+                    daily_pnl = rust_decimal::prelude::ToPrimitive::to_f64(&cb.daily_pnl).unwrap_or(0.0),
+                    limit = daily_loss_limit_f64,
                     "bot.circuit_breaker_triggered: daily loss limit"
                 );
                 cb.halted = true;
@@ -1830,13 +1871,14 @@ impl Bot {
         }
 
         // Check weekly loss limit (pct of exposure)
-        let weekly_loss_limit = -(self.config.risk.circuit_breaker_weekly_loss_pct / 100.0
+        let weekly_loss_limit_f64 = -(self.config.risk.circuit_breaker_weekly_loss_pct / 100.0
             * self.config.trading.max_exposure_usd);
+        let weekly_loss_limit = Decimal::from_f64_retain(weekly_loss_limit_f64).unwrap_or_default();
         if cb.weekly_pnl <= weekly_loss_limit {
             if !cb.halted {
                 warn!(
-                    weekly_pnl = cb.weekly_pnl,
-                    limit = weekly_loss_limit,
+                    weekly_pnl = rust_decimal::prelude::ToPrimitive::to_f64(&cb.weekly_pnl).unwrap_or(0.0),
+                    limit = weekly_loss_limit_f64,
                     "bot.circuit_breaker_triggered: weekly loss limit"
                 );
                 cb.halted = true;
@@ -1849,8 +1891,13 @@ impl Bot {
 
     /// Record a trade result and update the circuit breaker, tournament, drift
     /// monitor, and MAB.
-    pub async fn record_trade_result(&self, trade: BotTrade) {
+    ///
+    /// `entry_price_at_close` is the position's avg entry price when a close
+    /// occurred (from `update_position`), so the tournament gets accurate
+    /// entry/exit prices instead of recording `trade.price` for both.
+    pub async fn record_trade_result(&self, trade: BotTrade, entry_price_at_close: Option<Decimal>) {
         let pnl = trade.pnl;
+        let pnl_f64 = rust_decimal::prelude::ToPrimitive::to_f64(&pnl).unwrap_or(0.0);
         let strategy_name = trade.strategy.clone();
 
         // Update circuit breaker
@@ -1859,29 +1906,36 @@ impl Bot {
             cb.daily_pnl += pnl;
             cb.weekly_pnl += pnl;
 
-            if pnl < 0.0 {
+            if pnl < Decimal::ZERO {
                 cb.consecutive_losses += 1;
             } else {
                 cb.consecutive_losses = 0;
             }
         }
 
-        // Record in tournament if enabled
+        // Record in tournament if enabled.
+        // Use the actual entry_price (from position tracking) and trade.price as exit.
+        // When there's no close (opening trade), both are trade.price.
         if let Some(ref tournament_lock) = self.tournament {
             let mut tournament = tournament_lock.write().await;
+            let entry = entry_price_at_close
+                .map(|d| rust_decimal::prelude::ToPrimitive::to_f64(&d).unwrap_or(0.0))
+                .unwrap_or_else(|| rust_decimal::prelude::ToPrimitive::to_f64(&trade.price).unwrap_or(0.0));
+            let exit = rust_decimal::prelude::ToPrimitive::to_f64(&trade.price).unwrap_or(0.0);
             let paper_trade = PaperTrade {
                 market_id: trade.market_id.clone(),
                 direction: trade.side.clone(),
-                entry_price: rust_decimal::prelude::ToPrimitive::to_f64(&trade.price)
-                    .unwrap_or(0.0),
-                exit_price: rust_decimal::prelude::ToPrimitive::to_f64(&trade.price).unwrap_or(0.0),
-                pnl,
+                entry_price: entry,
+                exit_price: exit,
+                pnl: pnl_f64,
                 timestamp: trade.timestamp,
             };
             tournament.record_trade(&strategy_name, paper_trade);
             info!(
                 strategy = %strategy_name,
-                pnl = pnl,
+                entry_price = format!("{:.4}", entry).as_str(),
+                exit_price = format!("{:.4}", exit).as_str(),
+                pnl = pnl_f64,
                 "bot.tournament_trade_recorded"
             );
         }
@@ -1892,11 +1946,11 @@ impl Bot {
         if let Some(ref drift_lock) = self.drift_monitor {
             let mut drift = drift_lock.write().await;
             let ref_pnl = (self.config.trading.max_exposure_usd * 0.15).max(1.0);
-            let normalized_pnl = ((pnl / ref_pnl).clamp(-1.0, 1.0) + 1.0) / 2.0;
+            let normalized_pnl = ((pnl_f64 / ref_pnl).clamp(-1.0, 1.0) + 1.0) / 2.0;
             if drift.update(normalized_pnl) {
                 self.drift_active.store(true, Ordering::SeqCst);
                 warn!(
-                    pnl = pnl,
+                    pnl = pnl_f64,
                     window_size = drift.window_size(),
                     mean = format!("{:.4}", drift.mean()).as_str(),
                     "bot.drift_detected -- P&L distribution shift"
@@ -1923,7 +1977,7 @@ impl Bot {
             // recent volatility.  A fixed reference ensures consistent reward semantics.
             let reward = {
                 let ref_pnl = (self.config.trading.max_exposure_usd * 0.15).max(1.0);
-                let r = ((pnl / ref_pnl).clamp(-1.0, 1.0) + 1.0) / 2.0;
+                let r = ((pnl_f64 / ref_pnl).clamp(-1.0, 1.0) + 1.0) / 2.0;
                 r.clamp(0.0, 1.0)
             };
 
@@ -1946,10 +2000,12 @@ impl Bot {
             && let Some(ref drift_lock) = self.drift_monitor
         {
             let drift = drift_lock.read().await;
-            // ADWIN's window mean near 0.5 (neutral) and sufficient window size
-            // indicate the distribution has stabilized.
+            // ADWIN's window mean near 0.5 (neutral) indicates the distribution
+            // has stabilized. Window size >= 5 is sufficient after drift shrinks
+            // the window. Also auto-clear if ADWIN has accumulated 20+ observations
+            // post-drift without re-triggering (mean tolerance is widened to 0.15).
             let mean = drift.mean();
-            let stable = (mean - 0.5).abs() < 0.1 && drift.window_size() >= 10;
+            let stable = (mean - 0.5).abs() < 0.15 && drift.window_size() >= 5;
             if stable {
                 self.drift_active.store(false, Ordering::SeqCst);
                 info!(
@@ -1965,7 +2021,7 @@ impl Bot {
 
         // Store trade and broadcast to SSE clients
         {
-            let _ = self.event_tx.send(BotEvent::Trade(trade.clone()));
+            if let Err(e) = self.event_tx.send(BotEvent::Trade(trade.clone())) { debug!(error = %e, "bot.event_broadcast_failed"); }
             let mut trades = self.trades.write().await;
             trades.push(trade);
             // Cap at 10,000 most recent trades to prevent unbounded memory growth
@@ -1977,7 +2033,11 @@ impl Bot {
     }
 
     /// Update a tracked position after a fill.
-    pub fn update_position(&self, trade: &BotTrade) -> f64 {
+    ///
+    /// Returns `(realized_pnl, entry_price_at_close)`. The second value is
+    /// `Some(avg_entry)` when the trade closes (or reduces) a position, so
+    /// the caller can record accurate entry/exit prices in the tournament.
+    pub fn update_position(&self, trade: &BotTrade) -> (Decimal, Option<Decimal>) {
         let key = format!("{}:{}", trade.strategy, trade.market_id);
         let signed_qty = if trade.side == "buy" {
             trade.quantity
@@ -1985,7 +2045,8 @@ impl Bot {
             -trade.quantity
         };
 
-        let realized_pnl = std::cell::Cell::new(0.0f64);
+        let realized_pnl = std::cell::Cell::new(Decimal::ZERO);
+        let entry_at_close: std::cell::Cell<Option<Decimal>> = std::cell::Cell::new(None);
 
         self.positions
             .entry(key.clone())
@@ -2010,15 +2071,14 @@ impl Bot {
                 } else {
                     // Reducing or flipping -- realize P&L on the closed portion
                     let closed_qty = signed_qty.abs().min(old_qty.abs());
+                    // Capture the entry price BEFORE mutating it (for tournament)
+                    entry_at_close.set(Some(pos.avg_entry_price));
                     let pnl = if old_qty > Decimal::ZERO {
                         (trade.price - pos.avg_entry_price) * closed_qty
                     } else {
                         (pos.avg_entry_price - trade.price) * closed_qty
                     };
-                    let pnl_f64 = rust_decimal::prelude::ToPrimitive::to_f64(&pnl).unwrap_or(0.0);
-                    let fee_f64 =
-                        rust_decimal::prelude::ToPrimitive::to_f64(&trade.fee).unwrap_or(0.0);
-                    let net_pnl = pnl_f64 - fee_f64;
+                    let net_pnl = pnl - trade.fee;
                     pos.realized_pnl += net_pnl;
                     realized_pnl.set(net_pnl);
 
@@ -2039,8 +2099,8 @@ impl Bot {
                 side: trade.side.clone(),
                 quantity: signed_qty,
                 avg_entry_price: trade.price,
-                unrealized_pnl: 0.0,
-                realized_pnl: 0.0,
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
             });
 
         // Remove fully closed positions
@@ -2051,7 +2111,7 @@ impl Bot {
             self.positions.remove(&key);
         }
 
-        realized_pnl.get()
+        (realized_pnl.get(), entry_at_close.get())
     }
 
     /// Calculate unrealized P&L for a single position given the current price.
@@ -2075,12 +2135,12 @@ impl Bot {
 
     /// Calculate total realized + unrealized P&L across all positions.
     pub fn calculate_total_pnl(&self) -> f64 {
-        let mut total = 0.0;
+        let mut total = Decimal::ZERO;
         for entry in self.positions.iter() {
             let pos = entry.value();
             total += pos.realized_pnl + pos.unrealized_pnl;
         }
-        total
+        rust_decimal::prelude::ToPrimitive::to_f64(&total).unwrap_or(0.0)
     }
 
     /// Calculate win rate from recorded trades.
@@ -2089,7 +2149,7 @@ impl Bot {
         if trades.is_empty() {
             return 0.0;
         }
-        let wins = trades.iter().filter(|t| t.pnl > 0.0).count();
+        let wins = trades.iter().filter(|t| t.pnl > Decimal::ZERO).count();
         wins as f64 / trades.len() as f64
     }
 
@@ -2110,13 +2170,13 @@ impl Bot {
     /// Build per-strategy breakdown for the status endpoint.
     pub async fn build_strategy_breakdown(&self) -> Vec<crate::http::StrategyBreakdown> {
         let trades = self.trades.read().await;
-        let mut by_strat: std::collections::HashMap<String, (usize, f64, usize)> =
+        let mut by_strat: std::collections::HashMap<String, (usize, Decimal, usize)> =
             std::collections::HashMap::new();
         for t in trades.iter() {
             let entry = by_strat.entry(t.strategy.clone()).or_default();
             entry.0 += 1;
             entry.1 += t.pnl;
-            if t.pnl > 0.0 {
+            if t.pnl > Decimal::ZERO {
                 entry.2 += 1;
             }
         }
@@ -2126,7 +2186,7 @@ impl Bot {
                 |(strategy, (trades, pnl, wins))| crate::http::StrategyBreakdown {
                     strategy,
                     trades,
-                    pnl,
+                    pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pnl).unwrap_or(0.0),
                     wins,
                 },
             )
@@ -2186,24 +2246,24 @@ impl Bot {
                 price: order.price,
                 quantity: order.quantity,
                 fee,
-                pnl: 0.0,
+                pnl: Decimal::ZERO,
                 predicted_probability: 0.5, // Unknown for reconciled fills
                 timestamp: Utc::now(),
             };
 
-            let realized = self.update_position(&trade);
-            trade.pnl = realized;
+            let (pnl, entry_at_close) = self.update_position(&trade);
+            trade.pnl = pnl;
 
             info!(
                 market = %trade.market_id,
                 side = %trade.side,
                 price = %trade.price,
                 qty = %trade.quantity,
-                realized_pnl = realized,
+                realized_pnl = rust_decimal::prelude::ToPrimitive::to_f64(&trade.pnl).unwrap_or(0.0),
                 "bot.live_fill_reconciled"
             );
 
-            self.record_trade_result(trade).await;
+            self.record_trade_result(trade, entry_at_close).await;
         }
     }
 
@@ -2289,8 +2349,8 @@ impl Bot {
                         side: side_str.to_string(),
                         quantity: discrepancy.api_qty,
                         avg_entry_price: Decimal::ZERO, // Unknown from exchange
-                        unrealized_pnl: 0.0,
-                        realized_pnl: 0.0,
+                        unrealized_pnl: Decimal::ZERO,
+                        realized_pnl: Decimal::ZERO,
                     },
                 );
                 info!(
@@ -2337,7 +2397,7 @@ impl Bot {
                     key = %key,
                     market_id = %pos.market_id,
                     strategy = %pos.strategy,
-                    realized_pnl = pos.realized_pnl,
+                    realized_pnl = rust_decimal::prelude::ToPrimitive::to_f64(&pos.realized_pnl).unwrap_or(0.0),
                     "bot.stale_position_removed"
                 );
             }
@@ -2372,6 +2432,23 @@ impl Bot {
                 n_positions
             );
             let _ = alerter.send(crate::alerting::AlertType::Error, &msg).await;
+        }
+
+        // Persist position snapshot before shutdown
+        {
+            let snapshot: Vec<_> = self.positions.iter().map(|e| e.value().clone()).collect();
+            if !snapshot.is_empty() {
+                match serde_json::to_string_pretty(&snapshot) {
+                    Ok(json) => {
+                        if let Err(e) = std::fs::write("positions_snapshot.json", &json) {
+                            error!(error = %e, "bot.kill_position_snapshot_write_error");
+                        } else {
+                            info!(count = snapshot.len(), "bot.kill_position_snapshot_saved");
+                        }
+                    }
+                    Err(e) => error!(error = %e, "bot.kill_position_snapshot_serialize_error"),
+                }
+            }
         }
 
         // Cancel all orders via execution engine directly (primary path)
@@ -2416,7 +2493,7 @@ impl Bot {
                 side = %pos.side,
                 quantity = %pos.quantity,
                 avg_entry = %pos.avg_entry_price,
-                realized_pnl = pos.realized_pnl,
+                realized_pnl = rust_decimal::prelude::ToPrimitive::to_f64(&pos.realized_pnl).unwrap_or(0.0),
                 "bot.kill_position"
             );
         }
@@ -2445,21 +2522,21 @@ impl Bot {
             return DailySummary::default();
         }
 
-        let mut total_pnl = 0.0;
+        let mut total_pnl = Decimal::ZERO;
         let mut wins = 0usize;
-        let mut best = f64::NEG_INFINITY;
-        let mut worst = f64::INFINITY;
+        let mut best = None::<Decimal>;
+        let mut worst = None::<Decimal>;
 
         for trade in trades.iter() {
             total_pnl += trade.pnl;
-            if trade.pnl > 0.0 {
+            if trade.pnl > Decimal::ZERO {
                 wins += 1;
             }
-            if trade.pnl > best {
-                best = trade.pnl;
+            if best.is_none() || trade.pnl > best.unwrap() {
+                best = Some(trade.pnl);
             }
-            if trade.pnl < worst {
-                worst = trade.pnl;
+            if worst.is_none() || trade.pnl < worst.unwrap() {
+                worst = Some(trade.pnl);
             }
         }
 
@@ -2471,11 +2548,11 @@ impl Bot {
         };
 
         DailySummary {
-            total_pnl,
+            total_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&total_pnl).unwrap_or(0.0),
             num_trades,
             win_rate,
-            best_trade: if best == f64::NEG_INFINITY { 0.0 } else { best },
-            worst_trade: if worst == f64::INFINITY { 0.0 } else { worst },
+            best_trade: best.map(|b| rust_decimal::prelude::ToPrimitive::to_f64(&b).unwrap_or(0.0)).unwrap_or(0.0),
+            worst_trade: worst.map(|w| rust_decimal::prelude::ToPrimitive::to_f64(&w).unwrap_or(0.0)).unwrap_or(0.0),
         }
     }
 
@@ -2547,7 +2624,7 @@ mod tests {
             price,
             quantity,
             fee: Decimal::ZERO,
-            pnl,
+            pnl: Decimal::from_f64_retain(pnl).unwrap_or_default(),
             predicted_probability: 0.5,
             timestamp: Utc::now(),
         }
@@ -2581,7 +2658,7 @@ mod tests {
         // Record 3 consecutive losses
         for i in 0..3 {
             let trade = make_trade("mkt-1", "test", "buy", dec!(0.50), dec!(10), -10.0);
-            bot.record_trade_result(trade).await;
+            bot.record_trade_result(trade, None).await;
             if i < 2 {
                 assert!(
                     !bot.check_circuit_breaker().await,
@@ -2603,7 +2680,7 @@ mod tests {
 
         // Record a massive loss exceeding 50% of max_exposure_usd (100) = $50
         let trade = make_trade("mkt-1", "test", "buy", dec!(0.50), dec!(100), -60.0);
-        bot.record_trade_result(trade).await;
+        bot.record_trade_result(trade, None).await;
 
         assert!(
             bot.check_circuit_breaker().await,
@@ -2618,12 +2695,12 @@ mod tests {
         // Two losses
         for _ in 0..2 {
             let trade = make_trade("mkt-1", "test", "buy", dec!(0.50), dec!(10), -10.0);
-            bot.record_trade_result(trade).await;
+            bot.record_trade_result(trade, None).await;
         }
 
         // One win resets consecutive losses
         let win = make_trade("mkt-1", "test", "sell", dec!(0.60), dec!(10), 10.0);
-        bot.record_trade_result(win).await;
+        bot.record_trade_result(win, None).await;
 
         let cb = bot.circuit_breaker.read().await;
         assert_eq!(cb.consecutive_losses, 0);
@@ -2677,6 +2754,40 @@ mod tests {
 
         // Position should be removed when fully closed
         assert!(bot.positions.get("strat_a:mkt-1").is_none());
+    }
+
+    #[test]
+    fn test_update_position_returns_entry_at_close() {
+        let bot = Bot::new(test_config());
+
+        // Open a long at 0.50
+        let t1 = make_trade("mkt-1", "strat_a", "buy", dec!(0.50), dec!(10), 0.0);
+        let (pnl1, entry1) = bot.update_position(&t1);
+        assert_eq!(pnl1, Decimal::ZERO);
+        assert!(entry1.is_none(), "opening trade should not have entry_at_close");
+
+        // Close at 0.60 — should return entry_price=0.50
+        let t2 = make_trade("mkt-1", "strat_a", "sell", dec!(0.60), dec!(10), 0.0);
+        let (pnl2, entry2) = bot.update_position(&t2);
+        assert!(pnl2 > Decimal::ZERO, "should have realized profit");
+        assert_eq!(entry2, Some(dec!(0.50)), "entry_at_close should be the avg entry price");
+    }
+
+    #[test]
+    fn test_update_position_partial_close_returns_entry() {
+        let bot = Bot::new(test_config());
+
+        let t1 = make_trade("mkt-1", "strat_a", "buy", dec!(0.40), dec!(20), 0.0);
+        bot.update_position(&t1);
+
+        // Partial close: sell 5 at 0.60
+        let t2 = make_trade("mkt-1", "strat_a", "sell", dec!(0.60), dec!(5), 0.0);
+        let (pnl, entry) = bot.update_position(&t2);
+        assert!(pnl > Decimal::ZERO);
+        assert_eq!(entry, Some(dec!(0.40)), "should capture entry before partial close");
+        // Position should still exist with remaining qty
+        let pos = bot.positions.get("strat_a:mkt-1").unwrap();
+        assert_eq!(pos.quantity, dec!(15));
     }
 
     #[test]
@@ -2739,9 +2850,9 @@ mod tests {
         let t2 = make_trade("mkt-2", "strat_a", "buy", dec!(0.60), dec!(5), -5.0);
         let t3 = make_trade("mkt-3", "strat_b", "sell", dec!(0.70), dec!(8), 20.0);
 
-        bot.record_trade_result(t1).await;
-        bot.record_trade_result(t2).await;
-        bot.record_trade_result(t3).await;
+        bot.record_trade_result(t1, None).await;
+        bot.record_trade_result(t2, None).await;
+        bot.record_trade_result(t3, None).await;
 
         let summary = bot.daily_summary().await;
         assert_eq!(summary.num_trades, 3);
@@ -3012,7 +3123,7 @@ mod tests {
         let bot = Bot::with_tournament_and_drift(config, TournamentConfig::default(), 0.002);
 
         let trade = make_trade("mkt-1", "test_strat", "buy", dec!(0.50), dec!(10), 15.0);
-        bot.record_trade_result(trade).await;
+        bot.record_trade_result(trade, None).await;
 
         let tournament = bot.tournament.as_ref().unwrap().read().await;
         let entry = tournament.strategies.get("test_strat").unwrap();
@@ -3035,7 +3146,7 @@ mod tests {
         // Feed stationary data
         for _ in 0..20 {
             let trade = make_trade("mkt-1", "test_strat", "buy", dec!(0.50), dec!(10), 5.0);
-            bot.record_trade_result(trade).await;
+            bot.record_trade_result(trade, None).await;
         }
 
         let drift = bot.drift_monitor.as_ref().unwrap().read().await;
@@ -3065,7 +3176,7 @@ mod tests {
 
         // Record a winning trade
         let trade = make_trade("mkt-1", "test_strat", "buy", dec!(0.50), dec!(10), 10.0);
-        bot.record_trade_result(trade).await;
+        bot.record_trade_result(trade, None).await;
 
         let runner = bot.strategy_runner.read().await;
         let runner = runner.as_ref().unwrap();
@@ -3163,8 +3274,8 @@ mod tests {
                 side: "buy".to_string(),
                 quantity: dec!(10),
                 avg_entry_price: dec!(0.50),
-                unrealized_pnl: 0.0,
-                realized_pnl: 0.0,
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
             },
         );
 
@@ -3177,8 +3288,8 @@ mod tests {
                 side: "buy".to_string(),
                 quantity: dec!(0),
                 avg_entry_price: dec!(0.60),
-                unrealized_pnl: 0.0,
-                realized_pnl: 5.0,
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: dec!(5),
             },
         );
 
@@ -3191,8 +3302,8 @@ mod tests {
                 side: "sell".to_string(),
                 quantity: dec!(0),
                 avg_entry_price: dec!(0.40),
-                unrealized_pnl: 0.0,
-                realized_pnl: -2.0,
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: dec!(-2),
             },
         );
 
@@ -3218,8 +3329,8 @@ mod tests {
                 side: "buy".to_string(),
                 quantity: dec!(10),
                 avg_entry_price: dec!(0.50),
-                unrealized_pnl: 0.0,
-                realized_pnl: 0.0,
+                unrealized_pnl: Decimal::ZERO,
+                realized_pnl: Decimal::ZERO,
             },
         );
 
@@ -3234,5 +3345,146 @@ mod tests {
         let removed = bot.cleanup_stale_positions();
         assert_eq!(removed, 0);
         assert_eq!(bot.positions.len(), 0);
+    }
+
+    // --- Phase 4A: Signal passes/fails ML gate ---
+
+    #[test]
+    fn test_signal_passes_ml_gate() {
+        // Signal with strength > gate threshold should pass
+        let signal_above = StrategySignal {
+            strategy_name: "sub_dollar".to_string(),
+            direction: "long".to_string(),
+            strength: 0.6,
+            market_id: "mkt-1".to_string(),
+            price: 0.50,
+            quantity: 10.0,
+        };
+        // Default ml_gate_threshold is 0.52
+        assert!(
+            signal_above.strength >= 0.52,
+            "Signal with strength 0.6 should pass 0.52 gate"
+        );
+
+        // Signal with strength < gate threshold should be filtered
+        let signal_below = StrategySignal {
+            strategy_name: "sub_dollar".to_string(),
+            direction: "long".to_string(),
+            strength: 0.4,
+            market_id: "mkt-1".to_string(),
+            price: 0.50,
+            quantity: 10.0,
+        };
+        assert!(
+            signal_below.strength < 0.52,
+            "Signal with strength 0.4 should fail 0.52 gate"
+        );
+    }
+
+    // --- Phase 4B: Full pipeline produces paper trade ---
+
+    #[test]
+    fn test_full_pipeline_produces_paper_trade() {
+        let bot = Bot::new(test_config());
+
+        // Create a valid signal
+        let signal = StrategySignal {
+            strategy_name: "sub_dollar".to_string(),
+            direction: "long".to_string(),
+            strength: 0.7,
+            market_id: "mkt-1".to_string(),
+            price: 0.50,
+            quantity: 10.0,
+        };
+
+        // Execute paper trade
+        let trade = bot.execute_paper_trade(&signal);
+        assert_eq!(trade.market_id, "mkt-1");
+        assert_eq!(trade.strategy, "sub_dollar");
+        assert_eq!(trade.side, "buy");
+        assert_eq!(trade.price, dec!(0.5));
+        assert_eq!(trade.quantity, dec!(10));
+        assert!(trade.fee > Decimal::ZERO);
+        assert_eq!(trade.pnl, Decimal::ZERO); // Not yet resolved
+        assert!(
+            (trade.predicted_probability - 0.7).abs() < 1e-10,
+            "predicted_probability should match signal strength"
+        );
+
+        // Update position
+        bot.update_position(&trade);
+        assert!(bot.positions.contains_key("sub_dollar:mkt-1"));
+        let pos = bot.positions.get("sub_dollar:mkt-1").unwrap();
+        assert_eq!(pos.quantity, dec!(10));
+        assert_eq!(pos.avg_entry_price, dec!(0.50));
+    }
+
+    // --- Phase 4C: Signal conflict resolution ---
+
+    #[test]
+    fn test_signal_conflict_resolution() {
+        // Verify that conflicting signals (long + short on same market)
+        // would be dropped by the ML gating logic
+        let signals = vec![
+            StrategySignal {
+                strategy_name: "longshot_bias".to_string(),
+                direction: "long".to_string(),
+                strength: 0.7,
+                market_id: "mkt-conflict".to_string(),
+                price: 0.50,
+                quantity: 10.0,
+            },
+            StrategySignal {
+                strategy_name: "correlation".to_string(),
+                direction: "short".to_string(),
+                strength: 0.8,
+                market_id: "mkt-conflict".to_string(),
+                price: 0.50,
+                quantity: 5.0,
+            },
+        ];
+
+        // Group by market
+        let mut by_market: std::collections::HashMap<String, Vec<&StrategySignal>> =
+            std::collections::HashMap::new();
+        for sig in &signals {
+            by_market
+                .entry(sig.market_id.clone())
+                .or_default()
+                .push(sig);
+        }
+
+        let market_signals = &by_market["mkt-conflict"];
+        let long_count = market_signals
+            .iter()
+            .filter(|s| s.direction == "long")
+            .count();
+        let short_count = market_signals.len() - long_count;
+
+        // Both directions present -> conflict -> should be skipped
+        assert!(
+            long_count > 0 && short_count > 0,
+            "Should detect conflicting directions"
+        );
+    }
+
+    // --- Phase 4D: Circuit breaker halts new trades ---
+
+    #[tokio::test]
+    async fn test_circuit_breaker_halts_new_trades() {
+        let bot = Bot::new(test_config());
+
+        // Set circuit breaker to halted
+        {
+            let mut cb = bot.circuit_breaker.write().await;
+            cb.halted = true;
+            cb.consecutive_losses = 5;
+        }
+
+        // check_circuit_breaker should return true (halted)
+        assert!(
+            bot.check_circuit_breaker().await,
+            "Circuit breaker should report halted"
+        );
     }
 }

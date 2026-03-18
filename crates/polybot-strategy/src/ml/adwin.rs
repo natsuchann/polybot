@@ -85,9 +85,10 @@ impl AdwinDetector {
             let mean_right = right_sum / right_n as f64;
 
             let min_n = left_n.min(right_n) as f64;
-            // Hoeffding bound
+            // Hoeffding bound (validate before sqrt to guard against negative values)
             let safe_delta = self.delta.clamp(1e-10, 1.0 - 1e-10);
-            let epsilon = ((2.0 / min_n) * (safe_delta.recip()).ln()).sqrt();
+            let inner = (2.0 / min_n) * (safe_delta.recip()).ln();
+            let epsilon = if inner > 0.0 { inner.sqrt() } else { f64::MAX };
 
             let diff = (mean_left - mean_right).abs();
             if diff >= epsilon && diff > best_diff {

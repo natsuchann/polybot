@@ -59,6 +59,8 @@ pub struct BayesianStacker {
     pub learning_rate: f64,
     /// Strength of the prior (higher = slower adaptation).
     pub prior_strength: f64,
+    /// When true, `update_weights` skips weight updates (freezes current weights).
+    pub frozen: bool,
 }
 
 impl BayesianStacker {
@@ -68,6 +70,7 @@ impl BayesianStacker {
             weights: HashMap::new(),
             learning_rate: 0.01,
             prior_strength: 1.0,
+            frozen: false,
         }
     }
 
@@ -77,7 +80,18 @@ impl BayesianStacker {
             weights: HashMap::new(),
             learning_rate,
             prior_strength,
+            frozen: false,
         }
+    }
+
+    /// Freeze weights so that `update_weights` becomes a no-op.
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
+
+    /// Unfreeze weights so that `update_weights` resumes online learning.
+    pub fn unfreeze(&mut self) {
+        self.frozen = false;
     }
 
     /// Combine multiple signal sources into a single probability estimate.
@@ -144,6 +158,10 @@ impl BayesianStacker {
             return;
         }
 
+        if self.frozen {
+            return;
+        }
+
         // Initialize any missing weights with the prior
         for signal in signals {
             self.weights
@@ -185,24 +203,21 @@ impl BayesianStacker {
             total += w;
         }
 
-        // Normalize
+        // Clamp to minimum weight floor and normalize in a single pass
+        let min_weight = 1e-10;
         if total > 0.0 {
             for w in self.weights.values_mut() {
                 *w /= total;
+                if *w < min_weight {
+                    *w = min_weight;
+                }
             }
-        }
-
-        // Clamp to minimum weight and renormalize to prevent underflow to zero
-        let min_weight = 1e-10;
-        for w in self.weights.values_mut() {
-            if *w < min_weight {
-                *w = min_weight;
-            }
-        }
-        let total2: f64 = self.weights.values().sum();
-        if total2 > 0.0 {
-            for w in self.weights.values_mut() {
-                *w /= total2;
+            // Renormalize after clamping
+            let total2: f64 = self.weights.values().sum();
+            if total2 > 0.0 {
+                for w in self.weights.values_mut() {
+                    *w /= total2;
+                }
             }
         }
 

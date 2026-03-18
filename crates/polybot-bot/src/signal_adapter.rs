@@ -9,6 +9,16 @@
 //! history and trade timestamps across multiple bot loop iterations, so
 //! generators that require recent_yes_prices (≥5) and recent_trade_timestamps
 //! (≥5) receive the same quality of data as in backtesting.
+//!
+//! ## Known differences vs backtest (`signal_generator.rs`)
+//!
+//! | Aspect | Live (this module) | Backtest |
+//! |--------|-------------------|----------|
+//! | Time windows | Rolling 20-price, 100-timestamp | Full historical series |
+//! | Staleness | Markets stale after 60s with no price change are cleared | N/A (all ticks are replayed) |
+//! | Volume inference | Buy/sell inferred from price delta direction | Exact from trade records |
+//! | VWAP | Approximated from incremental volume deltas | Computed from all trades |
+//! | Orderbook | WebSocket merge when available | Snapshot from tick data |
 
 use std::collections::{HashMap, VecDeque};
 
@@ -56,7 +66,11 @@ impl LiveStateAccumulator {
 
                 state.last_yes_price = Some(yes_price);
                 state.last_no_price = Some(no_price);
-                state.last_trade_ts = now_ms;
+                // Only update trade timestamp when price actually changes,
+                // so staleness detection works for markets with no real activity.
+                if (yes_price - old_yes).abs() > f64::EPSILON {
+                    state.last_trade_ts = now_ms;
+                }
                 state.n_trades += 1;
 
                 // Infer buy/sell pressure from price + volume changes.

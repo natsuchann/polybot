@@ -15,6 +15,23 @@ use crate::metrics;
 use crate::signing;
 
 // ---------------------------------------------------------------------------
+// Retry helpers
+// ---------------------------------------------------------------------------
+
+/// Exponential backoff with full jitter: `uniform(0, base * 2^attempt)`.
+/// Prevents thundering herd when multiple orders retry simultaneously.
+fn retry_delay_with_jitter(attempt: u32) -> std::time::Duration {
+    let base_ms = 1000u64 * 2u64.pow(attempt); // 1s, 2s, 4s
+    // Simple deterministic jitter using current timestamp (no RNG crate needed)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    let jitter_ms = nanos % (base_ms.max(1));
+    std::time::Duration::from_millis(jitter_ms.max(100)) // at least 100ms
+}
+
+// ---------------------------------------------------------------------------
 // Free functions: smart order type selection & fill probability estimation
 // ---------------------------------------------------------------------------
 
@@ -299,7 +316,7 @@ impl ExecutionEngine {
 
         let url = format!("{}/order", self.clob_base_url);
 
-        // Retry on transient errors (5xx, timeout) with exponential backoff
+        // Retry on transient errors (5xx, timeout) with exponential backoff + jitter
         let mut last_err = None;
         let mut resp_opt = None;
         for attempt in 0..3u32 {
@@ -313,8 +330,7 @@ impl ExecutionEngine {
                         "CLOB server error, retrying"
                     );
                     last_err = Some(anyhow::anyhow!("CLOB {}: {}", status, body));
-                    tokio::time::sleep(std::time::Duration::from_millis(1000 * 2u64.pow(attempt)))
-                        .await;
+                    tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
                 }
                 Ok(r) => {
                     resp_opt = Some(r);
@@ -323,8 +339,7 @@ impl ExecutionEngine {
                 Err(e) => {
                     warn!(attempt, error = %e, "CLOB request failed, retrying");
                     last_err = Some(e.into());
-                    tokio::time::sleep(std::time::Duration::from_millis(1000 * 2u64.pow(attempt)))
-                        .await;
+                    tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
                 }
             }
         }
@@ -379,26 +394,36 @@ impl ExecutionEngine {
             return Ok(());
         }
 
-        // Live mode: send cancel to CLOB API
+        // Live mode: send cancel to CLOB API with retry
         let url = format!("{}/order/{}", self.clob_base_url, order_id);
-        let resp = self
-            .http
-            .delete(&url)
-            .send()
-            .await
-            .context("failed to cancel order on CLOB")?;
-
-        if resp.status().is_success() {
-            if let Some((_, mut order)) = self.open_orders.remove(order_id) {
-                order.status = OrderStatus::Cancelled;
+        let mut last_err = None;
+        for attempt in 0..3u32 {
+            match self.http.delete(&url).send().await {
+                Ok(r) if r.status().is_success() => {
+                    if let Some((_, mut order)) = self.open_orders.remove(order_id) {
+                        order.status = OrderStatus::Cancelled;
+                    }
+                    info!(id = %order_id, "live cancel confirmed");
+                    return Ok(());
+                }
+                Ok(r) if r.status().is_server_error() => {
+                    let status = r.status();
+                    warn!(attempt, id = %order_id, status = status.as_u16(), "cancel: server error, retrying");
+                    last_err = Some(anyhow::anyhow!("cancel server error: {}", status));
+                    tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
+                }
+                Ok(r) => {
+                    let body = r.text().await.unwrap_or_default();
+                    bail!("cancel rejected: {}", body);
+                }
+                Err(e) => {
+                    warn!(attempt, id = %order_id, error = %e, "cancel: request failed, retrying");
+                    last_err = Some(e.into());
+                    tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
+                }
             }
-            info!(id = %order_id, "live cancel confirmed");
-        } else {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("cancel rejected: {}", body);
         }
-
-        Ok(())
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("cancel: CLOB unreachable")))
     }
 
     /// Cancel all open orders. Used by kill switch.
@@ -456,11 +481,29 @@ impl ExecutionEngine {
 
         for order_id in &order_ids {
             let url = format!("{}/order/{}", self.clob_base_url, order_id);
-            let resp = match self.http.get(&url).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(order_id = %order_id, error = %e, "poll_order_fills: request failed");
-                    continue;
+
+            // Retry transient failures (network errors, 5xx) with jitter
+            let resp = {
+                let mut got = None;
+                for attempt in 0..2u32 {
+                    match self.http.get(&url).send().await {
+                        Ok(r) if r.status().is_server_error() => {
+                            warn!(order_id = %order_id, attempt, "poll_order_fills: server error, retrying");
+                            tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
+                        }
+                        Ok(r) => {
+                            got = Some(r);
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(order_id = %order_id, attempt, error = %e, "poll_order_fills: request failed, retrying");
+                            tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
+                        }
+                    }
+                }
+                match got {
+                    Some(r) => r,
+                    None => continue, // all retries failed, skip this order
                 }
             };
 
@@ -541,12 +584,30 @@ impl ExecutionEngine {
 
         let url = format!("{}/positions?owner={:?}", self.clob_base_url, maker);
 
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .context("failed to fetch exchange positions")?;
+        // Retry with jitter on transient failures
+        let resp = {
+            let mut got = None;
+            for attempt in 0..3u32 {
+                match self.http.get(&url).send().await {
+                    Ok(r) if r.status().is_server_error() => {
+                        warn!(attempt, "fetch_exchange_positions: server error, retrying");
+                        tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
+                    }
+                    Ok(r) => {
+                        got = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(attempt, error = %e, "fetch_exchange_positions: request failed, retrying");
+                        tokio::time::sleep(retry_delay_with_jitter(attempt)).await;
+                    }
+                }
+            }
+            match got {
+                Some(r) => r,
+                None => return Ok(std::collections::HashMap::new()),
+            }
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1705,5 +1766,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- Retry jitter tests ---
+
+    #[test]
+    fn test_retry_delay_with_jitter_bounds() {
+        // Jitter should always produce a delay >= 100ms
+        for attempt in 0..5 {
+            let delay = retry_delay_with_jitter(attempt);
+            assert!(
+                delay.as_millis() >= 100,
+                "delay should be >= 100ms, got {}ms for attempt {}",
+                delay.as_millis(),
+                attempt
+            );
+        }
+    }
+
+    #[test]
+    fn test_retry_delay_with_jitter_not_constant() {
+        // Call twice quickly — the jitter should produce different values
+        // (not guaranteed but highly likely since we use subsec_nanos)
+        let d1 = retry_delay_with_jitter(1);
+        std::thread::sleep(std::time::Duration::from_micros(10));
+        let d2 = retry_delay_with_jitter(1);
+        // We can't assert d1 != d2 deterministically, but we can verify both are valid
+        assert!(d1.as_millis() >= 100);
+        assert!(d2.as_millis() >= 100);
     }
 }

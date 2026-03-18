@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Default Gamma API base URL.
 pub const GAMMA_BASE_URL: &str = "https://gamma-api.polymarket.com";
@@ -42,6 +42,41 @@ pub struct GammaMarket {
 pub struct GammaClient {
     base_url: String,
     http: Client,
+}
+
+/// Send a request with automatic retry on HTTP 429 (Too Many Requests).
+///
+/// Retries up to 3 times, respecting the `Retry-After` header (defaults to 2s).
+async fn rate_limited_request(
+    builder: reqwest::RequestBuilder,
+) -> reqwest::Result<reqwest::Response> {
+    // We must clone the builder for retries since `send()` consumes it.
+    // `RequestBuilder::try_clone()` returns None for streaming bodies,
+    // but all our requests are simple GET/POST with JSON — always cloneable.
+    let mut retries = 0u32;
+    loop {
+        let cloned = builder
+            .try_clone()
+            .expect("request must be cloneable for retry logic");
+        let resp = cloned.send().await?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && retries < 3 {
+            let delay = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(2);
+            warn!(
+                retry_after_secs = delay,
+                attempt = retries + 1,
+                "gamma_api rate limited, backing off"
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            retries += 1;
+            continue;
+        }
+        return Ok(resp);
+    }
 }
 
 impl GammaClient {
@@ -95,13 +130,13 @@ impl GammaClient {
             params.push(("closed", "false".to_string()));
         }
 
-        let resp = self
-            .http
-            .get(format!("{}/markets", self.base_url))
-            .query(&params)
-            .send()
-            .await
-            .context("gamma get_markets request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/markets", self.base_url))
+                .query(&params),
+        )
+        .await
+        .context("gamma get_markets request failed")?;
 
         resp.error_for_status_ref()
             .context("gamma get_markets returned error status")?;
@@ -124,12 +159,12 @@ impl GammaClient {
 
     /// Fetch a single market by condition ID.
     pub async fn get_market(&self, condition_id: &str) -> Result<Option<GammaMarket>> {
-        let resp = self
-            .http
-            .get(format!("{}/markets/{}", self.base_url, condition_id))
-            .send()
-            .await
-            .context("gamma get_market request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/markets/{}", self.base_url, condition_id)),
+        )
+        .await
+        .context("gamma get_market request failed")?;
 
         resp.error_for_status_ref()
             .context("gamma get_market returned error status")?;
@@ -144,13 +179,13 @@ impl GammaClient {
 
     /// Fetch events (groups of related markets).
     pub async fn get_events(&self, limit: u32) -> Result<Vec<serde_json::Value>> {
-        let resp = self
-            .http
-            .get(format!("{}/events", self.base_url))
-            .query(&[("limit", limit.to_string())])
-            .send()
-            .await
-            .context("gamma get_events request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/events", self.base_url))
+                .query(&[("limit", limit.to_string())]),
+        )
+        .await
+        .context("gamma get_events request failed")?;
 
         resp.error_for_status_ref()
             .context("gamma get_events returned error status")?;
@@ -170,13 +205,13 @@ impl GammaClient {
             ("active", "true".to_string()),
         ];
 
-        let resp = self
-            .http
-            .get(format!("{}/markets", self.base_url))
-            .query(&params)
-            .send()
-            .await
-            .context("gamma search_markets request failed")?;
+        let resp = rate_limited_request(
+            self.http
+                .get(format!("{}/markets", self.base_url))
+                .query(&params),
+        )
+        .await
+        .context("gamma search_markets request failed")?;
 
         resp.error_for_status_ref()
             .context("gamma search_markets returned error status")?;
@@ -201,7 +236,7 @@ impl GammaClient {
 fn parse_market(raw: &serde_json::Value) -> Option<GammaMarket> {
     let obj = raw.as_object()?;
 
-    // Parse outcome prices
+    // Parse outcome prices (with NaN/Inf/range validation)
     let (yes_price, no_price) = {
         let outcomes = obj.get("outcomePrices").and_then(|v| v.as_str());
         if let Some(prices_str) = outcomes {
@@ -210,10 +245,12 @@ fn parse_market(raw: &serde_json::Value) -> Option<GammaMarket> {
                     let yes = prices
                         .first()
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0)
                         .unwrap_or(0.5);
                     let no = prices
                         .get(1)
                         .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0)
                         .unwrap_or(1.0 - yes);
                     (yes, no)
                 }

@@ -3,17 +3,14 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use tracing::{debug, error, info, warn};
 
 use polybot_core::types::{Orderbook, OrderbookLevel};
 
 const POLYMARKET_WS_URL: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 
-/// Maximum consecutive reconnection attempts before giving up.
-const MAX_RECONNECT_ATTEMPTS: u32 = 10;
-
-/// Base delay between reconnection attempts (doubles each attempt).
+/// Base delay between reconnection attempts (doubles each attempt, capped at 30s).
 const RECONNECT_BASE_DELAY_MS: u64 = 1000;
 
 // --- Wire-format types for Polymarket WebSocket messages ---
@@ -134,7 +131,8 @@ impl PolymarketWsClient {
     /// Establish the WebSocket connection.
     pub async fn connect(&mut self) -> Result<()> {
         info!(url = %self.url, "connecting to Polymarket WebSocket");
-        let (ws_stream, _response) = connect_async(&self.url)
+        // disable_nagle=true sets TCP_NODELAY for lower latency
+        let (ws_stream, _response) = connect_async_with_config(&self.url, None, true)
             .await
             .context("failed to connect to Polymarket WebSocket")?;
         self.stream = Some(ws_stream);
@@ -143,6 +141,7 @@ impl PolymarketWsClient {
     }
 
     /// Establish the WebSocket connection with automatic retry and exponential backoff.
+    /// Never gives up — keeps retrying indefinitely with bounded backoff (max 30s).
     pub async fn connect_with_retry(&mut self) -> Result<()> {
         let mut attempt = 0u32;
         loop {
@@ -150,16 +149,10 @@ impl PolymarketWsClient {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     attempt += 1;
-                    if attempt > MAX_RECONNECT_ATTEMPTS {
-                        return Err(e).context(format!(
-                            "failed to connect after {MAX_RECONNECT_ATTEMPTS} attempts"
-                        ));
-                    }
                     let delay =
                         (RECONNECT_BASE_DELAY_MS * 2u64.pow((attempt - 1).min(5))).min(30_000);
                     warn!(
                         attempt,
-                        max = MAX_RECONNECT_ATTEMPTS,
                         delay_ms = delay,
                         error = %e,
                         "connection failed, retrying"

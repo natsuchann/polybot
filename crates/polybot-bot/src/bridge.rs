@@ -87,44 +87,32 @@ impl RedisBridge {
 
     /// Subscribe to the given channels and dispatch messages to handlers.
     ///
-    /// Automatically reconnects with exponential backoff (up to 5 attempts)
-    /// if the connection drops. Only returns when max retries are exhausted.
+    /// Automatically reconnects with exponential backoff (max 30s delay).
+    /// Never gives up — keeps retrying indefinitely for production resilience.
     pub async fn subscribe(&self, channels: &[String]) -> Result<()> {
-        let max_retries = 5u32;
         let mut attempt = 0u32;
 
         loop {
             match self.subscribe_once(channels).await {
                 Ok(()) => {
-                    // Connection closed cleanly — reconnect
+                    // Connection closed cleanly — reset attempts and reconnect
                     warn!("bridge.connection_closed, reconnecting");
+                    attempt = 0;
                 }
                 Err(e) => {
-                    warn!(error = %e, "bridge.connection_error");
+                    attempt += 1;
+                    warn!(error = %e, attempt, "bridge.connection_error");
                 }
             }
 
-            attempt += 1;
-            if attempt > max_retries {
-                return Err(anyhow::anyhow!(
-                    "Redis bridge exhausted {} reconnect attempts",
-                    max_retries
-                ));
-            }
-
-            let delay = std::time::Duration::from_millis(1000 * 2u64.pow(attempt - 1));
+            let delay_ms = (1000u64 * 2u64.pow(attempt.min(5))).min(30_000);
+            let delay = std::time::Duration::from_millis(delay_ms);
             info!(
                 attempt,
-                max = max_retries,
-                delay_ms = delay.as_millis() as u64,
+                delay_ms,
                 "bridge.reconnecting"
             );
             tokio::time::sleep(delay).await;
-
-            // Reset attempts on successful reconnect
-            if self.subscribe_once(channels).await.is_ok() {
-                attempt = 0;
-            }
         }
     }
 

@@ -34,6 +34,9 @@ pub struct SignalDecision {
     /// Exit specification for pre-resolution exits.
     /// None = hold to resolution (backward compatible default).
     pub exit_spec: Option<ExitSpec>,
+    /// Signal confidence (0.0–1.0). Used as `strength` in the ML gate.
+    /// Must exceed `ml_gate_threshold` (default 0.52) to be executed.
+    pub confidence: f64,
 }
 
 /// Static exit rules for pre-resolution trading.
@@ -245,23 +248,36 @@ impl LiveSignalGenerator for SubDollarSignalGen {
             let profit = 1.0 - total_cost;
 
             if profit > min_profit {
-                // Buy the cheaper side
-                let (price, side) = if yes_price <= no_price {
-                    (yes_price, SignalSide::Buy)
-                } else {
-                    (no_price, SignalSide::Buy)
-                };
-                let base_qty = position_size(params, price, 100.0);
+                // Riskless arb — confidence from profit magnitude
+                let confidence = (profit * 10.0).clamp(0.6, 1.0);
+                // Emit both legs: Buy YES + Buy NO with equal quantity
+                let base_qty = position_size(params, yes_price.min(no_price), 100.0);
                 let quantity = (base_qty * profit * 10.0).min(base_qty * 2.0).max(1.0);
+                let fee_model = fee_model_from_bps(state.fee_rate_bps);
+                // Leg 1: Buy YES
                 signals.push((
                     cid.clone(),
                     SignalDecision {
-                        side,
-                        price,
+                        side: SignalSide::Buy,
+                        price: yes_price,
                         quantity,
-                        fee_model: fee_model_from_bps(state.fee_rate_bps),
+                        fee_model,
                         volume_usd: state.total_volume_usd,
                         exit_spec: None,
+                        confidence,
+                    },
+                ));
+                // Leg 2: Buy NO
+                signals.push((
+                    cid.clone(),
+                    SignalDecision {
+                        side: SignalSide::Buy,
+                        price: no_price,
+                        quantity,
+                        fee_model,
+                        volume_usd: state.total_volume_usd,
+                        exit_spec: None,
+                        confidence,
                     },
                 ));
             }
@@ -358,6 +374,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                     max_hold_ms: Some(24 * 3600 * 1000), // 24h max hold
                     exit_at_vwap: false,
                 };
+                let confidence = (0.5 + (total - 1.0) * 2.0).clamp(0.55, 0.95);
                 signals.push((
                     cid.clone(),
                     SignalDecision {
@@ -367,6 +384,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
                         exit_spec: Some(exit),
+                        confidence,
                     },
                 ));
             }
@@ -388,6 +406,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
                         exit_spec: Some(exit),
+                        confidence: 0.60,
                     },
                 ));
             } else if yes_price < (1.0 - max_price)
@@ -409,6 +428,7 @@ impl LiveSignalGenerator for LongshotBiasSignalGen {
                         fee_model: fee_model_from_bps(state.fee_rate_bps),
                         volume_usd: state.total_volume_usd,
                         exit_spec: Some(exit),
+                        confidence: 0.60,
                     },
                 ));
             }
@@ -489,6 +509,7 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
                 if net_edge <= 0.0 {
                     continue; // fees eat the edge
                 }
+                let confidence = (0.5 + net_edge * 5.0).clamp(0.55, 0.95);
                 // Buy YES on each (guaranteed profit if one resolves YES)
                 for (cid, yp, vol) in &items {
                     let Some(state) = states.get(*cid) else {
@@ -503,6 +524,7 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
                             fee_model: fee_model_from_bps(state.fee_rate_bps),
                             volume_usd: *vol,
                             exit_spec: None,
+                            confidence,
                         },
                     ));
                 }
@@ -518,6 +540,7 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
                 if net_edge_above <= 0.0 {
                     continue; // fees eat the edge
                 }
+                let confidence = (0.5 + net_edge_above * 5.0).clamp(0.55, 0.95);
                 // Sell YES on the most overpriced
                 if let Some((cid, yp, vol)) = items
                     .iter()
@@ -535,6 +558,7 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
                             fee_model: fee_model_from_bps(state.fee_rate_bps),
                             volume_usd: *vol,
                             exit_spec: None,
+                            confidence,
                         },
                     ));
                 }
@@ -661,6 +685,7 @@ impl LiveSignalGenerator for CorrelationSignalGen {
                     } else {
                         base_qty
                     };
+                    let confidence = (0.5 + z_score.abs() / (effective_z * 3.0)).clamp(0.55, 0.90);
                     signals.push((
                         (*cid).clone(),
                         SignalDecision {
@@ -670,6 +695,7 @@ impl LiveSignalGenerator for CorrelationSignalGen {
                             fee_model: fee_model_from_bps(state.fee_rate_bps),
                             volume_usd: state.total_volume_usd,
                             exit_spec: None,
+                            confidence,
                         },
                     ));
                 }
@@ -771,8 +797,15 @@ mod tests {
 
         let params = HashMap::new();
         let signals = generator.generate_signals(&states, &params);
-        assert!(!signals.is_empty(), "Should detect sub-dollar arb");
-        assert_eq!(signals[0].1.price, 0.35); // buys the cheaper side (NO)
+        assert_eq!(signals.len(), 2, "Should emit both arb legs");
+        // Both legs should be Buy
+        assert!(matches!(signals[0].1.side, SignalSide::Buy));
+        assert!(matches!(signals[1].1.side, SignalSide::Buy));
+        // One at YES price, one at NO price
+        let prices: std::collections::HashSet<_> =
+            signals.iter().map(|s| (s.1.price * 100.0) as i64).collect();
+        assert!(prices.contains(&40), "Should include YES price 0.40");
+        assert!(prices.contains(&35), "Should include NO price 0.35");
     }
 
     #[test]
@@ -1280,5 +1313,300 @@ mod tests {
         // NaN capital is not finite, so get_f64 returns default 0.0, triggering fallback
         let qty = position_size(&params, 0.50, 100.0);
         assert_eq!(qty, 15.0, "NaN capital should return legacy fallback");
+    }
+
+    // --- Phase 4E: all generators produce confidence > 0.5 ---
+
+    #[test]
+    fn test_all_generators_produce_confidence() {
+        let generators = all_generators();
+        let mut states = HashMap::new();
+
+        // SubDollar needs YES+NO < 1.0
+        states.insert(
+            "sd-1".to_string(),
+            make_state("sd-1", Some(0.30), Some(0.30), 5000.0, 5000.0),
+        );
+
+        // LongshotBias needs total > 1.0 + spread
+        states.insert(
+            "lb-1".to_string(),
+            make_state("lb-1", Some(0.60), Some(0.55), 5000.0, 5000.0),
+        );
+
+        // NegRisk and Correlation need category groups
+        for i in 0..4 {
+            let cid = format!("nra-{}", i);
+            let mut s = make_state(&cid, Some(0.15 + i as f64 * 0.05), None, 5000.0, 5000.0);
+            s.category = "TestCat".to_string();
+            states.insert(cid, s);
+        }
+
+        // Correlation needs divergent prices in same category
+        for i in 0..4 {
+            let cid = format!("corr-{}", i);
+            let price = if i == 3 { 0.85 } else { 0.50 };
+            let mut s = make_state(&cid, Some(price), None, 5000.0, 5000.0);
+            s.category = "CorrCat".to_string();
+            states.insert(cid, s);
+        }
+
+        let mut params = HashMap::new();
+        params.insert("_capital".to_string(), serde_json::json!(10000.0));
+        params.insert("min_edge".to_string(), serde_json::json!(10.0));
+        params.insert("divergence_threshold".to_string(), serde_json::json!(0.10));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let mut any_signal = false;
+        for generator in &generators {
+            let signals = generator.generate_signals(&states, &params);
+            for (_, decision) in &signals {
+                any_signal = true;
+                assert!(
+                    decision.confidence > 0.5,
+                    "generator '{}' produced confidence {:.4}, expected > 0.5",
+                    generator.name(),
+                    decision.confidence,
+                );
+                assert!(
+                    decision.confidence <= 1.0,
+                    "generator '{}' produced confidence {:.4}, expected <= 1.0",
+                    generator.name(),
+                    decision.confidence,
+                );
+            }
+        }
+        assert!(any_signal, "at least one generator should produce a signal");
+    }
+
+    // --- Phase 4F: SubDollar no signal when sum > 1.0 ---
+
+    #[test]
+    fn test_sub_dollar_no_signal_when_sum_over_one() {
+        let generator = SubDollarSignalGen;
+        let mut states = HashMap::new();
+        // YES=0.55, NO=0.50 (sum=1.05) -> no arb
+        states.insert(
+            "c1".to_string(),
+            make_state("c1", Some(0.55), Some(0.50), 50.0, 50.0),
+        );
+
+        let params = HashMap::new();
+        let signals = generator.generate_signals(&states, &params);
+        assert!(signals.is_empty(), "No arb when sum > 1.0");
+    }
+
+    // --- Phase 2B: SubDollar emits both legs ---
+
+    #[test]
+    fn test_sub_dollar_generator_emits_both_legs() {
+        let generator = SubDollarSignalGen;
+        let mut states = HashMap::new();
+        // YES=0.30, NO=0.30 (sum=0.60 < 1.0) -> strong arb
+        states.insert(
+            "c1".to_string(),
+            make_state("c1", Some(0.30), Some(0.30), 50.0, 50.0),
+        );
+
+        let params = HashMap::new();
+        let signals = generator.generate_signals(&states, &params);
+        assert_eq!(signals.len(), 2, "SubDollar should emit 2 signals (both legs)");
+
+        // Both should be Buy signals
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Buy),
+            "First leg should be Buy"
+        );
+        assert!(
+            matches!(signals[1].1.side, SignalSide::Buy),
+            "Second leg should be Buy"
+        );
+
+        // One at YES price, one at NO price
+        let prices: Vec<f64> = signals.iter().map(|s| s.1.price).collect();
+        assert!(prices.contains(&0.30), "Should include YES price 0.30");
+        // Both are 0.30 in this case (symmetric)
+
+        // Equal quantities
+        assert!(
+            (signals[0].1.quantity - signals[1].1.quantity).abs() < 1e-10,
+            "Both legs should have equal quantity"
+        );
+    }
+
+    // --- Phase 4G: NegRisk fee-aware edge ---
+
+    #[test]
+    fn test_negrisk_fee_aware_edge() {
+        let generator = NegRiskArbSignalGen;
+        let mut states = HashMap::new();
+
+        // 3 markets in same category, sum_yes = 0.15+0.20+0.25 = 0.60
+        // Raw edge = 0.40, after fees should still be positive
+        for (i, price) in [0.15, 0.20, 0.25].iter().enumerate() {
+            let cid = format!("nr-{}", i);
+            let mut s = make_state(&cid, Some(*price), None, 5000.0, 5000.0);
+            s.category = "NRCat".to_string();
+            states.insert(cid, s);
+        }
+
+        let mut params = HashMap::new();
+        params.insert("min_edge".to_string(), serde_json::json!(10.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect fee-aware edge");
+        for (_, decision) in &signals {
+            assert!(matches!(decision.side, SignalSide::Buy));
+            assert!(
+                decision.confidence >= 0.55,
+                "Confidence should be >= 0.55, got {}",
+                decision.confidence
+            );
+        }
+    }
+
+    // --- Phase 4H: Correlation z-score direction ---
+
+    #[test]
+    fn test_correlation_z_score_direction() {
+        let generator = CorrelationSignalGen;
+        let mut states = HashMap::new();
+
+        // 4 markets: 3 at 0.50, 1 at 0.85 (above mean -> Sell)
+        for i in 0..3 {
+            let cid = format!("zd-{}", i);
+            let mut s = make_state(&cid, Some(0.50), None, 5000.0, 5000.0);
+            s.category = "ZCat".to_string();
+            states.insert(cid, s);
+        }
+        let mut s_high = make_state("zd-high", Some(0.85), None, 5000.0, 5000.0);
+        s_high.category = "ZCat".to_string();
+        states.insert("zd-high".to_string(), s_high);
+
+        let mut params = HashMap::new();
+        params.insert("divergence_threshold".to_string(), serde_json::json!(0.10));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        let high_signal = signals.iter().find(|(cid, _)| cid == "zd-high");
+        assert!(high_signal.is_some(), "Should signal on divergent market");
+        assert!(
+            matches!(high_signal.unwrap().1.side, SignalSide::Sell),
+            "Market above mean -> Sell (mean revert down)"
+        );
+    }
+
+    #[test]
+    fn test_correlation_z_score_buy_below_mean() {
+        let generator = CorrelationSignalGen;
+        let mut states = HashMap::new();
+
+        // 4 markets: 3 at 0.60, 1 at 0.15 (below mean -> Buy)
+        for i in 0..3 {
+            let cid = format!("zb-{}", i);
+            let mut s = make_state(&cid, Some(0.60), None, 5000.0, 5000.0);
+            s.category = "ZBCat".to_string();
+            states.insert(cid, s);
+        }
+        let mut s_low = make_state("zb-low", Some(0.15), None, 5000.0, 5000.0);
+        s_low.category = "ZBCat".to_string();
+        states.insert("zb-low".to_string(), s_low);
+
+        let mut params = HashMap::new();
+        params.insert("divergence_threshold".to_string(), serde_json::json!(0.10));
+        params.insert("min_volume".to_string(), serde_json::json!(1000.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        let low_signal = signals.iter().find(|(cid, _)| cid == "zb-low");
+        assert!(low_signal.is_some(), "Should signal on divergent market");
+        assert!(
+            matches!(low_signal.unwrap().1.side, SignalSide::Buy),
+            "Market below mean -> Buy (mean revert up)"
+        );
+    }
+
+    // --- Phase 6: Signal direction verification ---
+
+    #[test]
+    fn test_sub_dollar_direction_buy_both() {
+        let generator = SubDollarSignalGen;
+        let mut states = HashMap::new();
+        // YES+NO < 1.0 -> Buy YES + Buy NO
+        states.insert(
+            "dir-1".to_string(),
+            make_state("dir-1", Some(0.35), Some(0.40), 50.0, 50.0),
+        );
+
+        let params = HashMap::new();
+        let signals = generator.generate_signals(&states, &params);
+        assert_eq!(signals.len(), 2, "SubDollar should emit 2 Buy signals");
+        for (_, decision) in &signals {
+            assert!(matches!(decision.side, SignalSide::Buy));
+        }
+    }
+
+    #[test]
+    fn test_longshot_bias_sell_overpriced() {
+        let generator = LongshotBiasSignalGen;
+        let mut states = HashMap::new();
+        // total > 1.0 + spread -> Sell the more expensive side
+        states.insert(
+            "lb-dir".to_string(),
+            make_state("lb-dir", Some(0.65), Some(0.50), 5000.0, 5000.0),
+        );
+
+        let params = HashMap::new();
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should detect overpriced market");
+        assert!(
+            matches!(signals[0].1.side, SignalSide::Sell),
+            "Overpriced total -> Sell"
+        );
+    }
+
+    #[test]
+    fn test_negrisk_buy_when_sum_below_one() {
+        let generator = NegRiskArbSignalGen;
+        let mut states = HashMap::new();
+
+        for (i, price) in [0.20, 0.30].iter().enumerate() {
+            let cid = format!("nrd-{}", i);
+            let mut s = make_state(&cid, Some(*price), None, 50.0, 50.0);
+            s.category = "NRDir".to_string();
+            states.insert(cid, s);
+        }
+
+        let mut params = HashMap::new();
+        params.insert("min_edge".to_string(), serde_json::json!(10.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        assert!(!signals.is_empty(), "Should buy YES on each when sum < 1.0");
+        for (_, decision) in &signals {
+            assert!(matches!(decision.side, SignalSide::Buy));
+        }
+    }
+
+    #[test]
+    fn test_negrisk_sell_when_sum_above_one() {
+        let generator = NegRiskArbSignalGen;
+        let mut states = HashMap::new();
+
+        // sum_yes = 0.60 + 0.50 = 1.10 > 1.0 + min_edge
+        let mut s1 = make_state("nrs-0", Some(0.60), None, 50.0, 50.0);
+        s1.category = "NRSell".to_string();
+        let mut s2 = make_state("nrs-1", Some(0.50), None, 50.0, 50.0);
+        s2.category = "NRSell".to_string();
+        states.insert("nrs-0".to_string(), s1);
+        states.insert("nrs-1".to_string(), s2);
+
+        let mut params = HashMap::new();
+        params.insert("min_edge".to_string(), serde_json::json!(10.0));
+
+        let signals = generator.generate_signals(&states, &params);
+        // Should sell the most expensive YES (0.60)
+        assert!(!signals.is_empty(), "Should sell when sum > 1.0 + edge");
+        let sell_signal = signals.iter().find(|(cid, _)| cid == "nrs-0");
+        assert!(sell_signal.is_some(), "Should sell the most expensive market");
+        assert!(matches!(sell_signal.unwrap().1.side, SignalSide::Sell));
     }
 }

@@ -18,6 +18,9 @@ FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y ca-certificates libssl3 curl && rm -rf /var/lib/apt/lists/*
 
+# Run as non-root user
+RUN useradd -r -s /usr/sbin/nologin polybot
+
 WORKDIR /app
 
 # Copy both bot and MCP binaries
@@ -25,9 +28,11 @@ COPY --from=builder /app/target/release/polybot ./polybot
 COPY --from=builder /app/target/release/polybot-mcp ./polybot-mcp
 COPY --from=builder /app/target/release/run-backtest ./run-backtest
 
-# Copy config
+# Copy config (use --env-file at runtime instead of baking .env into image)
 COPY config/ config/
-COPY .env* ./
+
+RUN chown -R polybot:polybot /app
+USER polybot
 
 EXPOSE 3001 8080
 
