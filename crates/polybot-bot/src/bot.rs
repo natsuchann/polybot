@@ -119,6 +119,12 @@ pub struct TrackedPosition {
     pub avg_entry_price: Decimal,
     pub unrealized_pnl: Decimal,
     pub realized_pnl: Decimal,
+    /// Market question text (e.g. "Will BTC hit $100k?").
+    #[serde(default)]
+    pub question: String,
+    /// Polymarket slug for URL construction (e.g. "btc-100k").
+    #[serde(default)]
+    pub slug: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +178,8 @@ pub struct PositionSnapshot {
     pub avg_entry_price: String,
     pub unrealized_pnl: f64,
     pub realized_pnl: f64,
+    pub question: String,
+    pub url: String,
 }
 
 /// An FLB scanner opportunity for the dashboard.
@@ -1102,6 +1110,7 @@ impl Bot {
         // Price lookup from ALL fetched markets (unfiltered) for unrealized P&L.
         // Updated each iteration before the signal filter is applied.
         let mut all_market_prices: std::collections::HashMap<String, f64>;
+        let mut all_market_meta: std::collections::HashMap<String, (String, String)>;
 
         loop {
             // Check kill switch
@@ -1167,6 +1176,11 @@ impl Bot {
                 all_market_prices = gms
                     .iter()
                     .map(|m| (m.market_id.clone(), m.yes_price))
+                    .collect();
+                // Also build question/slug lookup for position enrichment
+                all_market_meta = gms
+                    .iter()
+                    .map(|m| (m.market_id.clone(), (m.question.clone(), m.slug.clone())))
                     .collect();
 
                 // Filter out low-quality markets: require minimum volume and
@@ -1722,8 +1736,7 @@ impl Bot {
                 }
             }
 
-            // Update unrealized P&L for open positions using ALL market prices
-            // (unfiltered — so positions in low-volume markets still get updates)
+            // Update unrealized P&L and enrich positions with question/slug/URL
             {
                 for mut entry in self.positions.iter_mut() {
                     let pos = entry.value_mut();
@@ -1736,6 +1749,13 @@ impl Bot {
                         } else {
                             Decimal::ZERO
                         };
+                    }
+                    // Populate question/slug if missing (first loop after position creation)
+                    if pos.question.is_empty()
+                        && let Some((question, slug)) = all_market_meta.get(&pos.market_id)
+                    {
+                        pos.question.clone_from(question);
+                        pos.slug.clone_from(slug);
                     }
                 }
             }
@@ -1779,15 +1799,25 @@ impl Bot {
                 let positions_snapshot: Vec<PositionSnapshot> = self
                     .positions
                     .iter()
-                    .map(|entry| PositionSnapshot {
-                        key: entry.key().clone(),
-                        market_id: entry.value().market_id.clone(),
-                        strategy: entry.value().strategy.clone(),
-                        side: entry.value().side.clone(),
-                        quantity: entry.value().quantity.to_string(),
-                        avg_entry_price: entry.value().avg_entry_price.to_string(),
-                        unrealized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&entry.value().unrealized_pnl).unwrap_or(0.0),
-                        realized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&entry.value().realized_pnl).unwrap_or(0.0),
+                    .map(|entry| {
+                        let pos = entry.value();
+                        let url = if pos.slug.is_empty() {
+                            String::new()
+                        } else {
+                            format!("https://polymarket.com/event/{}", pos.slug)
+                        };
+                        PositionSnapshot {
+                            key: entry.key().clone(),
+                            market_id: pos.market_id.clone(),
+                            strategy: pos.strategy.clone(),
+                            side: pos.side.clone(),
+                            quantity: pos.quantity.to_string(),
+                            avg_entry_price: pos.avg_entry_price.to_string(),
+                            unrealized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pos.unrealized_pnl).unwrap_or(0.0),
+                            realized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pos.realized_pnl).unwrap_or(0.0),
+                            question: pos.question.clone(),
+                            url,
+                        }
                     })
                     .collect();
                 if let Err(e) = self.event_tx.send(BotEvent::Positions(positions_snapshot)) { debug!(error = %e, "bot.event_broadcast_failed"); }
@@ -2114,6 +2144,8 @@ impl Bot {
                 avg_entry_price: trade.price,
                 unrealized_pnl: Decimal::ZERO,
                 realized_pnl: Decimal::ZERO,
+                question: String::new(),
+                slug: String::new(),
             });
 
         // Remove fully closed positions
@@ -2364,6 +2396,8 @@ impl Bot {
                         avg_entry_price: Decimal::ZERO, // Unknown from exchange
                         unrealized_pnl: Decimal::ZERO,
                         realized_pnl: Decimal::ZERO,
+                        question: String::new(), // Will be enriched on next loop
+                        slug: String::new(),
                     },
                 );
                 info!(
@@ -3289,6 +3323,8 @@ mod tests {
                 avg_entry_price: dec!(0.50),
                 unrealized_pnl: Decimal::ZERO,
                 realized_pnl: Decimal::ZERO,
+                question: String::new(),
+                slug: String::new(),
             },
         );
 
@@ -3303,6 +3339,8 @@ mod tests {
                 avg_entry_price: dec!(0.60),
                 unrealized_pnl: Decimal::ZERO,
                 realized_pnl: dec!(5),
+                question: String::new(),
+                slug: String::new(),
             },
         );
 
@@ -3317,6 +3355,8 @@ mod tests {
                 avg_entry_price: dec!(0.40),
                 unrealized_pnl: Decimal::ZERO,
                 realized_pnl: dec!(-2),
+                question: String::new(),
+                slug: String::new(),
             },
         );
 
@@ -3344,6 +3384,8 @@ mod tests {
                 avg_entry_price: dec!(0.50),
                 unrealized_pnl: Decimal::ZERO,
                 realized_pnl: Decimal::ZERO,
+                question: String::new(),
+                slug: String::new(),
             },
         );
 
