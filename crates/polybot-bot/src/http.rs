@@ -84,6 +84,8 @@ pub struct PositionResponse {
     pub avg_entry_price: String,
     pub unrealized_pnl: f64,
     pub realized_pnl: f64,
+    pub question: String,
+    pub url: String,
 }
 
 /// Paginated trades response.
@@ -231,6 +233,11 @@ async fn positions_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
         .map(|entry| {
             let key = entry.key().clone();
             let pos = entry.value();
+            let url = if pos.slug.is_empty() {
+                String::new()
+            } else {
+                format!("https://polymarket.com/event/{}", pos.slug)
+            };
             PositionResponse {
                 key,
                 market_id: pos.market_id.clone(),
@@ -240,6 +247,8 @@ async fn positions_handler(State(bot): State<Arc<Bot>>) -> impl IntoResponse {
                 avg_entry_price: pos.avg_entry_price.to_string(),
                 unrealized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pos.unrealized_pnl).unwrap_or(0.0),
                 realized_pnl: rust_decimal::prelude::ToPrimitive::to_f64(&pos.realized_pnl).unwrap_or(0.0),
+                question: pos.question.clone(),
+                url,
             }
         })
         .collect();
