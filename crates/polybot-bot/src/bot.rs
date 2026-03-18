@@ -1239,6 +1239,12 @@ impl Bot {
                 }
             }
 
+            // Sync CLOB-refreshed prices back into all_market_prices so
+            // unrealized P&L uses the freshest available data.
+            for gm in &gamma_markets {
+                all_market_prices.insert(gm.market_id.clone(), gm.yes_price);
+            }
+
             info!(count = gamma_markets.len(), "bot.markets_after_filter");
 
             // Convert GammaMarkets to strategy Markets for scanner/caching
@@ -1733,6 +1739,30 @@ impl Bot {
                 curve.push_back(point);
                 while curve.len() > 86_400 {
                     curve.pop_front();
+                }
+            }
+
+            // Fetch prices for positions NOT in the main gamma fetch
+            // (lower-volume markets that fall outside the top 1000)
+            {
+                let missing_ids: Vec<String> = self
+                    .positions
+                    .iter()
+                    .filter(|e| !all_market_prices.contains_key(e.value().market_id.as_str()))
+                    .map(|e| e.value().market_id.clone())
+                    .collect();
+                if !missing_ids.is_empty() {
+                    // Fetch individually via gamma API (best-effort, don't block)
+                    for cid in &missing_ids {
+                        if let Ok(Some(gm)) = self.gamma_client.get_market(cid).await {
+                            all_market_prices.insert(gm.market_id.clone(), gm.yes_price);
+                            all_market_meta.insert(gm.market_id, (gm.question, gm.slug));
+                        }
+                    }
+                    debug!(
+                        fetched = missing_ids.len(),
+                        "bot.position_price_backfill"
+                    );
                 }
             }
 
