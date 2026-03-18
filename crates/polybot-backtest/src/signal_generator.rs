@@ -466,15 +466,28 @@ impl LiveSignalGenerator for NegRiskArbSignalGen {
         }
         let mut signals = Vec::new();
 
-        // Group by category
+        let min_volume = get_f64(params, "min_volume", 5000.0);
+
+        // Group by category, filtering out junk
         let mut groups: HashMap<String, Vec<(&String, &LiveMarketState)>> = HashMap::new();
         for (cid, state) in states {
-            if !state.category.is_empty() && state.last_yes_price.is_some() {
-                groups
-                    .entry(state.category.clone())
-                    .or_default()
-                    .push((cid, state));
+            if state.category.is_empty() || state.last_yes_price.is_none() {
+                continue;
             }
+            // Skip markets with insufficient volume (illiquid = bad fills)
+            if state.total_volume_usd < min_volume {
+                continue;
+            }
+            // Skip micro-priced markets (< $0.03) — high slippage, low edge
+            if let Some(p) = state.last_yes_price
+                && !(0.03..=0.97).contains(&p)
+            {
+                continue;
+            }
+            groups
+                .entry(state.category.clone())
+                .or_default()
+                .push((cid, state));
         }
 
         for markets in groups.values() {
@@ -897,9 +910,9 @@ mod tests {
         let generator = NegRiskArbSignalGen;
         let mut states = HashMap::new();
         // Two markets in same category, sum of YES < 1.0
-        let mut s1 = make_state("c1", Some(0.20), None, 50.0, 50.0);
+        let mut s1 = make_state("c1", Some(0.20), None, 10000.0, 10000.0);
         s1.category = "Election2024".to_string();
-        let mut s2 = make_state("c2", Some(0.30), None, 50.0, 50.0);
+        let mut s2 = make_state("c2", Some(0.30), None, 10000.0, 10000.0);
         s2.category = "Election2024".to_string();
         states.insert("c1".to_string(), s1);
         states.insert("c2".to_string(), s2);
@@ -1571,7 +1584,7 @@ mod tests {
 
         for (i, price) in [0.20, 0.30].iter().enumerate() {
             let cid = format!("nrd-{}", i);
-            let mut s = make_state(&cid, Some(*price), None, 50.0, 50.0);
+            let mut s = make_state(&cid, Some(*price), None, 10000.0, 10000.0);
             s.category = "NRDir".to_string();
             states.insert(cid, s);
         }
@@ -1592,9 +1605,9 @@ mod tests {
         let mut states = HashMap::new();
 
         // sum_yes = 0.60 + 0.50 = 1.10 > 1.0 + min_edge
-        let mut s1 = make_state("nrs-0", Some(0.60), None, 50.0, 50.0);
+        let mut s1 = make_state("nrs-0", Some(0.60), None, 10000.0, 10000.0);
         s1.category = "NRSell".to_string();
-        let mut s2 = make_state("nrs-1", Some(0.50), None, 50.0, 50.0);
+        let mut s2 = make_state("nrs-1", Some(0.50), None, 10000.0, 10000.0);
         s2.category = "NRSell".to_string();
         states.insert("nrs-0".to_string(), s1);
         states.insert("nrs-1".to_string(), s2);
